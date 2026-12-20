@@ -10,6 +10,11 @@ class Hunt(db.Model):
     num_sites: Mapped[str]
     game_type: Mapped[str]
     locations: Mapped[list["Location"]] = relationship(back_populates="hunt")
+    progress: Mapped["Progress"] = relationship(
+        back_populates="hunt",
+        uselist=False,
+        cascade="all, delete-orphan",
+    )
 
     def to_dict(self):
         return {

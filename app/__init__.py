@@ -1,10 +1,11 @@
 import os
 from flask import Flask
 from flask_cors import CORS
-from .routes.game_routes import bp, geocode_bp
+from .routes.game_routes import api_bp, bp, geocode_bp
 from .db import db, migrate
 from .models import location
 from .models import hunt
+from .models import progress
 
 
 def create_app(test_config=None):
@@ -28,6 +29,7 @@ def create_app(test_config=None):
     migrate.init_app(app, db)
 
     app.register_blueprint(bp)
+    app.register_blueprint(api_bp)
     app.register_blueprint(geocode_bp)
 
     return app

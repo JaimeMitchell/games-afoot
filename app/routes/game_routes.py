@@ -1,8 +1,10 @@
 
 from flask import Blueprint, current_app, jsonify, request, abort, make_response
+from datetime import datetime, timezone
 from ..db import db
 from ..models.location import Location
 from ..models.hunt import Hunt
+from ..models.progress import Progress
 from sqlalchemy.exc import SQLAlchemyError
 from ..services.place_generator import (
     PlaceServiceError,
@@ -11,6 +13,7 @@ from ..services.place_generator import (
 )
 
 bp = Blueprint("hunts", __name__, url_prefix="/hunts")
+api_bp = Blueprint("api_hunts", __name__, url_prefix="/api/hunts")
 geocode_bp = Blueprint("geocode", __name__, url_prefix="/geocode")
 
 
@@ -31,6 +34,7 @@ def lookup_address():
     return jsonify(result)
 
 @bp.post("", strict_slashes=False)
+@api_bp.post("", strict_slashes=False)
 def create_hunt():
     try:
         request_body = request.get_json(silent=True)
@@ -61,10 +65,19 @@ def create_hunt():
             num_sites=str(request_body["num_sites"]),
             game_type=str(request_body["game_type"]),
         )
+        new_hunt.progress = Progress(
+            current_stop_index=0,
+            unlocked_clue_level=1,
+            score=0,
+            completed_stop_ids=[],
+            is_complete=False,
+        )
         db.session.add(new_hunt)
         db.session.commit()
 
-        return make_response(new_hunt.to_dict(), 201)
+        response = new_hunt.to_dict()
+        response["progress"] = new_hunt.progress.to_dict()
+        return make_response(response, 201)
     except Exception as error:
         current_app.logger.exception("Failed to create a hunt")
         try:
@@ -89,6 +102,151 @@ def get_hunts():
         })
 
     return jsonify(response)
+
+
+def _progress_payload(hunt):
+    progress = hunt.progress
+    if progress is None:
+        progress = Progress(
+            hunt=hunt,
+            current_stop_index=0,
+            unlocked_clue_level=1,
+            score=0,
+            completed_stop_ids=[],
+            is_complete=False,
+        )
+        db.session.add(progress)
+    return {
+        "hunt": hunt.to_dict(),
+        "stops": [location.to_dict() for location in hunt.locations],
+        "progress": progress.to_dict(),
+    }
+
+
+@bp.get("/<int:hunt_id>/progress", strict_slashes=False)
+@api_bp.get("/<int:hunt_id>/progress", strict_slashes=False)
+def get_hunt_progress(hunt_id):
+    hunt = db.session.get(Hunt, hunt_id)
+    if hunt is None:
+        return make_response(jsonify({"error": "Hunt not found."}), 404)
+    try:
+        return jsonify(_progress_payload(hunt))
+    except SQLAlchemyError as error:
+        db.session.rollback()
+        current_app.logger.exception("Failed to read hunt progress")
+        return make_response(jsonify({"error": str(error)}), 500)
+
+
+@bp.patch("/<int:hunt_id>/progress", strict_slashes=False)
+@api_bp.patch("/<int:hunt_id>/progress", strict_slashes=False)
+def update_hunt_progress(hunt_id):
+    hunt = db.session.get(Hunt, hunt_id)
+    if hunt is None:
+        return make_response(jsonify({"error": "Hunt not found."}), 404)
+
+    body = request.get_json(silent=True)
+    if not isinstance(body, dict):
+        return make_response(jsonify({"error": "A JSON object is required."}), 400)
+
+    progress = hunt.progress
+    if progress is None:
+        progress = Progress(hunt=hunt)
+
+    if "unlocked_clue_level" in body:
+        value = body["unlocked_clue_level"]
+        if not isinstance(value, int) or isinstance(value, bool) or not 1 <= value <= 3:
+            return make_response(
+                jsonify({"error": "unlocked_clue_level must be an integer from 1 to 3."}),
+                400,
+            )
+        progress.unlocked_clue_level = value
+    elif "clue_level" in body:
+        value = body["clue_level"]
+        if not isinstance(value, int) or isinstance(value, bool) or not 1 <= value <= 3:
+            return make_response(
+                jsonify({"error": "clue_level must be an integer from 1 to 3."}),
+                400,
+            )
+        progress.unlocked_clue_level = value
+
+    if "current_stop_index" in body:
+        value = body["current_stop_index"]
+        if not isinstance(value, int) or isinstance(value, bool) or value < 0:
+            return make_response(
+                jsonify({"error": "current_stop_index must be a non-negative integer."}),
+                400,
+            )
+        progress.current_stop_index = value
+
+    if "score" in body:
+        value = body["score"]
+        if not isinstance(value, int) or isinstance(value, bool) or value < 0:
+            return make_response(
+                jsonify({"error": "score must be a non-negative integer."}),
+                400,
+            )
+        progress.score = value
+
+    discovered_stop_id = body.get(
+        "discovered_stop_id",
+        body.get("stop_id", body.get("discovered_location_id")),
+    )
+    if discovered_stop_id is not None:
+        if not isinstance(discovered_stop_id, int) or isinstance(discovered_stop_id, bool):
+            return make_response(
+                jsonify({"error": "discovered_stop_id must be an integer."}),
+                400,
+            )
+        stop_ids = {location.id for location in hunt.locations}
+        if discovered_stop_id not in stop_ids:
+            return make_response(
+                jsonify({"error": "The discovered stop is not in this hunt."}),
+                400,
+            )
+        completed = list(progress.completed_stop_ids or [])
+        if discovered_stop_id not in completed:
+            completed.append(discovered_stop_id)
+        progress.completed_stop_ids = completed
+        progress.current_stop_index = len(completed)
+
+    if "completed_stop_ids" in body:
+        value = body["completed_stop_ids"]
+        if not isinstance(value, list) or any(
+            not isinstance(stop_id, int) or isinstance(stop_id, bool)
+            for stop_id in value
+        ):
+            return make_response(
+                jsonify({"error": "completed_stop_ids must be a JSON list of integers."}),
+                400,
+            )
+        stop_ids = {location.id for location in hunt.locations}
+        if any(stop_id not in stop_ids for stop_id in value):
+            return make_response(
+                jsonify({"error": "completed_stop_ids contains a stop outside this hunt."}),
+                400,
+            )
+        progress.completed_stop_ids = list(dict.fromkeys(value))
+
+    if "is_complete" in body:
+        value = body["is_complete"]
+        if not isinstance(value, bool):
+            return make_response(
+                jsonify({"error": "is_complete must be a boolean."}),
+                400,
+            )
+        progress.is_complete = value
+    elif body.get("completed") is True:
+        progress.is_complete = True
+
+    progress.updated_at = datetime.now(timezone.utc)
+    try:
+        db.session.add(progress)
+        db.session.commit()
+        return jsonify(_progress_payload(hunt))
+    except SQLAlchemyError as error:
+        db.session.rollback()
+        current_app.logger.exception("Failed to update hunt progress")
+        return make_response(jsonify({"error": str(error)}), 500)
 
 @bp.get("/<int:char_id>/locations", strict_slashes=False)
 def get_hunt(char_id):

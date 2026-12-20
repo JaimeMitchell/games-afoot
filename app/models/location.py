@@ -1,6 +1,6 @@
 from sqlalchemy.orm import Mapped, mapped_column, relationship
-from sqlalchemy import ForeignKey, String
-from sqlalchemy.dialects.postgresql import ARRAY
+from sqlalchemy import ForeignKey
+from sqlalchemy.types import JSON
 from ..db import db
 
 
@@ -10,7 +10,7 @@ class Location(db.Model):
     latitude: Mapped[str]
     longitude: Mapped[str]
     description: Mapped[str]
-    clues: Mapped[list[str]] = mapped_column(ARRAY(String))
+    clues: Mapped[list[str]] = mapped_column(JSON, default=list)
 
     hunt_id: Mapped[int] = mapped_column(ForeignKey("hunt.id"))
     hunt: Mapped["Hunt"] = relationship(back_populates="locations")
