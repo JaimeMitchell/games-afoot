@@ -525,16 +525,22 @@ function App() {
             if (!hunt?.id) throw new Error("The server did not return a hunt ID.");
 
             setHuntId(hunt.id);
-            await apiRequest(`/hunts/${hunt.id}/generate_locations`, {
-                method: "POST",
-                ...(route
-                    ? {
-                        body: JSON.stringify({
-                            route_coordinates: thinRouteCoordinates(route.coordinates),
-                        }),
-                    }
-                    : {}),
-            });
+            try {
+                await apiRequest(`/hunts/${hunt.id}/generate_locations`, {
+                    method: "POST",
+                    ...(route
+                        ? {
+                            body: JSON.stringify({
+                                route_coordinates: thinRouteCoordinates(route.coordinates),
+                            }),
+                        }
+                        : {}),
+                });
+            } catch (error) {
+                setHuntId(null);
+                apiRequest(`/hunts/${hunt.id}`, { method: "DELETE" }).catch(() => {});
+                throw error;
+            }
             const result = await apiRequest(`/hunts/${hunt.id}/locations`);
             const stops = normalizeLocations(result);
             if (!stops.length) {

@@ -567,6 +567,34 @@ class PlaceGeneratorTests(unittest.TestCase):
 
         self.assertEqual(result[0]["name"], "Nearby History")
 
+    def test_groq_failure_falls_back_to_public_map_places(self):
+        place = {
+            "name": "Nearby History",
+            "latitude": 40.73,
+            "longitude": -73.98,
+            "tags": {},
+            "distance": 1000,
+            "summary": "A history page.",
+        }
+        with patch.dict("os.environ", {"GROQ_API_KEY": "test-key"}), patch(
+            "app.services.place_generator.generate_groq_places",
+            side_effect=PlaceServiceError("The AI place search is temporarily unavailable."),
+        ), patch(
+            "app.services.place_generator.find_landmarks",
+            return_value=[place],
+        ), patch(
+            "app.services.place_generator.find_wikipedia_places",
+            return_value=[],
+        ):
+            result = generate_places(40.7299, -73.9765, 4, 1, "Hidden history")
+
+        self.assertEqual(result[0]["name"], "Nearby History")
+
+    def test_groq_client_uses_groq_api_endpoint(self):
+        from app.services.place_generator import GROQ_BASE_URL
+
+        self.assertEqual(GROQ_BASE_URL, "https://api.groq.com/openai/v1")
+
 
 if __name__ == "__main__":
     unittest.main()

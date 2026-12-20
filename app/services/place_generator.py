@@ -11,7 +11,7 @@ import requests
 LOGGER = logging.getLogger(__name__)
 USER_AGENT = "GamesAfoot/1.0 (open-source location-based scavenger hunt)"
 NOMINATIM_URL = "https://nominatim.openstreetmap.org"
-GROQ_BASE_URL = "https://groq.com"
+GROQ_BASE_URL = "https://api.groq.com/openai/v1"
 GROQ_MODELS = ("llama-3.3-70b-versatile", "llama-3.1-8b-instant")
 OVERPASS_URL = "https://overpass-api.de/api/interpreter"
 WIKIPEDIA_API_URL = "https://en.wikipedia.org/w/api.php"
@@ -971,7 +971,12 @@ def _groq_client():
     except ImportError:
         LOGGER.warning("The openai package is not installed")
         return None
-    return OpenAI(api_key=api_key, base_url=GROQ_BASE_URL)
+    return OpenAI(
+        api_key=api_key,
+        base_url=GROQ_BASE_URL,
+        timeout=20,
+        max_retries=1,
+    )
 
 
 def _groq_stops(theme, neighborhood, destination, count):
@@ -1169,21 +1174,25 @@ def generate_places(
     game_type,
     route_coordinates=None,
 ):
+    if route_coordinates is not None:
+        route_coordinates = _validate_route_coordinates(route_coordinates)
     if os.environ.get("GROQ_API_KEY"):
-        groq_places = generate_groq_places(
-            latitude,
-            longitude,
-            distance_miles,
-            count,
-            game_type,
-            route_coordinates=route_coordinates,
-        )
+        try:
+            groq_places = generate_groq_places(
+                latitude,
+                longitude,
+                distance_miles,
+                count,
+                game_type,
+                route_coordinates=route_coordinates,
+            )
+        except PlaceServiceError as error:
+            LOGGER.warning("Falling back to OpenStreetMap and Wikipedia: %s", error)
+            groq_places = None
         if groq_places is not None:
             return groq_places
 
     radius_meters = round(distance_miles * 1609.34)
-    if route_coordinates is not None:
-        route_coordinates = _validate_route_coordinates(route_coordinates)
     custom_theme = str(game_type).strip().casefold() not in THEME_FILTERS
     if custom_theme:
         osm_places = []
