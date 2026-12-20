@@ -296,6 +296,12 @@ def add_locations(char_id):
         return make_response(jsonify({"error": str(error)}), 502)
     except (TypeError, ValueError) as error:
         return make_response(jsonify({"error": str(error)}), 400)
+    except Exception as error:
+        current_app.logger.exception("Unexpected failure generating stops for hunt %s", hunt.id)
+        return make_response(
+            jsonify({"error": f"Could not generate stops for this hunt: {str(error)[:200]}"}),
+            502,
+        )
 
     # Add new locations to the database
     try:

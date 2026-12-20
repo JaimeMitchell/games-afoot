@@ -17,6 +17,7 @@ const DEFAULT_ORIGIN_ADDRESS = "New York City";
 const ARRIVAL_RADIUS_METERS = 15.24;
 const GPS_FALLBACK_RADIUS_METERS = 36.576;
 const API_TIMEOUT_MS = 15000;
+const GENERATE_TIMEOUT_MS = 75000;
 const WALKING_ROUTE_URL = "https://routing.openstreetmap.de/routed-foot/route/v1/driving";
 const CUSTOM_THEME = "__custom__";
 const DEFAULT_THEME = "LGBTQI Landmarks";
@@ -48,11 +49,12 @@ function clearActiveHuntId() {
 
 async function apiRequest(path, options = {}) {
     const controller = new AbortController();
-    const timeoutId = setTimeout(() => controller.abort(), API_TIMEOUT_MS);
+    const { timeoutMs = API_TIMEOUT_MS, ...fetchOptions } = options;
+    const timeoutId = setTimeout(() => controller.abort(), timeoutMs);
 
     try {
         const response = await fetch(`${API_BASE}${path}`, {
-            ...options,
+            ...fetchOptions,
             signal: controller.signal,
             headers: {
                 ...(options.body ? { "Content-Type": "application/json" } : {}),
@@ -137,6 +139,20 @@ function MapRecenter({ position, routeCoordinates, focusPoints, focusKey }) {
     return null;
 }
 
+function MapLocate({ position, tick }) {
+    const map = useMap();
+    const latestPosition = useRef(position);
+    latestPosition.current = position;
+
+    useEffect(() => {
+        if (tick > 0 && latestPosition.current) {
+            map.setView(latestPosition.current, Math.max(map.getZoom(), 16));
+        }
+    }, [map, tick]);
+
+    return null;
+}
+
 function MapRouteBounds({ routeCoordinates }) {
     const map = useMap();
 
@@ -176,12 +192,10 @@ function searchZoneIcon(number, active) {
     });
 }
 
-async function findWalkingRoute(origin, destination, via = []) {
+async function findWalkingRoute(origin, destination) {
     const controller = new AbortController();
     const timeoutId = setTimeout(() => controller.abort(), API_TIMEOUT_MS);
-    const coordinates = [origin, ...via, destination]
-        .map(([latitude, longitude]) => `${longitude},${latitude}`)
-        .join(";");
+    const coordinates = `${origin[1]},${origin[0]};${destination[1]},${destination[0]}`;
 
     try {
         const response = await fetch(
@@ -248,6 +262,8 @@ function App() {
     const [destinationPosition, setDestinationPosition] = useState(null);
     const [routeCoordinates, setRouteCoordinates] = useState(null);
     const [playerPosition, setPlayerPosition] = useState(null);
+    const [hasLiveFix, setHasLiveFix] = useState(false);
+    const [locateTick, setLocateTick] = useState(0);
     const [gameType, setGameType] = useState(DEFAULT_THEME);
     const [themeChoice, setThemeChoice] = useState(CUSTOM_THEME);
     const [customTheme, setCustomTheme] = useState(DEFAULT_THEME);
@@ -334,24 +350,9 @@ function App() {
                 setGameType(hunt.game_type);
                 setDistance(Number(hunt.distance) || 1);
                 setStopCount(Number(hunt.num_sites) || stops.length);
-                if (hasStart) {
-                    setStartPosition(restoredStart);
-                    setPlayerPosition(restoredStart);
-                }
+                if (hasStart) setStartPosition(restoredStart);
+                setHasLiveFix(false);
                 setPhase("hunt");
-
-                if (hasStart) {
-                    try {
-                        const route = await findWalkingRoute(
-                            restoredStart,
-                            [stops[stops.length - 1].latitude, stops[stops.length - 1].longitude],
-                            stops.slice(0, -1).map((stop) => [stop.latitude, stop.longitude])
-                        );
-                        if (!cancelled) setRouteCoordinates(route.coordinates);
-                    } catch {
-                        // The route is decorative; the hunt is still playable without it.
-                    }
-                }
             } catch (error) {
                 if (cancelled) return;
                 if (/not found|\(404\)/i.test(error.message)) {
@@ -371,10 +372,10 @@ function App() {
     }, []);
 
     useEffect(() => {
-        if (phase !== "hunt" || huntId == null || nearbyClues <= savedClueLevel) return;
+        if (phase !== "hunt" || huntId == null || !hasLiveFix || nearbyClues <= savedClueLevel) return;
         setSavedClueLevel(nearbyClues);
         void saveProgress(huntId, { unlocked_clue_level: nearbyClues });
-    }, [phase, huntId, nearbyClues, savedClueLevel]);
+    }, [phase, huntId, hasLiveFix, nearbyClues, savedClueLevel]);
 
     useEffect(() => {
         if (phase !== "hunt" || !navigator.geolocation) return undefined;
@@ -384,7 +385,10 @@ function App() {
         const startWatch = (highAccuracy) => {
             if (watchId != null) navigator.geolocation.clearWatch(watchId);
             watchId = navigator.geolocation.watchPosition(
-                ({ coords }) => setPlayerPosition([coords.latitude, coords.longitude]),
+                ({ coords }) => {
+                    setPlayerPosition([coords.latitude, coords.longitude]);
+                    setHasLiveFix(true);
+                },
                 (error) => {
                     if (!fellBack && error.code === 3) {
                         fellBack = true;
@@ -423,9 +427,13 @@ function App() {
             navigator.geolocation.getCurrentPosition(
                 ({ coords }) => {
                     const position = [coords.latitude, coords.longitude];
-                    setStartPosition(position);
                     setPlayerPosition(position);
-                    setAddress("Current location");
+                    setHasLiveFix(true);
+                    setLocateTick((tick) => tick + 1);
+                    if (phase !== "hunt") {
+                        setStartPosition(position);
+                        setAddress("Current location");
+                    }
                 },
                 (error) => {
                     if (!fellBack && error.code === 3) {
@@ -512,6 +520,7 @@ function App() {
             const position = await resolveAddress();
             setStartPosition(position);
             setPlayerPosition(position);
+            setHasLiveFix(false);
             const destination = destinationAddress.trim()
                 ? await resolveGeocodedAddress(destinationAddress, "destination")
                 : null;
@@ -537,6 +546,7 @@ function App() {
             try {
                 await apiRequest(`/hunts/${hunt.id}/generate_locations`, {
                     method: "POST",
+                    timeoutMs: GENERATE_TIMEOUT_MS,
                     ...(route
                         ? {
                             body: JSON.stringify({
@@ -895,11 +905,12 @@ function App() {
                             focusPoints={focusPoints}
                             focusKey={focusKey}
                         />
+                        <MapLocate position={playerPosition} tick={locateTick} />
                         <MapRouteBounds routeCoordinates={routeCoordinates} />
                         {routeCoordinates && (
                             <Polyline
                                 positions={routeCoordinates}
-                                pathOptions={{ color: "#132F4B", weight: 5, opacity: 0.9 }}
+                                pathOptions={{ color: "#2563FF", weight: 4, opacity: 0.8 }}
                             />
                         )}
                         {destinationPosition && (
@@ -915,7 +926,7 @@ function App() {
                                     className: "player-pulse",
                                     color: "#FBFAF6",
                                     weight: 3,
-                                    fillColor: "#132F4B",
+                                    fillColor: "#2563FF",
                                     fillOpacity: 1,
                                 }}
                             >
@@ -941,7 +952,7 @@ function App() {
                                         center={zoneCenter}
                                         radius={120}
                                         pathOptions={{
-                                            color: index === activeIndex ? "#C23D20" : "#132F4B",
+                                            color: index === activeIndex ? "#2563FF" : "#14161A",
                                             weight: 2,
                                             fillColor: "#D3EBF0",
                                             fillOpacity: index === activeIndex ? 0.55 : 0.34,
