@@ -262,7 +262,9 @@ select {
     box-shadow: var(--shadow-float);
     border-radius: 9999px;
 }
-.locate-button img { width: 35px; height: 35px; object-fit: contain; }
+.locate-pin { display: block; width: 22px; height: 29px; }
+.footprint-icon-wrap { background: transparent; border: 0; }
+.footprint { display: block; width: 100%; height: 100%; }
 .map-legend { position: absolute; z-index: 500; right: 14px; bottom: 36px; display: flex; gap: 14px; background: var(--paper); box-shadow: var(--shadow-float); padding: 10px 12px; color: var(--ink); font-size: 9px; border-radius: 12px; }
 .legend-dot { display: inline-block; height: 7px; width: 7px; border-radius: 50%; margin-right: 5px; background: var(--signal); }
 .legend-dot--found { background: var(--map-wash); border: 1px solid var(--line-strong); }
@@ -505,7 +507,7 @@ select {
     .setup-form > .field-label:first-child { margin-top: 18px; }
     .stop-row select { width: 118px; }
     .locate-button { right: 10px; bottom: 56px; width: 44px; height: 44px; }
-    .locate-button img { width: 32px; height: 32px; }
+    .locate-pin { width: 20px; height: 26px; }
     .leaflet-top.leaflet-left .leaflet-control { margin-right: 10px; margin-top: 70px; }
     .map-legend { right: 10px; bottom: 34px; gap: 9px; padding: 8px; }
     .hunt-summary { flex-wrap: wrap; margin-bottom: 20px; }

@@ -4,10 +4,10 @@ import {
     CircleMarker,
     MapContainer,
     Marker,
-    Polyline,
     TileLayer,
     Tooltip,
     useMap,
+    useMapEvents,
 } from "react-leaflet";
 import L from "leaflet";
 
@@ -151,6 +151,90 @@ function MapLocate({ position, tick }) {
     }, [map, tick]);
 
     return null;
+}
+
+const FOOTPRINT_COLOR = "#C23D20";
+const FOOTPRINT_SIZE_PX = [12, 27];
+const FOOTPRINT_SPACING_PX = 30;
+const FOOTPRINT_STRIDE_OFFSET_PX = 5;
+
+function footprintIcon(bearing, isLeft) {
+    return L.divIcon({
+        className: "footprint-icon-wrap",
+        html: `<span class="footprint" style="transform:rotate(${bearing.toFixed(1)}deg)">`
+            + `<svg viewBox="0 0 14 32" width="${FOOTPRINT_SIZE_PX[0]}" height="${FOOTPRINT_SIZE_PX[1]}"`
+            + ` aria-hidden="true"${isLeft ? ' style="transform:scaleX(-1)"' : ""}>`
+            + `<path fill="${FOOTPRINT_COLOR}" d="M7 0C3.2 0 1 3.6 1 8c0 3.4 1 6 2 8.4.6 1.6 1 3 1 4.6h6c0-1.6.4-3 1-4.6 1-2.4 2-5 2-8.4C13 3.6 10.8 0 7 0z"/>`
+            + `<path fill="${FOOTPRINT_COLOR}" d="M4 24h6c.8 0 1.2 1 1 2.4C10.7 29.6 9.2 32 7 32s-3.7-2.4-4-5.6C2.8 25 3.2 24 4 24z"/>`
+            + "</svg></span>",
+        iconSize: FOOTPRINT_SIZE_PX,
+        iconAnchor: [FOOTPRINT_SIZE_PX[0] / 2, FOOTPRINT_SIZE_PX[1] / 2],
+    });
+}
+
+// Places alternating left/right footprints along a path, pointing the way it runs.
+function footprintsAlong(path, metersPerPixel, bounds) {
+    const spacing = FOOTPRINT_SPACING_PX * metersPerPixel;
+    const offset = FOOTPRINT_STRIDE_OFFSET_PX * metersPerPixel;
+    const prints = [];
+    let untilNext = spacing / 2;
+
+    for (let index = 0; index < path.length - 1; index += 1) {
+        const [lat1, lon1] = path[index];
+        const [lat2, lon2] = path[index + 1];
+        const length = distanceBetween([lat1, lon1], [lat2, lon2]);
+        if (length === 0) continue;
+
+        const lonScale = Math.cos(((lat1 + lat2) / 2) * Math.PI / 180);
+        const bearing = (Math.atan2((lon2 - lon1) * lonScale, lat2 - lat1) * 180 / Math.PI + 360) % 360;
+        const sideRadians = (bearing + 90) * Math.PI / 180;
+
+        let travelled = untilNext;
+        while (travelled <= length) {
+            const fraction = travelled / length;
+            const isLeft = prints.length % 2 === 0;
+            const side = isLeft ? -1 : 1;
+            const latitude = lat1 + (lat2 - lat1) * fraction
+                + (Math.cos(sideRadians) * offset * side) / 111320;
+            const longitude = lon1 + (lon2 - lon1) * fraction
+                + (Math.sin(sideRadians) * offset * side) / (111320 * Math.max(lonScale, 0.01));
+            if (bounds.contains([latitude, longitude])) {
+                prints.push({ position: [latitude, longitude], bearing, isLeft });
+            } else {
+                // Keep the left/right rhythm steady even for prints outside the view.
+                prints.push(null);
+            }
+            travelled += spacing;
+        }
+        untilNext = travelled - length;
+    }
+    return prints.filter(Boolean);
+}
+
+function FootprintTrail({ positions }) {
+    const map = useMap();
+    const [view, setView] = useState(() => ({ zoom: map.getZoom(), bounds: map.getBounds().pad(0.3) }));
+
+    useMapEvents({
+        zoomend: () => setView({ zoom: map.getZoom(), bounds: map.getBounds().pad(0.3) }),
+        moveend: () => setView({ zoom: map.getZoom(), bounds: map.getBounds().pad(0.3) }),
+    });
+
+    const prints = useMemo(() => {
+        const center = view.bounds.getCenter();
+        const metersPerPixel = 156543.03392 * Math.cos(center.lat * Math.PI / 180) / 2 ** view.zoom;
+        return footprintsAlong(positions, metersPerPixel, view.bounds);
+    }, [positions, view]);
+
+    return prints.map(({ position, bearing, isLeft }, index) => (
+        <Marker
+            key={`${index}-${position[0]}-${position[1]}`}
+            position={position}
+            icon={footprintIcon(bearing, isLeft)}
+            interactive={false}
+            keyboard={false}
+        />
+    ));
 }
 
 function MapRouteBounds({ routeCoordinates }) {
@@ -915,12 +999,7 @@ function App() {
                         />
                         <MapLocate position={playerPosition} tick={locateTick} />
                         <MapRouteBounds routeCoordinates={routeCoordinates} />
-                        {routeCoordinates && (
-                            <Polyline
-                                positions={routeCoordinates}
-                                pathOptions={{ color: "#2563FF", weight: 4, opacity: 0.8 }}
-                            />
-                        )}
+                        {routeCoordinates && <FootprintTrail positions={routeCoordinates} />}
                         {destinationPosition && (
                             <Marker position={destinationPosition} icon={destinationIcon()}>
                                 <Tooltip>Destination</Tooltip>
@@ -978,7 +1057,13 @@ function App() {
                         })}
                     </MapContainer>
                     <button className="locate-button" type="button" onClick={locateMe} aria-label="Locate me" title="Locate me">
-                        <img src="/gamesafoot-icon.png" alt="" />
+                        <svg className="locate-pin" viewBox="0 0 24 32" aria-hidden="true">
+                            <path
+                                fill="#C23D20"
+                                fillRule="evenodd"
+                                d="M12 0C5.4 0 0 5.4 0 12c0 9 12 20 12 20s12-11 12-20C24 5.4 18.6 0 12 0zm0 17a5 5 0 1 1 0-10 5 5 0 0 1 0 10z"
+                            />
+                        </svg>
                     </button>
                     {phase === "hunt" && (
                         <div className="map-legend">
