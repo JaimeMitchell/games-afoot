@@ -1,5 +1,5 @@
 
-from flask import Blueprint, jsonify, request, abort, make_response
+from flask import Blueprint, current_app, jsonify, request, abort, make_response
 from ..db import db
 from ..models.location import Location
 from ..models.hunt import Hunt
@@ -32,23 +32,46 @@ def lookup_address():
 
 @bp.post("", strict_slashes=False)
 def create_hunt():
-    request_body = request.get_json()
-
     try:
+        request_body = request.get_json(silent=True)
+        if not isinstance(request_body, dict):
+            return make_response(
+                jsonify({"error": "A JSON object is required."}), 400
+            )
+
+        required_fields = (
+            "start_latitude",
+            "start_longitude",
+            "distance",
+            "num_sites",
+            "game_type",
+        )
+        missing_fields = [field for field in required_fields if field not in request_body]
+        if missing_fields:
+            return make_response(
+                jsonify({"error": f"Missing required fields: {', '.join(missing_fields)}"}),
+                400,
+            )
+
+        db.create_all()
         new_hunt = Hunt(
-            start_latitude=request_body['start_latitude'],
-            start_longitude=request_body['start_longitude'],
-            distance=request_body['distance'],
-            num_sites=request_body['num_sites'],
-            game_type=request_body['game_type']
+            start_latitude=str(request_body["start_latitude"]),
+            start_longitude=str(request_body["start_longitude"]),
+            distance=str(request_body["distance"]),
+            num_sites=str(request_body["num_sites"]),
+            game_type=str(request_body["game_type"]),
         )
         db.session.add(new_hunt)
         db.session.commit()
 
         return make_response(new_hunt.to_dict(), 201)
-
-    except KeyError as e:
-        abort(make_response({"message": f"missing required value: {e}"}, 400))
+    except Exception as error:
+        current_app.logger.exception("Failed to create a hunt")
+        try:
+            db.session.rollback()
+        except Exception:
+            current_app.logger.exception("Failed to roll back failed hunt creation")
+        return make_response(jsonify({"error": str(error)}), 500)
 
 @bp.get("", strict_slashes=False)
 def get_hunts():
@@ -99,12 +122,19 @@ def add_locations(char_id):
     if hunt.locations:
         return make_response(jsonify(f"Locations already generated for Hunt ID {hunt.id}"), 201)
 
+    request_body = request.get_json(silent=True) or {}
+    if not isinstance(request_body, dict):
+        return make_response(jsonify({"error": "A JSON object is required."}), 400)
+
     try:
-        locations = generate_locations(hunt)
+        locations = generate_locations(
+            hunt,
+            route_coordinates=request_body.get("route_coordinates"),
+        )
     except PlaceServiceError as error:
-        return make_response(jsonify({"message": str(error)}), 502)
-    except (TypeError, ValueError):
-        return make_response(jsonify({"message": "Hunt radius or stop count is invalid."}), 400)
+        return make_response(jsonify({"error": str(error)}), 502)
+    except (TypeError, ValueError) as error:
+        return make_response(jsonify({"error": str(error)}), 400)
 
     # Add new locations to the database
     try:
@@ -128,9 +158,10 @@ def add_locations(char_id):
 
     except SQLAlchemyError as e:
         db.session.rollback()
-        return make_response(jsonify(f"Failed to add locations: {str(e)}"), 500)
+        current_app.logger.exception("Failed to save locations for hunt %s", hunt.id)
+        return make_response(jsonify({"error": f"Failed to save hunt stops: {e}"}), 500)
 
-def generate_locations(hunt):
+def generate_locations(hunt, route_coordinates=None):
     latitude = float(hunt.start_latitude)
     longitude = float(hunt.start_longitude)
     distance_miles = float(hunt.distance)
@@ -147,6 +178,7 @@ def generate_locations(hunt):
         distance_miles,
         count,
         hunt.game_type,
+        route_coordinates=route_coordinates,
     )
 
 

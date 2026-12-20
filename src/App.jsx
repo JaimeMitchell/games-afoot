@@ -1,8 +1,10 @@
-import { useEffect, useMemo, useState } from "react";
+import { Fragment, useEffect, useMemo, useRef, useState } from "react";
 import {
+    Circle,
     CircleMarker,
     MapContainer,
     Marker,
+    Polyline,
     TileLayer,
     Tooltip,
     useMap,
@@ -10,9 +12,14 @@ import {
 import L from "leaflet";
 
 const API_BASE = (import.meta.env.VITE_API_URL || "/api").replace(/\/$/, "");
-const DEFAULT_CENTER = [47.6062, -122.3321];
-const ARRIVAL_RADIUS_METERS = 45;
+const DEFAULT_CENTER = [40.7128, -74.0060];
+const DEFAULT_ORIGIN_ADDRESS = "New York City";
+const ARRIVAL_RADIUS_METERS = 15.24;
+const GPS_FALLBACK_RADIUS_METERS = 36.576;
 const API_TIMEOUT_MS = 15000;
+const WALKING_ROUTE_URL = "https://routing.openstreetmap.de/routed-foot/route/v1/driving";
+const CUSTOM_THEME = "__custom__";
+const DEFAULT_THEME = "LGBTQI Landmarks";
 
 async function apiRequest(path, options = {}) {
     const controller = new AbortController();
@@ -34,8 +41,11 @@ async function apiRequest(path, options = {}) {
             : await response.text();
 
         if (!response.ok) {
-            const detail =
-                body && typeof body === "object" ? body.message : body;
+            const detail = body && typeof body === "object"
+                ? body.error || body.message
+                : typeof body === "string" && !/^\s*</.test(body)
+                    ? body
+                    : null;
             throw new Error(detail || `Request failed (${response.status})`);
         }
 
@@ -82,12 +92,25 @@ function normalizeLocations(payload) {
     );
 }
 
-function MapRecenter({ position }) {
+function MapRecenter({ position, routeCoordinates }) {
     const map = useMap();
 
     useEffect(() => {
+        if (routeCoordinates?.length > 1) return;
         if (position) map.setView(position, Math.max(map.getZoom(), 14));
-    }, [map, position]);
+    }, [map, position, routeCoordinates]);
+
+    return null;
+}
+
+function MapRouteBounds({ routeCoordinates }) {
+    const map = useMap();
+
+    useEffect(() => {
+        if (routeCoordinates?.length > 1) {
+            map.fitBounds(routeCoordinates, { padding: [36, 36] });
+        }
+    }, [map, routeCoordinates]);
 
     return null;
 }
@@ -101,18 +124,98 @@ function pinIcon(number, status) {
     });
 }
 
-function formatDistance(meters) {
+function destinationIcon() {
+    return L.divIcon({
+        className: "destination-icon-wrap",
+        html: '<span class="destination-pin" aria-hidden="true"></span>',
+        iconSize: [36, 44],
+        iconAnchor: [18, 40],
+    });
+}
+
+function searchZoneIcon(number, active) {
+    return L.divIcon({
+        className: "search-zone-marker",
+        html: `<span class="search-zone-pin${active ? " search-zone-pin--active" : ""}">${number}</span>`,
+        iconSize: [28, 28],
+        iconAnchor: [14, 14],
+    });
+}
+
+async function findWalkingRoute(origin, destination) {
+    const controller = new AbortController();
+    const timeoutId = setTimeout(() => controller.abort(), API_TIMEOUT_MS);
+    const coordinates = `${origin[1]},${origin[0]};${destination[1]},${destination[0]}`;
+
+    try {
+        const response = await fetch(
+            `${WALKING_ROUTE_URL}/${coordinates}?overview=full&geometries=geojson&steps=false`,
+            { signal: controller.signal }
+        );
+        if (!response.ok) throw new Error(`Walking route request failed (${response.status}).`);
+
+        const result = await response.json();
+        const route = result.routes?.[0];
+        if (result.code !== "Ok" || !Array.isArray(route?.geometry?.coordinates)) {
+            throw new Error("No walking route was found between those addresses.");
+        }
+
+        return {
+            coordinates: route.geometry.coordinates.map(([longitude, latitude]) => [
+                latitude,
+                longitude,
+            ]),
+            distance: route.distance,
+        };
+    } catch (error) {
+        if (error.name === "AbortError") {
+            throw new Error("The walking route service took too long to respond.");
+        }
+        throw error;
+    } finally {
+        clearTimeout(timeoutId);
+    }
+}
+
+function thinRouteCoordinates(coordinates, maxPoints = 250) {
+    if (coordinates.length <= maxPoints) return coordinates;
+    return Array.from({ length: maxPoints }, (_, index) =>
+        coordinates[Math.round(index * (coordinates.length - 1) / (maxPoints - 1))]
+    );
+}
+
+function formatDistance(meters, unit) {
+    if (unit === "imperial") {
+        const feet = meters * 3.28084;
+        if (feet < 1056) return `${Math.max(1, Math.round(feet))} ft`;
+        return `${(meters / 1609.344).toFixed(1)} mi`;
+    }
     if (meters < 1000) return `${Math.max(1, Math.round(meters))} m`;
     return `${(meters / 1000).toFixed(1)} km`;
 }
 
+function offsetSearchZone(location, index) {
+    const angle = (index * 137.508 + 32) * (Math.PI / 180);
+    const eastMeters = Math.cos(angle) * 45;
+    const northMeters = Math.sin(angle) * 45;
+    const latitude = location.latitude + northMeters / 111320;
+    const longitude = location.longitude
+        + eastMeters / (111320 * Math.cos(location.latitude * Math.PI / 180));
+    return [latitude, longitude];
+}
+
 function App() {
     const [phase, setPhase] = useState("setup");
-    const [address, setAddress] = useState("");
-    const [startPosition, setStartPosition] = useState(null);
+    const [address, setAddress] = useState(DEFAULT_ORIGIN_ADDRESS);
+    const [destinationAddress, setDestinationAddress] = useState("");
+    const [startPosition, setStartPosition] = useState(DEFAULT_CENTER);
+    const [destinationPosition, setDestinationPosition] = useState(null);
+    const [routeCoordinates, setRouteCoordinates] = useState(null);
     const [playerPosition, setPlayerPosition] = useState(null);
-    const [gameType, setGameType] = useState("Hidden history");
-    const [distance, setDistance] = useState(2);
+    const [gameType, setGameType] = useState(DEFAULT_THEME);
+    const [themeChoice, setThemeChoice] = useState(CUSTOM_THEME);
+    const [customTheme, setCustomTheme] = useState(DEFAULT_THEME);
+    const [distance, setDistance] = useState(1);
     const [stopCount, setStopCount] = useState(4);
     const [locations, setLocations] = useState([]);
     const [activeIndex, setActiveIndex] = useState(0);
@@ -120,6 +223,9 @@ function App() {
     const [huntId, setHuntId] = useState(null);
     const [busy, setBusy] = useState(false);
     const [notice, setNotice] = useState("");
+    const [showHowToPlay, setShowHowToPlay] = useState(false);
+    const [unit, setUnit] = useState("imperial");
+    const destinationPreviewRequest = useRef(0);
 
     const activeLocation = locations[activeIndex];
     const center = playerPosition || startPosition || DEFAULT_CENTER;
@@ -130,11 +236,12 @@ function App() {
         ])
         : Number.POSITIVE_INFINITY;
     const isNear = activeDistance <= ARRIVAL_RADIUS_METERS;
-    const unlockedClues = activeDistance <= 200
+    const isInGpsFallback = activeDistance <= GPS_FALLBACK_RADIUS_METERS && !isNear;
+    const unlockedClues = activeDistance <= 120
         ? 3
-        : activeDistance <= 500
+        : activeDistance <= 400
             ? 2
-            : activeDistance <= 1000
+            : activeDistance <= 1200
                 ? 1
                 : 0;
     const score = visited.length * 100;
@@ -143,14 +250,37 @@ function App() {
     useEffect(() => {
         if (phase !== "hunt" || !navigator.geolocation) return undefined;
 
-        const watchId = navigator.geolocation.watchPosition(
-            ({ coords }) => setPlayerPosition([coords.latitude, coords.longitude]),
-            (error) => setNotice(`Location unavailable: ${error.message}`),
-            { enableHighAccuracy: true, maximumAge: 5000, timeout: 15000 }
-        );
+        let watchId;
+        let fellBack = false;
+        const startWatch = (highAccuracy) => {
+            if (watchId != null) navigator.geolocation.clearWatch(watchId);
+            watchId = navigator.geolocation.watchPosition(
+                ({ coords }) => setPlayerPosition([coords.latitude, coords.longitude]),
+                (error) => {
+                    if (!fellBack && error.code === 3) {
+                        fellBack = true;
+                        startWatch(false);
+                        return;
+                    }
+                    setNotice(`Location unavailable: ${error.message}`);
+                },
+                { enableHighAccuracy: highAccuracy, maximumAge: 30000, timeout: 10000 }
+            );
+        };
+        startWatch(true);
 
         return () => navigator.geolocation.clearWatch(watchId);
     }, [phase]);
+
+    useEffect(() => {
+        if (!showHowToPlay) return undefined;
+
+        const closeOnEscape = (event) => {
+            if (event.key === "Escape") setShowHowToPlay(false);
+        };
+        window.addEventListener("keydown", closeOnEscape);
+        return () => window.removeEventListener("keydown", closeOnEscape);
+    }, [showHowToPlay]);
 
     const locateMe = () => {
         setNotice("");
@@ -159,21 +289,38 @@ function App() {
             return;
         }
 
-        navigator.geolocation.getCurrentPosition(
-            ({ coords }) => {
-                const position = [coords.latitude, coords.longitude];
-                setStartPosition(position);
-                setPlayerPosition(position);
-                setAddress("Current location");
-            },
-            (error) => setNotice(`Could not get your location: ${error.message}`),
-            { enableHighAccuracy: true, timeout: 15000 }
-        );
+        let fellBack = false;
+        const requestLocation = (highAccuracy) => {
+            navigator.geolocation.getCurrentPosition(
+                ({ coords }) => {
+                    const position = [coords.latitude, coords.longitude];
+                    setStartPosition(position);
+                    setPlayerPosition(position);
+                    setAddress("Current location");
+                },
+                (error) => {
+                    if (!fellBack && error.code === 3) {
+                        fellBack = true;
+                        requestLocation(false);
+                        return;
+                    }
+                    setNotice(`Could not get your location: ${error.message}`);
+                },
+                { enableHighAccuracy: highAccuracy, maximumAge: 30000, timeout: 10000 }
+            );
+        };
+        requestLocation(true);
     };
 
     const resolveAddress = async () => {
         const query = address.trim();
-        if (!query || query === "Current location") {
+        if (!query) {
+            throw new Error("Enter a starting address or use your current location.");
+        }
+        if (startPosition && (query === "Current location" || query === DEFAULT_ORIGIN_ADDRESS)) {
+            return startPosition;
+        }
+        if (query === "Current location") {
             if (startPosition) return startPosition;
             throw new Error("Enter an address or use your current location.");
         }
@@ -182,15 +329,67 @@ function App() {
         return [Number(result.latitude), Number(result.longitude)];
     };
 
+    const resolveGeocodedAddress = async (value, label) => {
+        const query = value.trim();
+        if (!query) throw new Error(`Enter a ${label} address.`);
+        const result = await apiRequest(`/geocode?q=${encodeURIComponent(query)}`);
+        const position = [Number(result.latitude), Number(result.longitude)];
+        if (!position.every(Number.isFinite)) {
+            throw new Error(`The ${label} address could not be located.`);
+        }
+        return position;
+    };
+
+    const previewDestination = async (value) => {
+        const requestId = ++destinationPreviewRequest.current;
+        const query = value.trim();
+        if (!query) return;
+
+        setNotice("");
+        try {
+            const [origin, destination] = await Promise.all([
+                resolveAddress(),
+                resolveGeocodedAddress(query, "destination"),
+            ]);
+            if (requestId !== destinationPreviewRequest.current) return;
+            const route = await findWalkingRoute(origin, destination);
+            if (requestId !== destinationPreviewRequest.current) return;
+            setStartPosition(origin);
+            setDestinationPosition(destination);
+            setRouteCoordinates(route.coordinates);
+        } catch (error) {
+            if (requestId !== destinationPreviewRequest.current) return;
+            setDestinationPosition(null);
+            setRouteCoordinates(null);
+            setNotice(error.error || error.message || "Unable to preview this destination.");
+        }
+    };
+
     const startHunt = async (event) => {
         event.preventDefault();
+        destinationPreviewRequest.current += 1;
         setBusy(true);
         setNotice("");
 
         try {
+            const selectedTheme = themeChoice === CUSTOM_THEME
+                ? customTheme.trim()
+                : themeChoice;
+            if (!selectedTheme) {
+                throw new Error("Enter a theme for your hunt.");
+            }
+
             const position = await resolveAddress();
             setStartPosition(position);
             setPlayerPosition(position);
+            const destination = destinationAddress.trim()
+                ? await resolveGeocodedAddress(destinationAddress, "destination")
+                : null;
+            const route = destination
+                ? await findWalkingRoute(position, destination)
+                : null;
+            setDestinationPosition(destination);
+            setRouteCoordinates(route?.coordinates || null);
 
             const hunt = await apiRequest("/hunts", {
                 method: "POST",
@@ -199,7 +398,7 @@ function App() {
                     start_longitude: String(position[1]),
                     distance: String(distance),
                     num_sites: String(stopCount),
-                    game_type: gameType,
+                    game_type: selectedTheme,
                 }),
             });
             if (!hunt?.id) throw new Error("The server did not return a hunt ID.");
@@ -207,6 +406,13 @@ function App() {
             setHuntId(hunt.id);
             await apiRequest(`/hunts/${hunt.id}/generate_locations`, {
                 method: "POST",
+                ...(route
+                    ? {
+                        body: JSON.stringify({
+                            route_coordinates: thinRouteCoordinates(route.coordinates),
+                        }),
+                    }
+                    : {}),
             });
             const result = await apiRequest(`/hunts/${hunt.id}/locations`);
             const stops = normalizeLocations(result);
@@ -215,18 +421,21 @@ function App() {
             }
 
             setLocations(stops);
+            setGameType(selectedTheme);
             setActiveIndex(0);
             setVisited([]);
+            setRouteCoordinates(route?.coordinates || null);
+            setDestinationPosition(destination);
             setPhase("hunt");
         } catch (error) {
-            setNotice(error.message || "Unable to start a hunt right now.");
+            setNotice(error.error || error.message || "Unable to start a hunt right now.");
         } finally {
             setBusy(false);
         }
     };
 
-    const completeStop = () => {
-        if (!activeLocation || !isNear) return;
+    const completeStop = (allowGpsFallback = false) => {
+        if (!activeLocation || (!isNear && !allowGpsFallback)) return;
         setVisited((current) =>
             current.includes(activeIndex) ? current : [...current, activeIndex]
         );
@@ -235,12 +444,20 @@ function App() {
         }
     };
 
+    const confirmGpsStop = () => {
+        if (!activeLocation || !isInGpsFallback) return;
+        completeStop(true);
+    };
+
     const resetHunt = () => {
+        destinationPreviewRequest.current += 1;
         setPhase("setup");
         setLocations([]);
         setVisited([]);
         setActiveIndex(0);
         setHuntId(null);
+        setRouteCoordinates(null);
+        setDestinationPosition(null);
         setNotice("");
     };
 
@@ -251,7 +468,7 @@ function App() {
         const status = visited.includes(index)
             ? "found"
             : index === activeIndex
-                ? meters <= 200
+                ? meters <= 120
                     ? "near"
                     : "active"
                 : "waiting";
@@ -262,28 +479,35 @@ function App() {
         <main className="app-shell">
             <header className="topbar">
                 <a className="wordmark" href="/" aria-label="Games Afoot home">
-                    <img src="/brand/gamesafoot.svg" alt="Games Afoot" />
+                    <img src="/gamesafoot-logo.png" alt="Games Afoot" />
                 </a>
-                <div className="topbar-note">
-                    <span className="live-dot" />
-                    {phase === "hunt" ? "FIELD MODE" : "YOUR CITY, REIMAGINED"}
+                <div className="topbar-actions">
+                    <button
+                        className="unit-toggle"
+                        type="button"
+                        aria-label={`Switch to ${unit === "imperial" ? "metric" : "imperial"} units`}
+                        onClick={() => setUnit((current) => current === "imperial" ? "metric" : "imperial")}
+                    >
+                        <span className={unit === "imperial" ? "active" : ""}>MI</span>
+                        <i aria-hidden="true">/</i>
+                        <span className={unit === "metric" ? "active" : ""}>KM</span>
+                    </button>
+                    <button
+                        className="about-link"
+                        type="button"
+                        onClick={() => setShowHowToPlay(true)}
+                    >
+                        HOW TO PLAY <span aria-hidden="true">↗</span>
+                    </button>
                 </div>
-                <a className="about-link" href="#how-it-works">HOW TO PLAY <span>↗</span></a>
             </header>
 
             <section className="workspace">
                 <aside className="side-panel">
                     {phase === "setup" ? (
                         <div className="setup-content">
-                            <p className="eyebrow"><span>01</span> THE ART OF WANDERING</p>
-                            <h1>Take the<br /><em>long way.</em></h1>
-                            <p className="intro-copy">
-                                A little curiosity can turn any walk into a story.
-                                Pick a starting point and we’ll find the trail.
-                            </p>
-
                             <form className="setup-form" onSubmit={startHunt}>
-                                <label className="field-label" htmlFor="start-point">STARTING POINT</label>
+                                <label className="field-label" htmlFor="start-point">START ADDRESS</label>
                                 <div className="location-field">
                                     <span className="field-icon" aria-hidden="true">⌖</span>
                                     <input
@@ -295,25 +519,72 @@ function App() {
                                         }}
                                         placeholder="Address, neighborhood, or landmark"
                                         autoComplete="street-address"
+                                        required
                                     />
                                 </div>
                                 <button className="gps-link" type="button" onClick={locateMe}>
-                                    <span aria-hidden="true">◎</span> USE MY CURRENT LOCATION
+                                    <img src="/gamesafoot-icon.png" alt="" /> Use my current location
                                 </button>
 
-                                <div className="form-rule" />
-                                <label className="field-label" htmlFor="theme">CHOOSE YOUR CURIOSITY</label>
-                                <select id="theme" value={gameType} onChange={(event) => setGameType(event.target.value)}>
+                                <label className="field-label destination-label" htmlFor="destination-point">
+                                    DESTINATION <span>OPTIONAL</span>
+                                </label>
+                                <div className="location-field">
+                                    <span className="field-icon" aria-hidden="true">●</span>
+                                    <input
+                                        id="destination-point"
+                                        value={destinationAddress}
+                                        onChange={(event) => {
+                                            destinationPreviewRequest.current += 1;
+                                            setDestinationAddress(event.target.value);
+                                            setDestinationPosition(null);
+                                            setRouteCoordinates(null);
+                                            setNotice("");
+                                        }}
+                                        onBlur={(event) => {
+                                            if (event.relatedTarget?.type !== "submit") {
+                                                void previewDestination(event.currentTarget.value);
+                                            }
+                                        }}
+                                        placeholder="Address or place name"
+                                        autoComplete="street-address"
+                                    />
+                                </div>
+
+                                <label className="field-label theme-label" htmlFor="theme">THEME</label>
+                                <select
+                                    id="theme"
+                                    value={themeChoice}
+                                    onChange={(event) => setThemeChoice(event.target.value)}
+                                >
                                     <option>Hidden history</option>
                                     <option>Architecture &amp; design</option>
                                     <option>Art & culture</option>
                                     <option>Green spaces</option>
                                     <option>Local favorites</option>
+                                    <option value={CUSTOM_THEME}>Custom theme</option>
                                 </select>
+                                {themeChoice === CUSTOM_THEME && (
+                                    <div className="custom-theme-field">
+                                        <label className="field-label" htmlFor="custom-theme">CUSTOM THEME</label>
+                                        <input
+                                            id="custom-theme"
+                                            type="text"
+                                            maxLength={80}
+                                            value={customTheme}
+                                            onChange={(event) => setCustomTheme(event.target.value)}
+                                            placeholder="Enter a theme"
+                                            required
+                                        />
+                                    </div>
+                                )}
 
                                 <div className="range-row">
-                                    <label className="field-label" htmlFor="distance">WALKING RADIUS</label>
-                                    <output htmlFor="distance">{distance} <small>mi</small></output>
+                                    <label className="field-label" htmlFor="distance">WALKING DISTANCE</label>
+                                    <output htmlFor="distance">
+                                        {unit === "imperial" ? distance : (distance * 1.609344).toFixed(1)}
+                                        <small>{unit === "imperial" ? "mi" : "km"}</small>
+                                    </output>
                                 </div>
                                 <input
                                     className="range-input"
@@ -324,10 +595,13 @@ function App() {
                                     value={distance}
                                     onChange={(event) => setDistance(event.target.value)}
                                 />
-                                <div className="range-ends"><span>1 mile</span><span>8 miles</span></div>
+                                <div className="range-ends">
+                                    <span>{unit === "imperial" ? "1 mile" : "1.6 km"}</span>
+                                    <span>{unit === "imperial" ? "8 miles" : "12.9 km"}</span>
+                                </div>
 
                                 <div className="range-row stop-row">
-                                    <label className="field-label" htmlFor="stops">NUMBER OF STOPS</label>
+                                    <label className="field-label" htmlFor="stops">STOPS</label>
                                     <select id="stops" value={stopCount} onChange={(event) => setStopCount(event.target.value)}>
                                         {[3, 4, 5, 6].map((count) => (
                                             <option key={count} value={count}>{count} stops</option>
@@ -337,37 +611,46 @@ function App() {
 
                                 {notice && <p className="notice" role="alert">{notice}</p>}
                                 <button className="primary-button" type="submit" disabled={busy}>
-                                    {busy ? "Creating your hunt…" : "Start a hunt"} <span aria-hidden="true">→</span>
+                                    {busy ? "Creating hunt…" : "Start Hunt"} <span aria-hidden="true">→</span>
                                 </button>
                             </form>
-
-                            <div className="panel-footnote" id="how-it-works">
-                                <span className="footnote-icon">✳</span>
-                                <p><b>Made for meandering.</b><br />Address lookups go to OpenStreetMap; your hunt and stops are saved to the configured database.</p>
-                            </div>
                         </div>
                     ) : (
                         <div className="hunt-content">
-                            <p className="eyebrow"><span>FIELD NOTES</span> / HUNT {huntId}</p>
+                            <p className="eyebrow">HUNT {huntId}</p>
                             {isComplete ? (
                                 <>
-                                    <div className="completion-stamp">✳</div>
-                                    <h1>Well <em>wandered.</em></h1>
-                                    <p className="intro-copy">You found every stop and made a day of it.</p>
+                                    <h1>Hunt complete</h1>
                                     <div className="score-card">
-                                        <span>YOUR FIELD SCORE</span>
+                                        <span>SCORE</span>
                                         <strong>{score}</strong>
-                                        <small>{visited.length} discoveries made</small>
+                                        <small>{visited.length} stops found</small>
                                     </div>
                                     <button className="primary-button" type="button" onClick={resetHunt}>
-                                        Plan another walk <span aria-hidden="true">→</span>
+                                        New Hunt <span aria-hidden="true">→</span>
                                     </button>
                                 </>
                             ) : activeLocation && (
                                 <>
                                     <div className="hunt-summary">
                                         <span className="summary-tag">{gameType}</span>
-                                        <span className="summary-tag">{distance} MILE LOOP</span>
+                                        <span className="summary-tag">
+                                            {unit === "imperial" ? `${distance} MILE LOOP` : `${(distance * 1.609344).toFixed(1)} KM LOOP`}
+                                        </span>
+                                    </div>
+                                    <div
+                                        className="step-progress"
+                                        aria-label={`${visited.length + 1} of ${locations.length} stops`}
+                                        style={{ "--steps": locations.length }}
+                                    >
+                                        {locations.map((location, index) => (
+                                            <span
+                                                key={location.id ?? index}
+                                                className={visited.includes(index) ? "complete" : index === activeIndex ? "active" : ""}
+                                            >
+                                                {visited.includes(index) ? "✓" : index + 1}
+                                            </span>
+                                        ))}
                                     </div>
                                     <div className="progress-heading">
                                         <p className="eyebrow"><span>STOP {String(activeIndex + 1).padStart(2, "0")}</span> OF {String(locations.length).padStart(2, "0")}</p>
@@ -377,27 +660,37 @@ function App() {
                                         <span style={{ width: `${(visited.length / locations.length) * 100}%` }} />
                                     </div>
                                     <h1 className="stop-title">
-                                        {unlockedClues >= 3 ? activeLocation.name : "The next discovery"}
+                                        {unlockedClues >= 3 ? activeLocation.name : "Next location"}
                                     </h1>
                                     <p className="distance-readout">
                                         <span className={`distance-dot ${isNear ? "distance-dot--near" : ""}`} />
-                                        {playerPosition ? `${formatDistance(activeDistance)} from you` : "Waiting for your location"}
+                                        <strong className="distance-badge">
+                                            {playerPosition ? `${formatDistance(activeDistance, unit)} from you` : "Waiting for your location"}
+                                        </strong>
                                     </p>
 
                                     <section className="clue-card" aria-live="polite">
                                         <div className="card-kicker"><span>YOUR CLUES</span><span>{Math.min(unlockedClues, activeLocation.clues.length)} / {activeLocation.clues.length || 3} REVEALED</span></div>
-                                        {unlockedClues === 0 ? (
-                                            <div className="locked-clue">
-                                                <span className="clue-number">01</span>
-                                                <p>Your first clue will appear when you’re within 1 km.</p>
-                                                <span className="lock-symbol">⌑</span>
-                                            </div>
-                                        ) : activeLocation.clues.slice(0, unlockedClues).map((clue, index) => (
-                                            <div className="revealed-clue" key={`${activeLocation.id}-${index}`}>
-                                                <span className="clue-number">{String(index + 1).padStart(2, "0")}</span>
-                                                <p>{clue}</p>
-                                            </div>
-                                        ))}
+                                        {Array.from({ length: 3 }, (_, index) => {
+                                            const clue = activeLocation.clues[index];
+                                            const isUnlocked = index < unlockedClues && Boolean(clue);
+                                            const unlockDistances = [1200, 400, 120];
+                                            return isUnlocked ? (
+                                                <div className="revealed-clue" key={`${activeLocation.id}-${index}`}>
+                                                    <span className="clue-number">{String(index + 1).padStart(2, "0")}</span>
+                                                    <p><b>CLUE {index + 1}</b><br />{clue}</p>
+                                                </div>
+                                            ) : (
+                                                <div className="locked-clue" key={`${activeLocation.id}-${index}`}>
+                                                    <span className="clue-number">{String(index + 1).padStart(2, "0")}</span>
+                                                    <p>
+                                                        <b>CLUE {index + 1}</b><br />
+                                                        Unlock within {formatDistance(unlockDistances[index], unit)}.
+                                                    </p>
+                                                    <span className="lock-symbol" aria-hidden="true">⌑</span>
+                                                </div>
+                                            );
+                                        })}
                                         {unlockedClues > 0 && unlockedClues < activeLocation.clues.length && (
                                             <p className="next-clue-note">Get closer to uncover the next hint.</p>
                                         )}
@@ -405,66 +698,142 @@ function App() {
 
                                     <div className={`arrival-card ${isNear ? "arrival-card--ready" : ""}`}>
                                         <span className="arrival-symbol">{isNear ? "✳" : "↗"}</span>
-                                        <p>{isNear ? "You’re at the spot." : "Keep wandering toward the pin."}<small>{isNear ? activeLocation.description : "Your next discovery is waiting."}</small></p>
+                                        <p>{isNear ? "Within 50 feet." : "Approach the search zone."}<small>{isNear ? activeLocation.description : "The exact location appears when found."}</small></p>
                                     </div>
                                     <button className="primary-button" type="button" onClick={completeStop} disabled={!isNear}>
-                                        {isNear ? "Mark this discovery" : "Get within 45 meters"} <span aria-hidden="true">→</span>
+                                        {isNear
+                                            ? "Mark this discovery"
+                                            : unit === "imperial"
+                                                ? "Get within 50 ft"
+                                                : "Get within 15 m"} <span aria-hidden="true">→</span>
                                     </button>
+                                    {isInGpsFallback && (
+                                        <button className="gps-confirm-button" type="button" onClick={confirmGpsStop}>
+                                            GPS drifting? Confirm I'm here
+                                        </button>
+                                    )}
                                 </>
                             )}
                             {notice && <p className="notice" role="status">{notice}</p>}
-                            <button className="quiet-button" type="button" onClick={resetHunt}>← END THIS WALK</button>
+                            <button className="quiet-button" type="button" onClick={resetHunt}>End Hunt</button>
                         </div>
                     )}
                 </aside>
 
                 <section className="map-panel" aria-label="Hunt map">
-                    <div className="map-badge"><img src="/mark.svg" alt="" /> {phase === "hunt" ? "YOUR WALK, UNFOLDING" : "A WORLD TO DISCOVER"}</div>
-                    <div className="map-note">{phase === "hunt" ? "Trust your curiosity." : "Search. Walk. Arrive."}</div>
-                    <MapContainer center={center} zoom={13} scrollWheelZoom>
+                    <div className="map-badge">HUNT MAP</div>
+                    <MapContainer center={center} zoom={14} scrollWheelZoom>
                         <TileLayer
                             attribution='&copy; <a href="https://www.openstreetmap.org/copyright">OpenStreetMap</a>'
                             url="https://{s}.tile.openstreetmap.org/{z}/{x}/{y}.png"
                         />
-                        <MapRecenter position={center} />
+                        <MapRecenter position={center} routeCoordinates={routeCoordinates} />
+                        <MapRouteBounds routeCoordinates={routeCoordinates} />
+                        {routeCoordinates && (
+                            <Polyline
+                                positions={routeCoordinates}
+                                pathOptions={{ color: "#132F4B", weight: 5, opacity: 0.9 }}
+                            />
+                        )}
+                        {destinationPosition && (
+                            <Marker position={destinationPosition} icon={destinationIcon()}>
+                                <Tooltip>Destination</Tooltip>
+                            </Marker>
+                        )}
                         {playerPosition && (
                             <CircleMarker
                                 center={playerPosition}
                                 radius={9}
-                                pathOptions={{ color: "#fff", weight: 3, fillColor: "#266384", fillOpacity: 1 }}
+                                pathOptions={{
+                                    className: "player-pulse",
+                                    color: "#FBFAF6",
+                                    weight: 3,
+                                    fillColor: "#132F4B",
+                                    fillOpacity: 1,
+                                }}
                             >
                                 <Tooltip>You are here</Tooltip>
                             </CircleMarker>
                         )}
-                        {markers.map(({ location, index, status }) => (
-                            <Marker
-                                key={location.id ?? `${location.latitude}-${location.longitude}`}
-                                position={[location.latitude, location.longitude]}
-                                icon={pinIcon(index + 1, status)}
-                            >
-                                <Tooltip>
-                                    {visited.includes(index) ? location.name : `Stop ${index + 1}`}
-                                </Tooltip>
-                            </Marker>
-                        ))}
+                        {markers.map(({ location, index, status }) => {
+                            if (visited.includes(index)) {
+                                return (
+                                    <Marker
+                                        key={location.id ?? `${location.latitude}-${location.longitude}`}
+                                        position={[location.latitude, location.longitude]}
+                                        icon={pinIcon(index + 1, status)}
+                                    >
+                                        <Tooltip>{location.name}</Tooltip>
+                                    </Marker>
+                                );
+                            }
+                            const zoneCenter = offsetSearchZone(location, index);
+                            return (
+                                <Fragment key={`zone-${location.id ?? index}`}>
+                                    <Circle
+                                        center={zoneCenter}
+                                        radius={120}
+                                        pathOptions={{
+                                            color: index === activeIndex ? "#C23D20" : "#132F4B",
+                                            weight: 2,
+                                            fillColor: "#D3EBF0",
+                                            fillOpacity: index === activeIndex ? 0.55 : 0.34,
+                                            dashArray: index === activeIndex ? "8 7" : undefined,
+                                        }}
+                                    />
+                                    <Marker
+                                        position={zoneCenter}
+                                        icon={searchZoneIcon(index + 1, index === activeIndex)}
+                                    >
+                                        <Tooltip direction="top">Search zone {index + 1}</Tooltip>
+                                    </Marker>
+                                </Fragment>
+                            );
+                        })}
                     </MapContainer>
                     <button className="locate-button" type="button" onClick={locateMe} aria-label="Locate me" title="Locate me">
-                        <span className="locate-target" aria-hidden="true">◎</span>
+                        <img src="/gamesafoot-icon.png" alt="" />
                     </button>
                     {phase === "hunt" && (
                         <div className="map-legend">
-                            <span><i className="legend-dot legend-dot--active" /> NEXT STOP</span>
+                            <span><i className="legend-dot legend-dot--active" /> SEARCH ZONE</span>
                             <span><i className="legend-dot legend-dot--found" /> FOUND</span>
                         </div>
                     )}
-                    <div className="map-credit">OPENSTREETMAP <span>·</span> FIND YOUR OWN PACE</div>
                 </section>
             </section>
 
-            <footer className="page-footer">
-                <span>GAMES AFOOT <span className="footer-divider">/</span> A FIELD GUIDE TO EVERYDAY ADVENTURE</span>
-                <span>TAKE NOTHING BUT THE LONG WAY HOME.</span>
-            </footer>
+            {showHowToPlay && (
+                <div
+                    className="modal-backdrop"
+                    onMouseDown={(event) => {
+                        if (event.target === event.currentTarget) setShowHowToPlay(false);
+                    }}
+                >
+                    <section
+                        className="how-to-modal"
+                        role="dialog"
+                        aria-modal="true"
+                        aria-labelledby="how-to-title"
+                    >
+                        <button
+                            className="modal-close"
+                            type="button"
+                            aria-label="Close how to play"
+                            onClick={() => setShowHowToPlay(false)}
+                        >
+                            ×
+                        </button>
+                        <h2 id="how-to-title">How to play</h2>
+                        <ol>
+                            <li>Enter a starting address or use your current location.</li>
+                            <li>Optionally add a destination to play along a walking route.</li>
+                            <li>Choose a theme, distance, and number of stops. Clues unlock as you approach.</li>
+                            <li>Get within 50 feet to find a stop. If GPS drifts, confirm within 120 feet.</li>
+                        </ol>
+                    </section>
+                </div>
+            )}
         </main>
     );
 }

@@ -10,6 +10,17 @@ LOGGER = logging.getLogger(__name__)
 USER_AGENT = "GamesAfoot/1.0 (open-source location-based scavenger hunt)"
 OVERPASS_URL = "https://overpass-api.de/api/interpreter"
 WIKIPEDIA_API_URL = "https://en.wikipedia.org/w/api.php"
+ROUTE_CORRIDOR_METERS = 500
+CUSTOM_THEME_FILTERS = [
+    '["historic"]',
+    '["memorial"]',
+    '["tourism"="museum"]',
+    '["amenity"="museum"]',
+    '["tourism"="attraction"]',
+    '["tourism"="artwork"]',
+    '["amenity"="bar"]',
+    '["amenity"="community_centre"]',
+]
 
 THEME_FILTERS = {
     "hidden history": [
@@ -47,6 +58,48 @@ THEME_FILTERS = {
         '["leisure"="garden"]',
         '["memorial"="plaque"]',
     ],
+}
+
+THEME_SEARCH_EXPANSIONS = {
+    "dyke": (
+        "dyke", "lesbian", "queer", "LGBTQ", "lesbian history",
+        "Stonewall Inn", "Henrietta Hudson", "Cubbyhole",
+        "Lesbian Herstory Archives", "Julius restaurant",
+        "National LGBTQ Wall of Honor", "Leslie-Lohman Museum of Art",
+    ),
+    "lesbian": (
+        "lesbian", "dyke", "queer", "LGBTQ", "women's history",
+        "Henrietta Hudson", "Cubbyhole", "Lesbian Herstory Archives",
+        "Julius restaurant", "Stonewall Inn",
+    ),
+    "queer": (
+        "queer", "LGBTQ", "gay", "lesbian", "LGBT history",
+        "Stonewall Inn", "Henrietta Hudson", "Cubbyhole",
+        "Lesbian Herstory Archives", "Julius restaurant",
+    ),
+    "lgbt": (
+        "LGBT", "LGBTQ", "queer", "gay", "lesbian",
+        "Stonewall Inn", "Henrietta Hudson", "Cubbyhole",
+        "Lesbian Herstory Archives", "Julius restaurant",
+    ),
+    "lgbtq": (
+        "LGBTQ", "queer", "gay", "lesbian", "LGBT history",
+        "Stonewall Inn", "Henrietta Hudson", "Cubbyhole",
+        "Lesbian Herstory Archives", "Julius restaurant",
+    ),
+    "lgbtqi": (
+        "LGBTQI", "LGBTQ", "LGBTQIA", "queer history", "gay history",
+        "lesbian history", "Stonewall Inn", "Gay Liberation Monument",
+        "Henrietta Hudson", "Cubbyhole", "Lesbian Herstory Archives",
+        "Julius restaurant", "LGBT Community Center",
+    ),
+    "lgbtqia": (
+        "LGBTQIA", "LGBTQI", "queer history", "gay history",
+        "lesbian history", "Stonewall Inn", "Gay Liberation Monument",
+        "Henrietta Hudson", "Cubbyhole", "Lesbian Herstory Archives",
+        "Julius restaurant", "LGBT Community Center",
+    ),
+    "jazz": ("jazz", "jazz club", "jazz history", "music venue"),
 }
 
 
@@ -87,10 +140,131 @@ def _distance_meters(origin, destination):
     return 6_371_000 * 2 * math.atan2(math.sqrt(haversine), math.sqrt(1 - haversine))
 
 
-def find_landmarks(latitude, longitude, radius_meters, count, game_type, filters=None):
-    query = _overpass_query(
-        latitude, longitude, radius_meters, game_type, filters=filters
-    )
+def _route_metrics(point, route_coordinates):
+    if not route_coordinates:
+        return math.inf, math.inf
+
+    point_latitude, point_longitude = point
+    cumulative_distance = 0.0
+    nearest_distance = math.inf
+    nearest_progress = math.inf
+    for start, end in zip(route_coordinates, route_coordinates[1:]):
+        segment_length = _distance_meters(start, end)
+        longitude_scale = 111_320 * math.cos(
+            math.radians((start[0] + end[0] + point_latitude) / 3)
+        )
+        start_x = (start[1] - point_longitude) * longitude_scale
+        start_y = (start[0] - point_latitude) * 111_320
+        end_x = (end[1] - point_longitude) * longitude_scale
+        end_y = (end[0] - point_latitude) * 111_320
+        delta_x, delta_y = end_x - start_x, end_y - start_y
+        segment_squared = delta_x * delta_x + delta_y * delta_y
+        fraction = 0.0 if segment_squared == 0 else max(
+            0.0,
+            min(1.0, -(start_x * delta_x + start_y * delta_y) / segment_squared),
+        )
+        distance = math.hypot(
+            start_x + fraction * delta_x,
+            start_y + fraction * delta_y,
+        )
+        if distance < nearest_distance:
+            nearest_distance = distance
+            nearest_progress = cumulative_distance + fraction * segment_length
+        cumulative_distance += segment_length
+    return nearest_distance, nearest_progress
+
+
+def _sample_route_coordinates(route_coordinates, max_points=16):
+    if len(route_coordinates) <= 2:
+        return route_coordinates
+
+    segment_lengths = [
+        _distance_meters(start, end)
+        for start, end in zip(route_coordinates, route_coordinates[1:])
+    ]
+    total_length = sum(segment_lengths)
+    if total_length == 0:
+        return [route_coordinates[0]]
+
+    sample_count = min(max_points, max(2, math.ceil(total_length / 800) + 1))
+    sample_distances = [
+        total_length * index / (sample_count - 1)
+        for index in range(sample_count)
+    ]
+    samples = []
+    segment_index = 0
+    segment_start_distance = 0.0
+    for sample_distance in sample_distances:
+        while (
+            segment_index < len(segment_lengths) - 1
+            and segment_start_distance + segment_lengths[segment_index] < sample_distance
+        ):
+            segment_start_distance += segment_lengths[segment_index]
+            segment_index += 1
+        segment_length = segment_lengths[segment_index]
+        fraction = (
+            0.0
+            if segment_length == 0
+            else (sample_distance - segment_start_distance) / segment_length
+        )
+        start = route_coordinates[segment_index]
+        end = route_coordinates[segment_index + 1]
+        samples.append([
+            start[0] + fraction * (end[0] - start[0]),
+            start[1] + fraction * (end[1] - start[1]),
+        ])
+    return samples
+
+
+def _validate_route_coordinates(route_coordinates):
+    if not isinstance(route_coordinates, list) or not 2 <= len(route_coordinates) <= 250:
+        raise ValueError("The destination route is invalid. Please try a shorter route.")
+    normalized = []
+    for point in route_coordinates:
+        if not isinstance(point, (list, tuple)) or len(point) != 2:
+            raise ValueError("The destination route contains invalid coordinates.")
+        latitude, longitude = map(float, point)
+        if (
+            not math.isfinite(latitude)
+            or not math.isfinite(longitude)
+            or not -90 <= latitude <= 90
+            or not -180 <= longitude <= 180
+        ):
+            raise ValueError("The destination route contains invalid coordinates.")
+        normalized.append((latitude, longitude))
+    if sum(
+        _distance_meters(start, end)
+        for start, end in zip(normalized, normalized[1:])
+    ) > 80_467:
+        raise ValueError("Destination routes must be 50 miles or shorter.")
+    return normalized
+
+
+def find_landmarks(
+    latitude,
+    longitude,
+    radius_meters,
+    count,
+    game_type,
+    filters=None,
+    route_coordinates=None,
+):
+    if route_coordinates:
+        if filters is None:
+            filters = THEME_FILTERS.get(
+                str(game_type).strip().casefold(),
+                THEME_FILTERS["local favorites"],
+            )
+        clauses = "\n".join(
+            f'  nwr(around:{ROUTE_CORRIDOR_METERS},{point[0]},{point[1]}){tag_filter};'
+            for point in _sample_route_coordinates(route_coordinates)
+            for tag_filter in filters
+        )
+        query = f"[out:json][timeout:5];\n(\n{clauses}\n);\nout center tags;"
+    else:
+        query = _overpass_query(
+            latitude, longitude, radius_meters, game_type, filters=filters
+        )
     try:
         response = requests.post(
             OVERPASS_URL,
@@ -123,6 +297,13 @@ def find_landmarks(latitude, longitude, radius_meters, count, game_type, filters
         if not name or not position:
             continue
 
+        route_distance, route_progress = (
+            _route_metrics(position, route_coordinates)
+            if route_coordinates
+            else (None, None)
+        )
+        if route_coordinates and route_distance > ROUTE_CORRIDOR_METERS:
+            continue
         key = (name.casefold(), round(position[0], 5), round(position[1], 5))
         found[key] = {
             "name": name,
@@ -130,9 +311,12 @@ def find_landmarks(latitude, longitude, radius_meters, count, game_type, filters
             "longitude": position[1],
             "tags": tags,
             "distance": _distance_meters(origin, position),
+            "route_distance": route_distance,
+            "route_progress": route_progress,
         }
 
-    landmarks = sorted(found.values(), key=lambda place: place["distance"])
+    sort_key = "route_progress" if route_coordinates else "distance"
+    landmarks = sorted(found.values(), key=lambda place: place[sort_key])
     return _spread_landmarks(landmarks, count)
 
 
@@ -161,7 +345,7 @@ def find_wikipedia_places(latitude, longitude, radius_meters, count):
                 "ggscoord": f"{latitude}|{longitude}",
                 "ggsradius": min(radius_meters, 10000),
                 "ggslimit": min(50, max(10, count * 4)),
-                "prop": "coordinates|extracts",
+                "prop": "coordinates|extracts|description",
                 "exintro": "1",
                 "explaintext": "1",
                 "ggsnamespace": "0",
@@ -179,6 +363,10 @@ def find_wikipedia_places(latitude, longitude, radius_meters, count):
     places = []
     origin = (latitude, longitude)
     for page in pages.values():
+        name = page.get("title", "").strip()
+        description = (page.get("description") or "").casefold()
+        if not name or _is_non_landmark_page(name, description):
+            continue
         coordinates = page.get("coordinates") or []
         if not coordinates:
             continue
@@ -188,7 +376,7 @@ def find_wikipedia_places(latitude, longitude, radius_meters, count):
         if distance > radius_meters:
             continue
         places.append({
-            "name": page.get("title", "").strip(),
+            "name": name,
             "latitude": position[0],
             "longitude": position[1],
             "tags": {},
@@ -196,6 +384,270 @@ def find_wikipedia_places(latitude, longitude, radius_meters, count):
             "summary": (page.get("extract") or "").strip(),
         })
     return sorted(places, key=lambda place: place["distance"])
+
+
+def _theme_search_terms(theme):
+    normalized = _normalized_title(theme)
+    words = set(normalized.split())
+    expanded = {theme.strip()}
+    for keyword, terms in THEME_SEARCH_EXPANSIONS.items():
+        if keyword in words or keyword in normalized:
+            expanded.update(terms)
+    if not expanded:
+        expanded.add(theme.strip())
+    return " OR ".join(sorted(expanded, key=len, reverse=True))
+
+
+def _theme_relevance_words(theme):
+    stop_words = {
+        "history", "women", "music", "venue", "culture", "city", "new",
+        "york", "manhattan", "inn", "bar", "club", "restaurant", "museum",
+        "art", "wall", "honor", "archive", "archives",
+    }
+    words = set(_normalized_title(theme).split())
+    for keyword, terms in THEME_SEARCH_EXPANSIONS.items():
+        if keyword in words:
+            words.update(
+                word
+                for term in terms
+                for word in _normalized_title(term).split()
+                if word not in stop_words
+            )
+    return {word for word in words if len(word) > 2 and word not in stop_words}
+
+
+def _theme_fallback_search_query(theme):
+    words = _theme_relevance_words(theme)
+    if words.intersection({
+        "lgbt",
+        "lgbtq",
+        "lgbtqi",
+        "lgbtqia",
+        "queer",
+        "lesbian",
+        "dyke",
+        "gay",
+    }):
+        return "LGBTQ Manhattan"
+    if "jazz" in words:
+        return "jazz New York City"
+    return f"{theme} New York City"
+
+
+def find_themed_wikipedia_places(
+    latitude,
+    longitude,
+    radius_meters,
+    count,
+    theme,
+    route_coordinates=None,
+):
+    """Search Wikipedia for theme-matching articles, with a slight radius expansion."""
+    terms = _theme_search_terms(theme)
+    search_radius = radius_meters * 1.5
+    try:
+        response = requests.get(
+            WIKIPEDIA_API_URL,
+            params={
+                "action": "query",
+                "generator": "search",
+                "gsrsearch": terms,
+                "gsrnamespace": "0|14",
+                "gsrlimit": 50,
+                "prop": "coordinates|extracts|description",
+                "colimit": "max",
+                "explaintext": "1",
+                "format": "json",
+            },
+            headers={"User-Agent": USER_AGENT},
+            timeout=(1, 4),
+        )
+        response.raise_for_status()
+        pages = response.json().get("query", {}).get("pages", {})
+    except (requests.RequestException, ValueError) as error:
+        LOGGER.warning("Theme Wikipedia search unavailable: %s", error)
+        pages = {}
+
+    theme_words = _theme_relevance_words(theme)
+    origin = (latitude, longitude)
+    places = []
+    seen_positions = []
+
+    def add_page(page):
+        name = (page.get("title") or "").strip()
+        description = (page.get("description") or "").strip()
+        extract = (page.get("extract") or "").strip()
+        searchable = _normalized_title(f"{name} {description} {extract}")
+        if not name or not any(word in searchable for word in theme_words):
+            return
+        if _is_non_landmark_page(name, description.casefold()):
+            return
+        coordinates = page.get("coordinates") or []
+        if not coordinates:
+            return
+        try:
+            position = (
+                float(coordinates[0]["lat"]),
+                float(coordinates[0]["lon"]),
+            )
+        except (KeyError, TypeError, ValueError):
+            return
+        distance = _distance_meters(origin, position)
+        route_distance, route_progress = (
+            _route_metrics(position, route_coordinates)
+            if route_coordinates
+            else (None, None)
+        )
+        if route_coordinates:
+            if route_distance > ROUTE_CORRIDOR_METERS:
+                return
+        elif distance > search_radius:
+            return
+        if any(
+            _distance_meters(position, seen_position) < 5
+            for seen_position in seen_positions
+        ):
+            return
+        seen_positions.append(position)
+        places.append({
+            "name": name,
+            "latitude": position[0],
+            "longitude": position[1],
+            "tags": {},
+            "distance": distance,
+            "route_distance": route_distance,
+            "route_progress": route_progress,
+            "summary": extract,
+            "description": description,
+            "page_id": page.get("pageid"),
+        })
+
+    for page in pages.values():
+        add_page(page)
+
+    if len(places) < count:
+        try:
+            fallback_response = requests.get(
+                WIKIPEDIA_API_URL,
+                params={
+                    "action": "query",
+                    "generator": "search",
+                    "gsrsearch": _theme_fallback_search_query(theme),
+                    "gsrnamespace": "0",
+                    "gsrlimit": 50,
+                    "prop": "coordinates|extracts|description",
+                    "colimit": "max",
+                    "explaintext": "1",
+                    "format": "json",
+                },
+                headers={"User-Agent": USER_AGENT},
+                timeout=(1, 3),
+            )
+            fallback_response.raise_for_status()
+            fallback_pages = fallback_response.json().get("query", {}).get("pages", {})
+            for page in fallback_pages.values():
+                add_page(page)
+        except (requests.RequestException, ValueError) as error:
+            LOGGER.warning("Expanded theme Wikipedia search unavailable: %s", error)
+
+    if len(places) < count:
+        try:
+            geosearch_response = requests.get(
+                WIKIPEDIA_API_URL,
+                params={
+                    "action": "query",
+                    "generator": "geosearch",
+                    "ggscoord": f"{latitude}|{longitude}",
+                    "ggsradius": min(max(round(search_radius), 1000), 10000),
+                    "ggslimit": 50,
+                    "ggsnamespace": "0",
+                    "prop": "coordinates|extracts|description",
+                    "exintro": "1",
+                    "explaintext": "1",
+                    "format": "json",
+                },
+                headers={"User-Agent": USER_AGENT},
+                timeout=(1, 3),
+            )
+            geosearch_response.raise_for_status()
+            geosearch_pages = geosearch_response.json().get("query", {}).get("pages", {})
+            for page in geosearch_pages.values():
+                add_page(page)
+        except (requests.RequestException, ValueError) as error:
+            LOGGER.warning("Nearby theme Wikipedia search unavailable: %s", error)
+
+    sort_key = "route_progress" if route_coordinates else "distance"
+    places.sort(key=lambda place: place[sort_key])
+    within_radius = (
+        places
+        if route_coordinates
+        else [place for place in places if place["distance"] <= radius_meters]
+    )
+    if len(within_radius) >= count:
+        places = within_radius[:count]
+    else:
+        places = places[:count]
+    missing_extracts = [place for place in places if not place["summary"] and place["page_id"]]
+    if missing_extracts:
+        try:
+            extract_response = requests.get(
+                WIKIPEDIA_API_URL,
+                params={
+                    "action": "query",
+                    "prop": "extracts",
+                    "pageids": "|".join(str(place["page_id"]) for place in missing_extracts),
+                    "exintro": "1",
+                    "explaintext": "1",
+                    "format": "json",
+                },
+                headers={"User-Agent": USER_AGENT},
+                timeout=(1, 3),
+            )
+            extract_response.raise_for_status()
+            extracts = extract_response.json().get("query", {}).get("pages", {})
+            for place in missing_extracts:
+                page = extracts.get(str(place["page_id"]), {})
+                place["summary"] = (page.get("extract") or "").strip()
+        except (requests.RequestException, ValueError) as error:
+            LOGGER.warning("Wikipedia article extracts unavailable: %s", error)
+    return places
+
+
+def _is_non_landmark_page(name, description):
+    broad_place_names = {
+        "manhattan",
+        "new york",
+        "new york city",
+        "civic center, manhattan",
+    }
+    broad_descriptions = (
+        "borough in ",
+        "city in ",
+        "county in ",
+        "most populous city",
+        "neighborhood of ",
+        "neighborhood in ",
+        "area and neighborhood",
+        "district in ",
+        "residential development",
+        "residential complex",
+        "apartment complex",
+        "apartment building",
+        "public housing",
+        "housing estate",
+        "climate of ",
+        "conflict between ",
+        "air-pollution episode",
+        "environmental disaster",
+        "series of demonstrations",
+        "protests in ",
+        "riots in ",
+        "riot in ",
+    )
+    normalized_name = _normalized_title(name)
+    return normalized_name in {
+        _normalized_title(value) for value in broad_place_names
+    } or any(marker in description for marker in broad_descriptions)
 
 
 def _wikipedia_summary_for(place, wikipedia_places):
@@ -218,15 +670,104 @@ def _wikipedia_summary_for(place, wikipedia_places):
     return ""
 
 
-def _mask_landmark_name(text, name):
+def _mask_landmark_name(text, name, aliases=()):
     if not text:
         return ""
-    return re.sub(re.escape(name), "this landmark", text, flags=re.IGNORECASE).strip()
+    variants = {
+        name.strip(),
+        re.sub(r"\s*\([^)]*\)", "", name).strip(),
+        *(alias.strip() for alias in aliases),
+    }
+    for variant in sorted((value for value in variants if value), key=len, reverse=True):
+        article_and_name = rf"\b(?:the|a|an)\s+{re.escape(variant)}\b"
+        text = re.sub(
+            article_and_name,
+            lambda match: (
+                "This landmark"
+                if match.group(0)[0].isupper()
+                else "this landmark"
+            ),
+            text,
+            flags=re.IGNORECASE,
+        )
+        text = re.sub(
+            re.escape(variant),
+            lambda match: (
+                "This landmark"
+                if not text[:match.start()].strip()
+                else "this landmark"
+            ),
+            text,
+            flags=re.IGNORECASE,
+        )
+    return text.strip()
 
 
 def _sentence_fragments(text):
     cleaned = re.sub(r"\s+", " ", text).strip()
     return [part.strip() for part in re.split(r"(?<=[.!?])\s+", cleaned) if part.strip()]
+
+
+def _sanitize_clue_text(text, name, aliases=()):
+    if not text:
+        return ""
+    cleaned = re.sub(r"\([^)]*(?:pronoun(?:ced|ciation)?|/|\b(?:[A-Z]{1,2}[a-z]+-)+)[^)]*\)", "", text, flags=re.IGNORECASE)
+    cleaned = re.sub(r"\([^)]{1,40}\)", "", cleaned)
+    cleaned = re.sub(
+        r"\b(?:(?:commonly|also|colloquially|sometimes)\s+)?"
+        r"(?:known as|called|nicknamed|written as|spelled as)\s+"
+        r".+?(?=\s+(?:and|but|which|who|that)\b|[,.;!?]|$)",
+        "",
+        cleaned,
+        flags=re.IGNORECASE,
+    )
+    for alias in aliases:
+        cleaned = re.sub(
+            rf"\b{re.escape(alias)}\s+(?=(?:riots|uprising|rebellion)\b)",
+            "",
+            cleaned,
+            flags=re.IGNORECASE,
+        )
+    street_types = (
+        r"(?:Street|Avenue|Ave\.?|Road|Rd\.?|Boulevard|Blvd\.?|"
+        r"Lane|Ln\.?|Drive|Dr\.?|Court|Ct\.?|Parkway|Pkwy\.?|Broadway"
+        r")"
+    )
+    ordinal_streets = (
+        r"(?:\d{1,3}(?:st|nd|rd|th)|First|Second|Third|Fourth|Fifth|"
+        r"Sixth|Seventh|Eighth|Ninth|Tenth|Eleventh|Twelfth)"
+    )
+    cleaned = re.sub(
+        rf"\b(?:(?:East|West|North|South)\s+)?{ordinal_streets}\s+"
+        rf"(?:{street_types}|Place)(?:\s+(?:North|South|East|West))?\b",
+        "a nearby street",
+        cleaned,
+        flags=re.IGNORECASE,
+    )
+    cleaned = re.sub(
+        rf"\b(?:\d+(?:[-–]\d+)?\s+)?"
+        rf"(?:[A-Z][a-z]+(?:[-'][A-Z]?[a-z]+)?\s+){{1,2}}"
+        rf"(?:{street_types}|Place)\b",
+        "a nearby street",
+        cleaned,
+    )
+    cleaned = re.sub(
+        rf"\b{street_types}\s+[A-Z]\b",
+        "a nearby street",
+        cleaned,
+    )
+    cleaned = re.sub(rf"\b{street_types}\b", "a nearby street", cleaned)
+    cleaned = re.sub(r"\s+", " ", cleaned).strip(" ,;.-")
+    cleaned = re.sub(r"\s+[,;]\s*", " ", cleaned)
+    cleaned = re.sub(
+        r"\bthis landmark\s+(riots|uprising|rebellion)\b",
+        r"\1",
+        cleaned,
+        flags=re.IGNORECASE,
+    )
+    cleaned = re.sub(r"^(?:it|this place)\s+(?:is|was)\s+(?:and|but)\s+", "", cleaned, flags=re.IGNORECASE)
+    cleaned = re.sub(r"^(?:and|but)\s+", "", cleaned, flags=re.IGNORECASE)
+    return _mask_landmark_name(cleaned, name, aliases)
 
 
 def _tag_hint(tags):
@@ -252,22 +793,62 @@ def _tag_hint(tags):
 def build_clues(place, summary):
     name = place["name"]
     tags = place.get("tags", {})
-    safe_sentences = [
-        _mask_landmark_name(sentence, name)
-        for sentence in _sentence_fragments(summary)
-    ]
+    aliases = re.findall(
+        r"\b(?:known as|called|nicknamed|written as|spelled as)\s+"
+        r"['\"“‘]?(?:the\s+)?"
+        r"([A-Z][^,.;!?()\"”’]+?)"
+        r"(?=\s+(?:and|but|which|who|that)\b|[,.;!?()\"”’]|$)",
+        summary,
+        flags=re.IGNORECASE,
+    )
+    name_variants = {
+        name,
+        re.sub(r"\s*\([^)]*\)", "", name).strip(),
+    }
+    sentences = _sentence_fragments(summary)
+    deeper_sentences = []
+    for index, sentence in enumerate(sentences):
+        normalized = _normalized_title(sentence)
+        normalized_without_article = re.sub(r"^(?:the|a|an)\s+", "", normalized)
+        starts_with_name = any(
+            normalized_without_article.startswith(_normalized_title(variant))
+            for variant in name_variants
+            if variant
+        )
+        is_lead_definition = (
+            index == 0
+            and (
+                starts_with_name
+                or re.search(
+                    r"\b(?:is|are|was|were)\s+(?:a|an|the|one of)\b",
+                    sentence,
+                    re.IGNORECASE,
+                )
+            )
+        )
+        if is_lead_definition:
+            continue
+        cleaned = _sanitize_clue_text(sentence, name, aliases)
+        if cleaned:
+            deeper_sentences.append(cleaned)
+    safe_sentences = deeper_sentences
     safe_sentences = [sentence for sentence in safe_sentences if sentence]
     tag_hints = _tag_hint(tags)
-    historic = tags.get("historic", "local landmark").replace("_", " ")
+    historic = tags.get("historic", "distinctive").replace("_", " ")
     fallback = _mask_landmark_name(
         " ".join(tag_hints) or "a distinctive public place in the neighborhood",
         name,
+    )
+    fallback = _sanitize_clue_text(fallback, name)
+    description_hint = _sanitize_clue_text(
+        place.get("description", ""), name, aliases
     )
 
     clue_one = (
         safe_sentences[0]
         if safe_sentences
-        else f"Look for a {historic} landmark tucked into this neighborhood."
+        else description_hint
+        or f"Look for a {historic} landmark tucked into this neighborhood."
     )
     clue_two = (
         safe_sentences[1]
@@ -282,8 +863,8 @@ def build_clues(place, summary):
         f"Find {name}{location}: this {historic} landmark{history} is your stop."
     )
     return [
-        _mask_landmark_name(clue_one, name),
-        _mask_landmark_name(clue_two, name),
+        _mask_landmark_name(clue_one, name, aliases),
+        _mask_landmark_name(clue_two, name, aliases),
         clue_three,
     ]
 
@@ -292,7 +873,7 @@ def generate_landmark_details(place, summary=""):
     summary = summary or place.get("summary", "")
     tags = place.get("tags", {})
     historic = tags.get("historic", "public landmark").replace("_", " ")
-    description = summary or (
+    description = summary or place.get("description") or (
         f"A {historic} discovered on OpenStreetMap. "
         + " ".join(_tag_hint(tags))
     ).strip()
@@ -305,12 +886,80 @@ def generate_landmark_details(place, summary=""):
     }
 
 
-def generate_places(latitude, longitude, distance_miles, count, game_type):
+def generate_places(
+    latitude,
+    longitude,
+    distance_miles,
+    count,
+    game_type,
+    route_coordinates=None,
+):
     radius_meters = round(distance_miles * 1609.34)
+    if route_coordinates is not None:
+        route_coordinates = _validate_route_coordinates(route_coordinates)
+    custom_theme = str(game_type).strip().casefold() not in THEME_FILTERS
+    if custom_theme:
+        osm_places = []
+        try:
+            osm_places = find_landmarks(
+                latitude,
+                longitude,
+                round(radius_meters * 1.5),
+                max(count * 3, 12),
+                str(game_type),
+                filters=CUSTOM_THEME_FILTERS,
+                route_coordinates=route_coordinates,
+            )
+        except PlaceServiceError as error:
+            LOGGER.warning("Using Wikipedia-only results after themed Overpass failure: %s", error)
+
+        themed_places = find_themed_wikipedia_places(
+            latitude,
+            longitude,
+            radius_meters,
+            count,
+            str(game_type),
+            route_coordinates=route_coordinates,
+        )
+        if themed_places:
+            if osm_places:
+                osm_positions = [
+                    (float(place["latitude"]), float(place["longitude"]))
+                    for place in osm_places
+                ]
+                themed_places.sort(
+                    key=lambda place: (
+                        min(
+                            _distance_meters(
+                                (float(place["latitude"]), float(place["longitude"])),
+                                osm_position,
+                            )
+                            for osm_position in osm_positions
+                        )
+                        > 150,
+                        place.get(
+                            "route_progress" if route_coordinates else "distance",
+                            math.inf,
+                        ),
+                    )
+                )
+            return [
+                generate_landmark_details(place, place.get("summary", ""))
+                for place in themed_places[:count]
+            ]
+        raise PlaceServiceError(
+            "No nearby landmarks matched that theme. Try a broader theme or a larger radius."
+        )
+
     overpass_error = None
     try:
         landmarks = find_landmarks(
-            latitude, longitude, radius_meters, count, game_type
+            latitude,
+            longitude,
+            radius_meters,
+            count,
+            game_type,
+            route_coordinates=route_coordinates,
         )
     except PlaceServiceError as error:
         LOGGER.warning("Using Wikipedia fallback after Overpass failure: %s", error)
@@ -320,6 +969,7 @@ def generate_places(latitude, longitude, distance_miles, count, game_type):
     wikipedia_places = find_wikipedia_places(
         latitude, longitude, radius_meters, count
     )
+
     names = {_normalized_title(place["name"]) for place in landmarks}
     for place in wikipedia_places:
         if len(landmarks) >= count:
@@ -329,7 +979,23 @@ def generate_places(latitude, longitude, distance_miles, count, game_type):
             landmarks.append(place)
             names.add(normalized_name)
 
-    landmarks.sort(key=lambda place: place["distance"])
+    if route_coordinates:
+        landmarks = [
+            place
+            for place in landmarks
+            if _route_metrics(
+                (float(place["latitude"]), float(place["longitude"])),
+                route_coordinates,
+            )[0] <= ROUTE_CORRIDOR_METERS
+        ]
+        landmarks.sort(
+            key=lambda place: _route_metrics(
+                (float(place["latitude"]), float(place["longitude"])),
+                route_coordinates,
+            )[1]
+        )
+    else:
+        landmarks.sort(key=lambda place: place["distance"])
     if not landmarks:
         if overpass_error:
             raise PlaceServiceError(

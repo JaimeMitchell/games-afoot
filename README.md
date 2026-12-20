@@ -3,7 +3,7 @@
 A privacy-conscious walking hunt: the Flask API finds named public places in
 OpenStreetMap, adds available Wikipedia history, and saves each hunt and its
 stops in PostgreSQL. The React + Vite client renders the walk with Leaflet.
-There are no AI services, API keys, or third-party font requests.
+No AI services or API keys are used; DM Sans is loaded from Google Fonts.
 
 ## Local development
 
@@ -38,7 +38,7 @@ paths for local development.
 | --- | --- | --- |
 | `GET` | `/geocode?q={address}` | Resolve an address using OpenStreetMap Nominatim. |
 | `POST` | `/hunts` | Create a hunt. JSON: `start_latitude`, `start_longitude`, `distance` (miles), `num_sites`, and `game_type`. Returns the hunt record with its ID. |
-| `POST` | `/hunts/{id}/generate_locations` | Find real OSM places, add Wikipedia summaries/clues when available, and persist the stops. Existing stops are reused. |
+| `POST` | `/hunts/{id}/generate_locations` | Find real OSM places, add Wikipedia summaries/clues when available, and persist the stops. Optionally accepts `route_coordinates` as `[latitude, longitude]` pairs for Destination Mode. Existing stops are reused. |
 | `GET` | `/hunts/{id}/locations` | Return the saved hunt stops and clues. |
 | `GET` | `/hunts` | List hunts. |
 | `PUT` | `/hunts/{id}` | Update hunt setup fields. |
@@ -47,6 +47,14 @@ paths for local development.
 The client uses geocoding, hunt creation, location generation, and location
 retrieval. Scores and visit progress remain in the browser because the current
 backend has no progress endpoint.
+
+The setup defaults to New York City, a one-mile walking radius, and the custom
+theme `LGBTQI Landmarks`. An optional destination uses a public OSRM-compatible
+foot-routing service. Leaving the destination field previews the route and pins
+the exact geocoded address rather than the routing service's nearby snapped point;
+generated stops are limited to the walking route corridor.
+The map uses a 50-foot arrival radius with a 120-foot GPS-drift confirmation
+range.
 
 ## Deployment configuration
 

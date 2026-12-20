@@ -3,10 +3,11 @@ from unittest.mock import Mock, patch
 
 from app.services.place_generator import (
     PlaceServiceError,
-    _overpass_query,
     build_clues,
     find_landmarks,
+    find_themed_wikipedia_places,
     find_wikipedia_places,
+    geocode_address,
     generate_places,
 )
 
@@ -36,6 +37,23 @@ class PlaceGeneratorTests(unittest.TestCase):
         self.assertNotIn("pioneer memorial", clues[1].casefold())
         self.assertIn("Pioneer Memorial", clues[2])
         self.assertIn("Pine Street", clues[2])
+
+    def test_masking_landmark_name_preserves_sentence_grammar(self):
+        place = {"name": "Tweed Courthouse", "tags": {}}
+        clues = build_clues(
+            place,
+            "The Tweed Courthouse is a historic courthouse. "
+            "It was designed in the Second Empire style.",
+        )
+        title_case_clues = build_clues(
+            place,
+            "Tweed Courthouse is a historic courthouse. "
+            "It stands in Lower Manhattan.",
+        )
+
+        self.assertEqual(clues[0], "It was designed in the Second Empire style")
+        self.assertEqual(title_case_clues[0], "It stands in Lower Manhattan")
+        self.assertNotIn("the this landmark", clues[0].casefold())
 
     def test_osm_tag_fallback_also_hides_the_name_until_the_final_clue(self):
         place = {
@@ -85,6 +103,43 @@ class PlaceGeneratorTests(unittest.TestCase):
             post.call_args.kwargs["data"]["data"],
         )
 
+    @patch("app.services.place_generator.requests.post")
+    def test_overpass_destination_search_keeps_only_places_on_route(self, post):
+        response = Mock()
+        response.json.return_value = {
+            "elements": [
+                {
+                    "type": "node",
+                    "id": 1,
+                    "lat": 40.71,
+                    "lon": -74.006,
+                    "tags": {"name": "On-route memorial", "historic": "memorial"},
+                },
+                {
+                    "type": "node",
+                    "id": 2,
+                    "lat": 40.71,
+                    "lon": -74.02,
+                    "tags": {"name": "Off-route memorial", "historic": "memorial"},
+                },
+            ]
+        }
+        post.return_value = response
+        route = [[40.70, -74.006], [40.72, -74.006]]
+
+        places = find_landmarks(
+            40.70,
+            -74.006,
+            1609,
+            2,
+            "Hidden history",
+            filters=['["historic"]'],
+            route_coordinates=route,
+        )
+
+        self.assertEqual([place["name"] for place in places], ["On-route memorial"])
+        self.assertIn("around:500,", post.call_args.kwargs["data"]["data"])
+
     @patch("app.services.place_generator.requests.get")
     def test_wikipedia_geosearch_requests_nearby_page_coordinates_and_extracts(self, get):
         response = Mock()
@@ -93,6 +148,7 @@ class PlaceGeneratorTests(unittest.TestCase):
                 "pages": {
                     "1": {
                         "title": "Nearby landmark",
+                        "description": "Historic building in Manhattan",
                         "coordinates": [{"lat": 40.73, "lon": -73.97}],
                         "extract": "A nearby historical place.",
                     }
@@ -105,39 +161,389 @@ class PlaceGeneratorTests(unittest.TestCase):
 
         self.assertEqual(pages[0]["name"], "Nearby landmark")
         self.assertIn("coordinates", get.call_args.kwargs["params"]["prop"])
+        self.assertIn("description", get.call_args.kwargs["params"]["prop"])
         self.assertEqual(get.call_args.kwargs["timeout"], (1, 3.5))
         self.assertIn("User-Agent", get.call_args.kwargs["headers"])
 
-    def test_custom_theme_uses_broad_osm_filters_and_wikipedia_fallback(self):
-        query = _overpass_query(40.7299, -73.9765, 6437, "DYKE HISTORY")
-        self.assertIn('["historic"]', query)
-        self.assertIn('["tourism"="museum"]', query)
-        self.assertIn('["leisure"="park"]', query)
+    @patch("app.services.place_generator.requests.get")
+    def test_address_lookup_uses_nominatim_with_an_identifying_user_agent(self, get):
+        response = Mock()
+        response.json.return_value = [{"lat": "40.7128", "lon": "-74.0060"}]
+        get.return_value = response
 
-        places = [
+        result = geocode_address("New York City")
+
+        self.assertEqual(result, {"latitude": 40.7128, "longitude": -74.006})
+        self.assertEqual(
+            get.call_args.args[0],
+            "https://nominatim.openstreetmap.org/search",
+        )
+        self.assertIn("GamesAfoot", get.call_args.kwargs["headers"]["User-Agent"])
+
+    def test_wikipedia_fallback_skips_geographic_overviews(self):
+        response = Mock()
+        response.json.return_value = {
+            "query": {
+                "pages": {
+                    "1": {
+                        "title": "Manhattan",
+                        "description": "Borough in New York City",
+                        "coordinates": [{"lat": 40.7128, "lon": -74.0060}],
+                        "extract": "A borough overview.",
+                    },
+                    "2": {
+                        "title": "New York City Hall",
+                        "description": "Seat of New York City's government",
+                        "coordinates": [{"lat": 40.7128, "lon": -74.0060}],
+                        "extract": "A historic government building.",
+                    },
+                }
+            }
+        }
+        with patch("app.services.place_generator.requests.get", return_value=response):
+            places = find_wikipedia_places(40.7128, -74.0060, 3219, 4)
+
+        self.assertEqual([place["name"] for place in places], ["New York City Hall"])
+
+    def test_clues_remove_pronunciations_nicknames_and_street_names(self):
+        place = {
+            "name": "Stonewall Inn",
+            "tags": {"addr:street": "Christopher Street"},
+        }
+        summary = (
+            "Stonewall Inn (STOHN-wall) is a gay bar and tavern. "
+            "It is colloquially known as the Stonewall and hosted the 1969 Stonewall riots "
+            "on Christopher Street near First Avenue."
+        )
+
+        clues = build_clues(place, summary)
+
+        self.assertNotIn("STOHN-wall", clues[0])
+        self.assertNotIn("colloquially known", clues[1])
+        self.assertNotIn("Christopher Street", clues[0] + clues[1])
+        self.assertNotIn("First Avenue", clues[0] + clues[1])
+        self.assertNotIn("First the street", clues[0] + clues[1])
+        self.assertNotIn("stonewall", (clues[0] + clues[1]).casefold())
+        self.assertIn("hosted the 1969 riots", clues[0])
+
+    def test_clues_mask_disambiguated_titles_and_alternate_names(self):
+        clues = build_clues(
             {
-                "name": "Lesbian Herstory Archives",
-                "latitude": 40.6895,
-                "longitude": -73.9729,
+                "name": "Cubbyhole (lesbian bar)",
                 "tags": {},
-                "distance": 4500,
-                "summary": "A community archive about lesbian history.",
+                "description": "Lesbian bar in Manhattan, New York",
             },
+            "Cubbyhole is a lesbian bar in Manhattan. "
+            "The bar is sometimes written as Cubby Hole or Cubby, in the West Village.",
+        )
+
+        self.assertNotIn("cubbyhole", (clues[0] + clues[1]).casefold())
+        self.assertNotIn("cubby hole", (clues[0] + clues[1]).casefold())
+        self.assertNotIn("cubby", (clues[0] + clues[1]).casefold())
+        self.assertIn("West Village", clues[0])
+
+    @patch("app.services.place_generator.requests.get")
+    def test_dyke_theme_search_expands_lgbtq_terms(self, get):
+        response = Mock()
+        response.json.return_value = {
+            "query": {
+                "pages": {
+                    "1": {
+                        "title": "Lesbian Herstory Archives",
+                        "description": "Archive and museum in Brooklyn",
+                        "coordinates": [{"lat": 40.6619, "lon": -73.9803}],
+                        "extract": "A lesbian history archive founded in New York City.",
+                    }
+                }
+            }
+        }
+        get.return_value = response
+
+        places = find_themed_wikipedia_places(
+            40.7299, -73.9765, 6437, 4, "Dyke History"
+        )
+
+        self.assertEqual(places[0]["name"], "Lesbian Herstory Archives")
+        search = get.call_args_list[0].kwargs["params"]["gsrsearch"].casefold()
+        self.assertIn("lesbian", search)
+        self.assertIn("lgbtq", search)
+        self.assertIn("stonewall", search)
+        self.assertIn("lesbian herstory archives", search)
+        self.assertEqual(get.call_args_list[0].kwargs["params"]["colimit"], "max")
+
+    @patch("app.services.place_generator.requests.get")
+    def test_lgbtqi_theme_returns_relevant_nyc_landmarks_with_one_mile_radius(self, get):
+        response = Mock()
+        response.json.return_value = {
+            "query": {
+                "pages": {
+                    "1": {
+                        "title": "Stonewall Inn",
+                        "description": "LGBTQ historic site in New York City",
+                        "coordinates": [{"lat": 40.7339, "lon": -74.0022}],
+                        "extract": "A gay bar and historic site in Manhattan.",
+                    },
+                    "2": {
+                        "title": "Stuyvesant Town",
+                        "description": "Residential development in Manhattan",
+                        "coordinates": [{"lat": 40.731, "lon": -73.978}],
+                        "extract": "An LGBTQ residential development.",
+                    },
+                }
+            }
+        }
+        get.return_value = response
+
+        places = find_themed_wikipedia_places(
+            40.7128, -74.0060, 1609, 4, "LGBTQI Landmarks"
+        )
+
+        self.assertEqual([place["name"] for place in places], ["Stonewall Inn"])
+        search = get.call_args_list[0].kwargs["params"]["gsrsearch"].casefold()
+        self.assertIn("lgbtqi", search)
+        self.assertIn("stonewall inn", search)
+        self.assertIn("lesbian", search)
+        self.assertEqual(get.call_args_list[0].kwargs["params"]["colimit"], "max")
+
+    @patch("app.services.place_generator.requests.get")
+    def test_sparse_theme_uses_nearby_wikipedia_geosearch(self, get):
+        primary = Mock()
+        primary.json.return_value = {"query": {"pages": {}}}
+        expanded = Mock()
+        expanded.json.return_value = {"query": {"pages": {}}}
+        nearby = Mock()
+        nearby.json.return_value = {
+            "query": {
+                "pages": {
+                    "1": {
+                        "title": "Gay Liberation Monument",
+                        "description": "Monument in New York City",
+                        "coordinates": [{"lat": 40.73359, "lon": -74.00243}],
+                        "extract": "A monument commemorating gay rights.",
+                    }
+                }
+            }
+        }
+        get.side_effect = [primary, expanded, nearby]
+
+        places = find_themed_wikipedia_places(
+            40.7128, -74.0060, 1609, 1, "LGBTQI Landmarks"
+        )
+
+        self.assertEqual([place["name"] for place in places], ["Gay Liberation Monument"])
+        self.assertEqual(
+            get.call_args_list[2].kwargs["params"]["generator"],
+            "geosearch",
+        )
+        self.assertEqual(
+            get.call_args_list[2].kwargs["params"]["ggscoord"],
+            "40.7128|-74.006",
+        )
+        self.assertIn("User-Agent", get.call_args_list[2].kwargs["headers"])
+
+    @patch("app.services.place_generator.requests.get")
+    def test_sparse_theme_search_expands_to_more_relevant_wikipedia_pages(self, get):
+        primary = Mock()
+        primary.json.return_value = {
+            "query": {
+                "pages": {
+                    "1": {
+                        "title": "Stonewall Inn",
+                        "description": "LGBTQ historic site in New York City",
+                        "coordinates": [{"lat": 40.7339, "lon": -74.0022}],
+                        "extract": "A gay bar and historic site.",
+                    }
+                }
+            }
+        }
+        expanded = Mock()
+        expanded.json.return_value = {
+            "query": {
+                "pages": {
+                    "2": {
+                        "title": "Gay Liberation Monument",
+                        "description": "Monument in New York City",
+                        "coordinates": [{"lat": 40.73359, "lon": -74.00243}],
+                        "extract": "A monument to gay rights.",
+                    }
+                }
+            }
+        }
+        get.side_effect = [primary, expanded]
+
+        places = find_themed_wikipedia_places(
+            40.7128, -74.0060, 1609, 2, "LGBTQI Landmarks"
+        )
+
+        self.assertEqual(
+            {place["name"] for place in places},
+            {"Stonewall Inn", "Gay Liberation Monument"},
+        )
+        self.assertEqual(
+            get.call_args_list[1].kwargs["params"]["gsrsearch"],
+            "LGBTQ Manhattan",
+        )
+
+    @patch("app.services.place_generator.requests.get")
+    def test_theme_search_filters_places_to_destination_route_corridor(self, get):
+        response = Mock()
+        response.json.return_value = {
+            "query": {
+                "pages": {
+                    "1": {
+                        "title": "Stonewall Inn",
+                        "description": "LGBTQ historic site in New York City",
+                        "coordinates": [{"lat": 40.7339, "lon": -74.0022}],
+                        "extract": "A gay bar and historic site.",
+                    },
+                    "2": {
+                        "title": "Off-route Queer Landmark",
+                        "description": "LGBTQ historic site in New York City",
+                        "coordinates": [{"lat": 40.7339, "lon": -74.02}],
+                        "extract": "A queer historic site.",
+                    },
+                }
+            }
+        }
+        get.return_value = response
+        route = [[40.73, -74.0022], [40.74, -74.0022]]
+
+        places = find_themed_wikipedia_places(
+            40.73,
+            -74.0022,
+            1609,
+            4,
+            "LGBTQI Landmarks",
+            route_coordinates=route,
+        )
+
+        self.assertEqual([place["name"] for place in places], ["Stonewall Inn"])
+
+    @patch("app.services.place_generator.requests.get")
+    def test_theme_search_fetches_story_extracts_for_matching_articles(self, get):
+        search_response = Mock()
+        search_response.json.return_value = {
+            "query": {
+                "pages": {
+                    "123": {
+                        "pageid": 123,
+                        "title": "Stonewall Inn",
+                        "description": "Gay tavern and monument in New York City",
+                        "coordinates": [{"lat": 40.7339, "lon": -74.0022}],
+                    }
+                }
+            }
+        }
+        fallback_response = Mock()
+        fallback_response.json.return_value = {"query": {"pages": {}}}
+        extract_response = Mock()
+        extract_response.json.return_value = {
+            "query": {
+                "pages": {
+                    "123": {
+                        "extract": "It was the site of the 1969 uprising."
+                    }
+                }
+            }
+        }
+        geosearch_response = Mock()
+        geosearch_response.json.return_value = {"query": {"pages": {}}}
+        get.side_effect = [
+            search_response,
+            fallback_response,
+            geosearch_response,
+            extract_response,
         ]
+
+        places = find_themed_wikipedia_places(
+            40.7299, -73.9765, 6437, 4, "Dyke History"
+        )
+
+        self.assertEqual(places[0]["summary"], "It was the site of the 1969 uprising.")
+        self.assertEqual(get.call_count, 4)
+        self.assertEqual(get.call_args_list[3].kwargs["params"]["prop"], "extracts")
+        self.assertEqual(get.call_args_list[3].kwargs["params"]["exintro"], "1")
+
+    def test_theme_matching_results_take_precedence_over_nearby_generic_places(self):
+        generic_places = [
+            {
+                "name": "Stuyvesant Town",
+                "latitude": 40.731,
+                "longitude": -73.978,
+                "tags": {},
+                "distance": 300,
+                "summary": "",
+            }
+        ]
+        themed_places = [
+            {
+                "name": "Henrietta Hudson",
+                "latitude": 40.735,
+                "longitude": -74.003,
+                "tags": {},
+                "distance": 2400,
+                "summary": "A queer restaurant and former lesbian bar in New York City.",
+            }
+        ]
+        with patch(
+            "app.services.place_generator.find_landmarks",
+            return_value=generic_places,
+        ), patch(
+            "app.services.place_generator.find_wikipedia_places",
+            return_value=[],
+        ), patch(
+            "app.services.place_generator.find_themed_wikipedia_places",
+            return_value=themed_places,
+        ):
+            places = generate_places(40.7299, -73.9765, 4, 4, "Dyke History")
+
+        self.assertEqual([place["name"] for place in places], ["Henrietta Hudson"])
+
+    def test_custom_theme_does_not_fall_back_to_generic_nearby_places(self):
         with patch(
             "app.services.place_generator.find_landmarks",
             return_value=[],
         ), patch(
-            "app.services.place_generator.find_wikipedia_places",
-            return_value=places,
+            "app.services.place_generator.find_themed_wikipedia_places",
+            return_value=[],
         ):
-            result = generate_places(
-                40.7299, -73.9765, 4, 4, "DYKE HISTORY"
-            )
+            with self.assertRaisesRegex(PlaceServiceError, "No nearby landmarks matched"):
+                generate_places(40.7299, -73.9765, 4, 4, "DYKE HISTORY")
 
-        self.assertEqual(len(result), 1)
-        self.assertEqual(result[0]["name"], "Lesbian Herstory Archives")
-        self.assertEqual(len(result[0]["clues"]), 3)
+    def test_custom_theme_prioritizes_wikipedia_places_near_osm_landmarks(self):
+        osm_place = {
+            "name": "Stonewall Inn",
+            "latitude": 40.7339,
+            "longitude": -74.0022,
+            "distance": 2400,
+        }
+        themed_places = [
+            {
+                "name": "Other LGBTQ landmark",
+                "latitude": 40.735,
+                "longitude": -74.003,
+                "distance": 2600,
+                "summary": "A queer landmark.",
+            },
+            {
+                "name": "Stonewall Inn",
+                "latitude": 40.7339,
+                "longitude": -74.0022,
+                "distance": 2400,
+                "summary": "A historic LGBTQ landmark.",
+            },
+        ]
+        with patch(
+            "app.services.place_generator.find_landmarks",
+            return_value=[osm_place],
+        ) as find_osm, patch(
+            "app.services.place_generator.find_themed_wikipedia_places",
+            return_value=themed_places,
+        ):
+            places = generate_places(40.7128, -74.0060, 1, 2, "LGBTQI Landmarks")
+
+        self.assertEqual(places[0]["name"], "Stonewall Inn")
+        self.assertIn("amenity", " ".join(find_osm.call_args.kwargs["filters"]))
 
     def test_wikipedia_fallback_survives_overpass_failure(self):
         place = {
@@ -156,7 +562,7 @@ class PlaceGeneratorTests(unittest.TestCase):
             return_value=[place],
         ):
             result = generate_places(
-                40.7299, -73.9765, 4, 4, "DYKE HISTORY"
+                40.7299, -73.9765, 4, 4, "Hidden history"
             )
 
         self.assertEqual(result[0]["name"], "Nearby History")

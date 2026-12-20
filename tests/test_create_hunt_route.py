@@ -1,0 +1,120 @@
+import unittest
+from unittest.mock import patch
+
+from app import create_app
+from app.db import db
+from app.models.hunt import Hunt
+
+
+class CreateHuntRouteTests(unittest.TestCase):
+    def setUp(self):
+        self.app = create_app(
+            {"SQLALCHEMY_DATABASE_URI": "sqlite:///:memory:"}
+        )
+        self.app.testing = True
+        self.client = self.app.test_client()
+
+    def test_create_hunt_creates_schema_before_persisting(self):
+        with patch.object(db, "create_all") as create_all, patch.object(
+            db.session, "add"
+        ) as add, patch.object(db.session, "commit") as commit:
+            response = self.client.post(
+                "/hunts",
+                json={
+                    "start_latitude": "40.7128",
+                    "start_longitude": "-74.0060",
+                    "distance": "2",
+                    "num_sites": "4",
+                    "game_type": "Hidden history",
+                },
+            )
+
+        self.assertEqual(response.status_code, 201)
+        create_all.assert_called_once_with()
+        add.assert_called_once()
+        commit.assert_called_once_with()
+        self.assertEqual(response.json["game_type"], "Hidden history")
+
+    def test_database_failure_returns_json_error(self):
+        with patch.object(db, "create_all", side_effect=RuntimeError("schema unavailable")), patch.object(
+            db.session, "rollback"
+        ) as rollback:
+            response = self.client.post(
+                "/hunts",
+                json={
+                    "start_latitude": "40.7128",
+                    "start_longitude": "-74.0060",
+                    "distance": "2",
+                    "num_sites": "4",
+                    "game_type": "Hidden history",
+                },
+            )
+
+        self.assertEqual(response.status_code, 500)
+        self.assertEqual(response.json, {"error": "schema unavailable"})
+        rollback.assert_called_once_with()
+
+    def test_destination_route_is_used_to_generate_and_save_hunt_stops(self):
+        hunt = Hunt(
+            id=9,
+            locations=[],
+            start_latitude="40.7128",
+            start_longitude="-74.0060",
+            distance="1",
+            num_sites="2",
+            game_type="LGBTQI Landmarks",
+        )
+        route = [[40.7128, -74.006], [40.7339, -74.0022]]
+        generated = [{
+            "name": "Stonewall Inn",
+            "latitude": "40.7339",
+            "longitude": "-74.0022",
+            "description": "Historic LGBTQ landmark.",
+            "clues": ["Clue one", "Clue two", "Clue three"],
+        }]
+
+        with patch("app.routes.game_routes.validate_model", return_value=hunt), patch(
+            "app.routes.game_routes.generate_places", return_value=generated
+        ) as generate_places, patch.object(db.session, "add_all") as add_all, patch.object(
+            db.session, "commit"
+        ) as commit:
+            response = self.client.post(
+                "/hunts/9/generate_locations",
+                json={"route_coordinates": route},
+            )
+
+        self.assertEqual(response.status_code, 201)
+        generate_places.assert_called_once_with(
+            40.7128,
+            -74.006,
+            1.0,
+            2,
+            "LGBTQI Landmarks",
+            route_coordinates=route,
+        )
+        self.assertEqual(len(add_all.call_args.args[0]), 1)
+        commit.assert_called_once_with()
+
+    def test_invalid_destination_route_returns_a_json_error(self):
+        hunt = Hunt(
+            id=9,
+            locations=[],
+            start_latitude="40.7128",
+            start_longitude="-74.0060",
+            distance="1",
+            num_sites="2",
+            game_type="LGBTQI Landmarks",
+        )
+
+        with patch("app.routes.game_routes.validate_model", return_value=hunt), patch.object(
+            db.session, "add_all"
+        ) as add_all:
+            response = self.client.post(
+                "/hunts/9/generate_locations",
+                json={"route_coordinates": [[40.7128, -74.006]]},
+            )
+
+        self.assertEqual(response.status_code, 400)
+        self.assertIn("route is invalid", response.json["error"])
+        add_all.assert_not_called()
+
