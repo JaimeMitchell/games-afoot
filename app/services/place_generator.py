@@ -1738,7 +1738,9 @@ def _add_wikipedia_extracts(candidates):
                 extract = extracts.get(final)
                 if extract:
                     for place in titles[requested]:
-                        place["summary"] = extract
+                        # A tag pointing at an unrelated article would give wrong "facts".
+                        if _names_match(place["name"], final):
+                            place["summary"] = extract
 
 
 def _grounded_facts(place):
@@ -1817,6 +1819,9 @@ def _curation_order(candidates, route_mode):
     return sorted(candidates, key=rank)
 
 
+_LAST_CURATION = {}
+
+
 def _groq_curate(theme, neighborhood, candidates, count, route_mode, require_evidence=True):
     # `count` is how many ranked choices to ask for, best first.
     """Let the AI choose and describe the best-fitting places from a list of real ones."""
@@ -1876,6 +1881,9 @@ def _groq_curate(theme, neighborhood, candidates, count, route_mode, require_evi
     last_error = None
     chosen = []
     seen = set()
+    stats = _LAST_CURATION
+    stats.clear()
+    stats.update(candidates=len(candidates), returned=0, not_standing=0, no_evidence=0, bad_id=0)
     for model in GROQ_MODELS:
         try:
             completion = client.chat.completions.create(
@@ -1901,15 +1909,20 @@ def _groq_curate(theme, neighborhood, candidates, count, route_mode, require_evi
             LOGGER.warning("Groq curation with %s failed: %s", model, error)
             continue
         for stop in stops or []:
+            stats["returned"] += 1
             try:
                 index = int(stop.get("id"))
             except (AttributeError, TypeError, ValueError):
+                stats["bad_id"] += 1
                 continue
             if index in seen or not 0 <= index < len(candidates):
+                stats["bad_id"] += 1
                 continue
             if not _is_true(stop.get("stands_today")):
+                stats["not_standing"] += 1
                 continue
             if require_evidence and not str(stop.get("theme_evidence") or "").strip():
+                stats["no_evidence"] += 1
                 continue
             seen.add(index)
             chosen.append((candidates[index], stop))
@@ -2031,9 +2044,11 @@ def generate_groq_places(
 
     if len(stops) < minimum:
         where = "along that route" if route_mode else f"within {distance_miles:g} mile(s) of the start"
+        LOGGER.warning("Too few verified places: %s", dict(_LAST_CURATION))
         raise PlaceServiceError(
             f"Only {len(stops)} matching places were found {where}. "
             + ("Try a different theme or destination." if route_mode else "Try a different theme or a longer distance.")
+            + f" [pool {len(candidates)}, AI {dict(_LAST_CURATION)}]"
         )
 
     stops.sort(key=lambda pair: pair[0][order_key])
