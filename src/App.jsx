@@ -422,6 +422,12 @@ function App() {
             return;
         }
 
+        // The hunt's location watch already has a fix, so no new lookup is needed.
+        if (phase === "hunt" && hasLiveFix && playerPosition) {
+            setLocateTick((tick) => tick + 1);
+            return;
+        }
+
         let fellBack = false;
         const requestLocation = (highAccuracy) => {
             navigator.geolocation.getCurrentPosition(
@@ -443,7 +449,9 @@ function App() {
                     }
                     setNotice(`Could not get your location: ${error.message}`);
                 },
-                { enableHighAccuracy: highAccuracy, maximumAge: 30000, timeout: 10000 }
+                highAccuracy
+                    ? { enableHighAccuracy: true, maximumAge: 30000, timeout: 8000 }
+                    : { enableHighAccuracy: false, maximumAge: 300000, timeout: 25000 }
             );
         };
         requestLocation(true);
