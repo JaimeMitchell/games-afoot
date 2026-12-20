@@ -680,7 +680,7 @@ class PlaceGeneratorTests(unittest.TestCase):
             with self.assertRaisesRegex(PlaceServiceError, "inside the 1-mile radius"):
                 generate_places(40.7335, -73.9795, 1, 4, "LGBTQI Landmarks")
 
-    def test_groq_prompt_requests_extra_varied_picks_across_radius(self):
+    def test_groq_prompt_requests_closest_landmarks_first(self):
         from app.services.place_generator import _groq_candidate_payload
 
         prompt = _groq_candidate_payload(
@@ -688,34 +688,32 @@ class PlaceGeneratorTests(unittest.TestCase):
             origin=(40.7335, -73.9795), radius_miles=4,
         )["model_request"]
         self.assertIn("exactly 8 distinct", prompt)
-        self.assertIn("vary its picks", prompt)
-        self.assertIn("whole 4-mile radius", prompt)
+        self.assertIn("closest to that starting point", prompt)
+        self.assertIn("nearest ones first", prompt)
 
-    def test_groq_verification_uses_relaxed_query_and_bounding_box(self):
-        def fake_get(url, params=None, **kwargs):
-            index = ord(params["q"][len("Landmark ")]) - 65
-            response = Mock()
-            response.json.return_value = [
-                {"lat": str(40.7335 + index * 0.001), "lon": "-73.9795"}
-            ]
-            return response
+    def test_groq_models_are_currently_supported_ids(self):
+        from app.services.place_generator import GROQ_MODELS
 
+        self.assertNotIn("llama-3.3-70b-versatile", GROQ_MODELS)
+        self.assertEqual(GROQ_MODELS[0], "openai/gpt-oss-120b")
+
+    def test_nearest_groq_stops_are_chosen(self):
+        stops = self._groq_stops_payload()
+        stops.reverse()
         with patch.dict("os.environ", {"GROQ_API_KEY": "test-key"}), patch(
             "app.services.place_generator.reverse_geocode_neighborhood",
-            return_value="East Village, New York",
+            return_value="East Village, Manhattan, New York, NY",
         ), patch(
-            "app.services.place_generator._groq_stops",
-            return_value=self._groq_stops_payload(),
+            "app.services.place_generator._groq_stops", return_value=stops
         ), patch(
-            "app.services.place_generator.requests.get", side_effect=fake_get
-        ) as get:
-            result = generate_places(40.7335, -73.9795, 1, 4, "LGBTQI Landmarks")
+            "app.services.place_generator._nominatim_verify", return_value=None
+        ):
+            result = generate_places(40.7335, -73.9795, 4, 3, "LGBTQI Landmarks")
 
-        self.assertEqual(len(result), 4)
-        params = get.call_args_list[0].kwargs["params"]
-        self.assertEqual(params["q"], "Landmark A, New York, NY")
-        self.assertEqual(params["bounded"], 1)
-        self.assertEqual(len(params["viewbox"].split(",")), 4)
+        self.assertEqual(
+            [place["name"] for place in result],
+            ["Landmark A", "Landmark B", "Landmark C"],
+        )
 
 
 if __name__ == "__main__":

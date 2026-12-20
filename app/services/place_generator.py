@@ -12,7 +12,7 @@ LOGGER = logging.getLogger(__name__)
 USER_AGENT = "GamesAfoot/1.0 (open-source location-based scavenger hunt)"
 NOMINATIM_URL = "https://nominatim.openstreetmap.org"
 GROQ_BASE_URL = "https://api.groq.com/openai/v1"
-GROQ_MODELS = ("llama-3.3-70b-versatile",)
+GROQ_MODELS = ("openai/gpt-oss-120b", "openai/gpt-oss-20b")
 OVERPASS_URL = "https://overpass-api.de/api/interpreter"
 WIKIPEDIA_API_URL = "https://en.wikipedia.org/w/api.php"
 ROUTE_CORRIDOR_METERS = 500
@@ -980,17 +980,17 @@ def _groq_candidate_payload(theme, neighborhood, destination, count, origin=None
         origin_text = f" The hunt starts at latitude {origin[0]:.5f}, longitude {origin[1]:.5f}"
         if radius_miles:
             origin_text += (
-                f". Spread the picks across the whole {radius_miles:g}-mile radius "
-                "(near and far, across different neighborhoods and boroughs) "
-                "instead of clustering them around the starting block"
+                f". Prioritize the matching landmarks closest to that starting point "
+                f"(within {radius_miles:g} miles), listing the nearest ones first, "
+                "and only go farther out if there are not enough nearby"
             )
         origin_text += "."
     return {
         "model_request": (
             f"Suggest exactly {count} distinct, real, notable landmarks in or near {neighborhood} "
             f"that match the theme: {theme}. Every place must be a different physical "
-            f"building or site, and each run should vary its picks, including lesser-known "
-            f"places rather than only the most famous ones.{origin_text}{destination_text} "
+            f"building or site, including lesser-known places and not only the most "
+            f"famous ones.{origin_text}{destination_text} "
             "For every place, provide a name, a best-effort street address, "
             "latitude and longitude, a three-part clues object, and post_discovery_story. "
             "Clue 1 must be a historical/cultural story with zero landmark names, "
@@ -1047,7 +1047,6 @@ def _groq_stops(theme, neighborhood, destination, count, origin=None, radius_mil
                     {"role": "user", "content": prompt},
                 ],
                 response_format={"type": "json_object"},
-                temperature=0.9,
             )
             content = completion.choices[0].message.content
             payload = json.loads(content)
@@ -1291,7 +1290,7 @@ def generate_groq_places(
         if nominatim_error:
             detail += f" OpenStreetMap lookup error: {str(nominatim_error)[:160]}"
         raise PlaceServiceError(f"The AI place search could not fill this hunt. {detail}")
-    selected = _spread_landmarks(selected, count)
+    selected = selected[:count]
     for candidate in selected:
         for key in ("_miss", "_order", "_verified"):
             candidate.pop(key)
