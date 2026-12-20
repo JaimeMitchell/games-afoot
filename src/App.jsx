@@ -117,13 +117,22 @@ function normalizeLocations(payload) {
     );
 }
 
-function MapRecenter({ position, routeCoordinates }) {
+function MapRecenter({ position, routeCoordinates, focusPoints, focusKey }) {
     const map = useMap();
+    const latestFocus = useRef(focusPoints);
+    latestFocus.current = focusPoints;
 
     useEffect(() => {
         if (routeCoordinates?.length > 1) return;
+        if (latestFocus.current?.length > 1) {
+            map.fitBounds(latestFocus.current, { padding: [70, 70], maxZoom: 17 });
+        }
+    }, [map, routeCoordinates, focusKey]);
+
+    useEffect(() => {
+        if (routeCoordinates?.length > 1 || latestFocus.current?.length > 1) return;
         if (position) map.setView(position, Math.max(map.getZoom(), 14));
-    }, [map, position, routeCoordinates]);
+    }, [map, position, routeCoordinates, focusKey]);
 
     return null;
 }
@@ -609,6 +618,12 @@ function App() {
         setNotice("");
     };
 
+    // Frame the player and the current stop so the map stays close to the action.
+    const focusPoints = phase === "hunt" && activeLocation && (playerPosition || startPosition)
+        ? [playerPosition || startPosition, offsetSearchZone(activeLocation, activeIndex)]
+        : null;
+    const focusKey = phase === "hunt" ? `${huntId}-${activeIndex}` : "setup";
+
     const markers = useMemo(() => locations.map((location, index) => {
         const meters = playerPosition
             ? distanceBetween(playerPosition, [location.latitude, location.longitude])
@@ -875,7 +890,12 @@ function App() {
                             attribution='&copy; <a href="https://www.openstreetmap.org/copyright">OpenStreetMap</a>'
                             url="https://{s}.tile.openstreetmap.org/{z}/{x}/{y}.png"
                         />
-                        <MapRecenter position={center} routeCoordinates={routeCoordinates} />
+                        <MapRecenter
+                            position={center}
+                            routeCoordinates={routeCoordinates}
+                            focusPoints={focusPoints}
+                            focusKey={focusKey}
+                        />
                         <MapRouteBounds routeCoordinates={routeCoordinates} />
                         {routeCoordinates && (
                             <Polyline

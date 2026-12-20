@@ -118,3 +118,36 @@ class CreateHuntRouteTests(unittest.TestCase):
         self.assertIn("route is invalid", response.json["error"])
         add_all.assert_not_called()
 
+    def test_stops_without_a_destination_are_saved_nearest_to_the_player_first(self):
+        hunt = Hunt(
+            id=9,
+            locations=[],
+            start_latitude="40.7335",
+            start_longitude="-73.9795",
+            distance="1",
+            num_sites="3",
+            game_type="Hidden history",
+        )
+
+        def stop(name, latitude):
+            return {
+                "name": name,
+                "latitude": str(latitude),
+                "longitude": "-73.9795",
+                "description": "",
+                "clues": ["a", "b", "c"],
+            }
+
+        generated = [stop("Far", 40.7500), stop("Near", 40.7340), stop("Mid", 40.7400)]
+        with patch("app.routes.game_routes.validate_model", return_value=hunt), patch(
+            "app.routes.game_routes.generate_places", return_value=generated
+        ), patch.object(db.session, "add_all") as add_all, patch.object(
+            db.session, "commit"
+        ):
+            response = self.client.post("/hunts/9/generate_locations", json={})
+
+        self.assertEqual(response.status_code, 201)
+        self.assertEqual(
+            [location.name for location in add_all.call_args.args[0]],
+            ["Near", "Mid", "Far"],
+        )

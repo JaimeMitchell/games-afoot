@@ -9,7 +9,9 @@ class Hunt(db.Model):
     distance: Mapped[str]
     num_sites: Mapped[str]
     game_type: Mapped[str]
-    locations: Mapped[list["Location"]] = relationship(back_populates="hunt")
+    locations: Mapped[list["Location"]] = relationship(
+        back_populates="hunt", order_by="Location.id"
+    )
     progress: Mapped["Progress"] = relationship(
         back_populates="hunt",
         uselist=False,

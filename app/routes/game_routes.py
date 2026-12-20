@@ -8,6 +8,7 @@ from ..models.progress import Progress
 from sqlalchemy.exc import SQLAlchemyError
 from ..services.place_generator import (
     PlaceServiceError,
+    _distance_meters,
     generate_places,
     geocode_address,
 )
@@ -255,7 +256,9 @@ def get_hunt(char_id):
     if not hunt:
         return make_response(jsonify(f"No hunt found for ID {char_id}"), 404)
 
-    locations = Location.query.filter_by(hunt_id=hunt.id).all()
+    locations = (
+        Location.query.filter_by(hunt_id=hunt.id).order_by(Location.id).all()
+    )
     response = {
         "hunt_Id": hunt.id,
         "Locations": []
@@ -330,7 +333,7 @@ def generate_locations(hunt, route_coordinates=None):
     if not 0.1 <= distance_miles <= 20 or not 1 <= count <= 12:
         raise ValueError("Invalid hunt parameters.")
 
-    return generate_places(
+    places = generate_places(
         latitude,
         longitude,
         distance_miles,
@@ -338,6 +341,16 @@ def generate_locations(hunt, route_coordinates=None):
         hunt.game_type,
         route_coordinates=route_coordinates,
     )
+    if not route_coordinates:
+        # Stops are played in order, so the nearest one to the player comes first.
+        places = sorted(
+            places,
+            key=lambda place: _distance_meters(
+                (latitude, longitude),
+                (float(place["latitude"]), float(place["longitude"])),
+            ),
+        )
+    return places
 
 
 @bp.put("/<int:char_id>", strict_slashes=False)
