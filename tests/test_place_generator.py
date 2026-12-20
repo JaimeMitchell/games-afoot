@@ -934,5 +934,31 @@ class PlaceGeneratorTests(unittest.TestCase):
                 generate_places(40.7335, -73.9795, 1, 4, "LGBTQI Landmarks")
 
 
+    def test_unsourced_history_is_replaced_by_the_type_of_place(self):
+        from app.services.place_generator import _ground_clues
+
+        place = {"name": "Club X", "tags": {"amenity": "bar"}}
+        clues, story = _ground_clues(
+            place,
+            ["A legendary drag queen debuted her costume here in 1985.",
+             "A green door.", "Near the corner."],
+            "It hosted famous parties.",
+        )
+
+        self.assertEqual(clues[0], "A bar along your walk.")
+        self.assertNotIn("1985", " ".join(clues))
+        self.assertEqual(story, "")
+        self.assertEqual(clues[2], "Near the corner.")
+
+    def test_clues_are_kept_when_the_place_has_sourced_facts(self):
+        from app.services.place_generator import _ground_clues
+
+        place = {"name": "Park", "tags": {}, "summary": "The park hosted rallies in 1988."}
+        clues, story = _ground_clues(place, ["Rallies were held here in 1988.", "b", "c"], "s")
+
+        self.assertEqual(clues[0], "Rallies were held here in 1988.")
+        self.assertEqual(story, "s")
+
+
 if __name__ == "__main__":
     unittest.main()

@@ -1130,7 +1130,9 @@ def _groq_candidate_payload(theme, neighborhood, destination, count, origin=None
             f"that match the theme: {theme}. Every place must be a different physical "
             f"building or site, including lesser-known places and not only the most "
             f"famous ones.{origin_text}{destination_text} "
-            "Only include places that physically stand today and are visible or open to the "
+            "Every clue and story must be a documented, verifiable fact (community archives, "
+            "oral histories and community-run sources count as documentation), never an invented "
+            "anecdote. Only include places that physically stand today and are visible or open to the "
             "public; never include demolished, closed, or replaced places, and never include "
             "a place whose only link to the theme is its neighborhood. "
             "For every place, provide a name, a best-effort street address, "
@@ -1647,7 +1649,8 @@ def _add_wikidata_descriptions(candidates):
                 params={
                     "action": "wbgetentities",
                     "ids": "|".join(chunk),
-                    "props": "descriptions",
+                    "props": "descriptions|sitelinks",
+                    "sitefilter": "enwiki",
                     "languages": "en",
                     "format": "json",
                 },
@@ -1665,11 +1668,140 @@ def _add_wikidata_descriptions(candidates):
         for entities in executor.map(fetch, chunks):
             for wikidata_id, entity in entities.items():
                 description = ((entity.get("descriptions") or {}).get("en") or {}).get("value")
-                if description:
-                    for place in by_id.get(wikidata_id, []):
+                title = ((entity.get("sitelinks") or {}).get("enwiki") or {}).get("title")
+                for place in by_id.get(wikidata_id, []):
+                    if description:
                         place["wikidata_description"] = description
                         if not place.get("description"):
                             place["description"] = description
+                    if title:
+                        place["wikipedia_title"] = title
+    _add_wikipedia_extracts(candidates)
+
+
+def _add_wikipedia_extracts(candidates):
+    """Fetch article intros for places that link to Wikipedia, so clues can rest on real text."""
+    from concurrent.futures import ThreadPoolExecutor
+
+    titles = {}
+    for place in candidates:
+        if place.get("summary"):
+            continue
+        tag = (place.get("tags") or {}).get("wikipedia", "")
+        title = place.get("wikipedia_title") or (tag.split(":", 1)[1] if tag.startswith("en:") else "")
+        if title:
+            titles.setdefault(title, []).append(place)
+    names = list(titles)
+    if not names:
+        return
+
+    def fetch(chunk):
+        try:
+            response = requests.get(
+                WIKIPEDIA_API_URL,
+                params={
+                    "action": "query",
+                    "prop": "extracts",
+                    "titles": "|".join(chunk),
+                    "redirects": "1",
+                    "exintro": "1",
+                    "explaintext": "1",
+                    "exlimit": "max",
+                    "exchars": 450,
+                    "format": "json",
+                },
+                headers={"User-Agent": USER_AGENT},
+                timeout=(2, 6),
+            )
+            response.raise_for_status()
+            return response.json().get("query", {})
+        except (requests.RequestException, ValueError) as error:
+            LOGGER.warning("Wikipedia intros unavailable: %s", error)
+            return {}
+
+    chunks = [names[index:index + 20] for index in range(0, len(names), 20)]
+    with ThreadPoolExecutor(max_workers=3) as executor:
+        for query in executor.map(fetch, chunks):
+            renamed = {
+                item["from"]: item["to"]
+                for key in ("normalized", "redirects")
+                for item in query.get(key, [])
+            }
+            extracts = {
+                page.get("title"): (page.get("extract") or "").strip()
+                for page in (query.get("pages") or {}).values()
+            }
+            for requested in titles:
+                final = requested
+                for _ in range(2):
+                    final = renamed.get(final, final)
+                extract = extracts.get(final)
+                if extract:
+                    for place in titles[requested]:
+                        place["summary"] = extract
+
+
+def _grounded_facts(place):
+    """Everything we actually know about a place from data (never from the AI's memory)."""
+    tags = place.get("tags") or {}
+    facts = []
+    if place.get("summary"):
+        facts.append(place["summary"])
+    elif place.get("wikidata_description"):
+        facts.append(place["wikidata_description"])
+    elif place.get("description") and not place.get("themed"):
+        facts.append(place["description"])
+    if tags.get("lgbtq") in ("primary", "only", "yes"):
+        facts.append(f"mapped on OpenStreetMap as LGBTQ-focused (lgbtq={tags['lgbtq']})")
+    for key in ("description", "inscription"):
+        if tags.get(key):
+            facts.append(tags[key])
+    return re.sub(r"\s+", " ", " ".join(facts)).strip()
+
+
+# Specific historical claims that cannot be checked without a source.
+HISTORY_CLAIM = re.compile(
+    r"\b(?:1[5-9]\d\d|20[0-2]\d)\b|\b\d{4}s\b|\b\d{2}(?:st|nd|rd|th)[- ]century\b"
+    r"|\b(?:founded|established|opened|debuted|hosted|premiered|performed|performances|"
+    r"famous|legendary|famed|once|since|survived|activists?|protests?|rallies|marches|"
+    r"squat|crisis|decades?|era|pioneering|iconic)\b",
+    re.IGNORECASE,
+)
+
+
+def _type_phrase(place):
+    tags = place.get("tags") or {}
+    description = place.get("wikidata_description")
+    if description:
+        return description[0].upper() + description[1:]
+    for field in ("historic", "tourism", "amenity", "leisure", "memorial", "artwork_type"):
+        value = tags.get(field)
+        if value and value != "yes":
+            word = value.replace("_", " ")
+            return f"A {word}" if field != "historic" else f"A historic {word}"
+    return "A public place"
+
+
+def _ground_clues(place, clues, story):
+    """Replace clue text that states unsourced history with plain facts about the kind of place."""
+    tags = place.get("tags") or {}
+    # A one-line Wikidata label says what a place is, not what happened there.
+    if place.get("summary") or tags.get("lgbtq") or tags.get("description") or tags.get("inscription"):
+        return clues, story
+
+    kind = _type_phrase(place)
+    fallbacks = [
+        f"{kind} along your walk"
+        + (", mapped by the community as LGBTQ-focused" if tags.get("lgbtq") in ("primary", "only", "yes") else "")
+        + ".",
+        f"Look for the entrance of {kind[0].lower() + kind[1:]} as you walk.",
+        None,
+    ]
+    grounded = [
+        fallback if fallback and HISTORY_CLAIM.search(clue) else clue
+        for clue, fallback in zip(clues, fallbacks)
+    ]
+    return grounded, ""
 
 
 def _curation_order(candidates, route_mode):
@@ -1695,19 +1827,13 @@ def _groq_curate(theme, neighborhood, candidates, count, route_mode, require_evi
         )
     lines = []
     for index, place in enumerate(candidates):
-        facts = [
-            place.get("wikidata_description"),
-            place.get("summary"),
-            (place.get("tags") or {}).get("description"),
-            (place.get("tags") or {}).get("inscription"),
-        ]
-        summary = re.sub(r"\s+", " ", " ".join(fact for fact in facts if fact)).strip()[:320]
+        summary = _grounded_facts(place)[:420] or "none"
         where = (
             f"{round(place['route_distance'])} m off the route"
             if route_mode
             else f"{round(place['distance'])} m from the start"
         )
-        lines.append(f"{index}. {place['name']} | {_candidate_kind(place)} | {where} | {summary}")
+        lines.append(f"{index}. {place['name']} | {_candidate_kind(place)} | {where} | facts: {summary}")
     route_text = (
         "The player is walking a route and all places lie on it. "
         if route_mode else
@@ -1727,11 +1853,14 @@ def _groq_curate(theme, neighborhood, candidates, count, route_mode, require_evi
         "Use only the ids given; never invent places. For every chosen place also return "
         '"stands_today" (true only if you are confident it exists today) and '
         '"theme_evidence" (one factual sentence stating its documented link to the theme). '
-        "TRUTH RULE: every statement in the clues and story must be a fact you are certain "
-        "is true, taken from the listed details or well-documented history. Never invent "
-        "events, dates, performers, anecdotes, or quotes. If you know little about a place, "
-        "write clue_1 about what kind of place it is and why it matters to the theme, clue_2 "
-        "about what is visible from the street, and leave out anything uncertain. Choosing "
+        "TRUTH RULE: each place lists its known facts after 'facts:'. Clue_1 and the story may "
+        "only restate those listed facts. Histories documented by communities themselves "
+        "(community archives, oral histories, community-run publications) are real history, "
+        "but only use them when they appear in the listed facts. For a place whose facts are "
+        "'none', describe only the type of place (for example 'a neighborhood bar' or 'a small "
+        "theater') with no dates, events, people, performers, or history, and no claim about "
+        "its appearance. Never invent events, dates, performers, anecdotes, or quotes. "
+        "Choosing "
         "a place is decided only by its documented link to the theme and by it standing today, "
         "so do not skip a genuine match just because you know few details. "
         "For each chosen place write clue_1 (a historical or cultural fact containing no "
@@ -1756,7 +1885,9 @@ def _groq_curate(theme, neighborhood, candidates, count, route_mode, require_evi
                         "role": "system",
                         "content": (
                             "You are a location-based scavenger hunt writer. "
-                            "Only use the places provided and factual, verifiable details."
+                            "Only use the places provided and documented, verifiable facts, "
+                            "including histories documented by the communities themselves. "
+                            "Never invent stories."
                         ),
                     },
                     {"role": "user", "content": prompt},
@@ -1817,12 +1948,13 @@ def _finish_place(place, curated=None):
     parsed = _parse_groq_clues(curated, place["name"]) if curated else None
     if parsed:
         clue_one, clue_two, clue_three, story = parsed
+        clues, story = _ground_clues(place, [clue_one, clue_two, clue_three], story)
         return {
             "name": place["name"],
             "latitude": str(place["latitude"]),
             "longitude": str(place["longitude"]),
             "description": story or place.get("summary") or place.get("description") or "",
-            "clues": [clue_one, clue_two, clue_three],
+            "clues": clues,
         }
     return generate_landmark_details(place, place.get("summary", ""))
 
