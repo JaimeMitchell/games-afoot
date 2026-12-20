@@ -99,6 +99,11 @@ function distanceBetween(from, to) {
     return 6371000 * 2 * Math.atan2(Math.sqrt(value), Math.sqrt(1 - value));
 }
 
+// Clues carry distances as [[m:350]] so they follow the MI/KM toggle.
+function localizeClue(text, unit) {
+    return String(text).replace(/\[\[m:(\d+)\]\]/g, (_, meters) => formatDistance(Number(meters), unit));
+}
+
 function normalizeLocations(payload) {
     const rows = Array.isArray(payload) ? payload : payload?.Locations;
     if (!Array.isArray(rows)) {
@@ -943,7 +948,7 @@ function App() {
                                             return isUnlocked ? (
                                                 <div className="revealed-clue" key={`${activeLocation.id}-${index}`}>
                                                     <span className="clue-number">{String(index + 1).padStart(2, "0")}</span>
-                                                    <p><b>CLUE {index + 1}</b><br />{clue}</p>
+                                                    <p><b>CLUE {index + 1}</b><br />{localizeClue(clue, unit)}</p>
                                                 </div>
                                             ) : (
                                                 <div className="locked-clue" key={`${activeLocation.id}-${index}`}>

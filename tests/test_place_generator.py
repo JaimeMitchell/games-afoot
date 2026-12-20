@@ -944,20 +944,23 @@ class PlaceGeneratorTests(unittest.TestCase):
         self.assertIn("to the north, on Avenue A.", stop["clues"][2])
         self.assertEqual(stop["description"], "")
 
-    def test_clues_use_only_the_supplied_facts(self):
+    def test_ai_clues_hide_the_name_and_street_and_distances_are_unit_neutral(self):
         from app.services.place_generator import _finish_place
 
-        place = {"name": "Tompkins Square Park", "latitude": 40.7265, "longitude": -73.9817,
-                 "tags": {}, "summary": "The park hosted rallies in 1988. It opened in 1834."}
+        place = {"name": "Club X", "latitude": 40.7335, "longitude": -73.9795,
+                 "tags": {"amenity": "bar", "addr:street": "Avenue A"}}
         stop = _finish_place(
             place,
-            written={"clue_1": "Rallies were held here in 1988.",
-                     "clue_2": "A famous drag queen debuted a costume here."},
+            written={"clue_1": "Club X began as a stage for local performers near 123 East 9th Street.",
+                     "clue_2": "Look for the neon sign on Avenue A."},
             origin=(40.7300, -73.9795),
         )
 
-        self.assertEqual(stop["clues"][0], "Rallies were held here in 1988")
-        self.assertNotIn("drag queen", " ".join(stop["clues"]))
+        joined = " ".join(stop["clues"][:2])
+        self.assertNotIn("Club X", joined)
+        self.assertNotIn("Avenue A", joined)
+        self.assertNotIn("9th Street", joined)
+        self.assertIn("[[m:", stop["clues"][2])
 
 
 if __name__ == "__main__":

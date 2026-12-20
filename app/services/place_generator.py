@@ -1935,57 +1935,89 @@ def _groq_curate(theme, neighborhood, candidates, count, route_mode, require_evi
     ]
 
 
-def _groq_write_clues(places):
-    """Have the AI restate only the supplied facts as clues, for places that have real facts."""
+def _clue_words(text):
+    return {word for word in _normalized_title(text).split() if len(word) > 4 or word.isdigit()}
+
+
+def _groq_write_clues(places, theme=""):
+    """Both models write clues for the verified stops; a clue is kept when they agree on its substance."""
+    from concurrent.futures import ThreadPoolExecutor
+
     client = _groq_client()
     if client is None or not places:
         return {}
     blocks = "\n\n".join(
-        f"{index}. FACTS: {_grounded_facts(place)[:600]}" for index, place in enumerate(places)
+        f"{index}. kind: {_candidate_kind(place)}; known facts: {_grounded_facts(place)[:600] or 'none'}"
+        f"; theme link: {place.get('theme_note') or 'n/a'}"
+        for index, place in enumerate(places)
     )
     prompt = (
-        "Write two clues per place for a walking scavenger hunt, using ONLY the facts given "
-        "for that place. clue_1: one true fact from the text, with no names, nicknames or "
-        "addresses. clue_2: a second true fact or detail from the text, same rules. Do not "
-        "add anything that is not in the text: no dates, people, events or descriptions of "
-        "appearance beyond what the text states. If the text offers only one usable fact, "
-        'repeat nothing and leave clue_2 empty. Return only JSON shaped as {"clues":[{"id":0,'
-        '"clue_1":"...","clue_2":"..."}]}.\n\n' + blocks
+        f"Write two engaging clues per place for a walking scavenger hunt on the theme "
+        f"'{theme}'. clue_1 is a short historical or cultural story about the place, "
+        "including histories documented by the communities themselves. clue_2 describes "
+        "something a visitor could see from the street. Both must be true; if you do not "
+        "know a true story, describe the kind of place and why it fits the theme. Never "
+        "invent events, performers, dates or quotes. Do NOT name the place, its nicknames, "
+        "its street, or any address, and give no distances. Use the known facts when "
+        'present. Return only JSON shaped as {"clues":[{"id":0,"clue_1":"...",'
+        '"clue_2":"..."}]}.\n\n' + blocks
     )
-    try:
-        payload = _groq_json(client, GROQ_MODELS[0], prompt)
-    except Exception as error:
-        LOGGER.warning("Groq clue writing failed: %s", error)
-        return {}
-    written = {}
-    for item in (payload.get("clues") if isinstance(payload, dict) else None) or []:
+
+    def ask(model):
         try:
-            written[int(item.get("id"))] = item
-        except (AttributeError, TypeError, ValueError):
+            payload = _groq_json(client, model, prompt)
+        except Exception as error:
+            LOGGER.warning("Groq clue writing with %s failed: %s", model, error)
+            return {}
+        result = {}
+        for item in (payload.get("clues") if isinstance(payload, dict) else None) or []:
+            try:
+                index = int(item.get("id"))
+            except (AttributeError, TypeError, ValueError):
+                continue
+            if 0 <= index < len(places):
+                result[index] = item
+        return result
+
+    with ThreadPoolExecutor(max_workers=len(GROQ_MODELS)) as executor:
+        answers = list(executor.map(ask, GROQ_MODELS))
+
+    written = {}
+    for index, place in enumerate(places):
+        versions = [answer[index] for answer in answers if index in answer]
+        if not versions:
             continue
-    return {places[index]["name"]: item for index, item in written.items() if 0 <= index < len(places)}
+        chosen = {}
+        for key in ("clue_1", "clue_2"):
+            texts = [str(version.get(key) or "").strip() for version in versions]
+            texts = [text for text in texts if text]
+            if not texts:
+                continue
+            if len(texts) == 2:
+                first, second = _clue_words(texts[0]), _clue_words(texts[1])
+                # Two models describing different "facts" means at least one is guessing.
+                if not first or not second or len(first & second) / min(len(first), len(second)) < 0.2:
+                    if not _supported_by(texts[0], _grounded_facts(place)):
+                        continue
+            chosen[key] = texts[0]
+        if chosen:
+            written[place["name"]] = chosen
+    return written
 
 
-def _spread_along_route(ranked, count, route_length):
-    """Pick from best-first choices so stops are spread over the whole route, not bunched at one end."""
-    if len(ranked) <= count or route_length <= 0:
-        return ranked[:count]
-    chosen = []
-    for index in range(count):
-        low = route_length * index / count
-        high = route_length * (index + 1) / count
-        last = index == count - 1
-        for item in ranked:
-            progress = item[0]["route_progress"]
-            if item not in chosen and low <= progress and (progress < high or last):
-                chosen.append(item)
-                break
-    for item in ranked:
-        if len(chosen) >= count:
-            break
-        if item not in chosen:
-            chosen.append(item)
-    return chosen
+STREET_PATTERN = re.compile(
+    r"\b\d{1,5}\s+(?:[NSEW]\.?|North|South|East|West)?\s*[A-Za-z0-9]+(?:\s+[A-Za-z0-9]+)?\s+"
+    r"(?:Street|St|Avenue|Ave|Place|Pl|Road|Rd|Boulevard|Blvd|Square|Bowery)\b\.?"
+    r"|\b(?:(?:[NSEW]\.?|North|South|East|West)\s+)?(?:\d+(?:st|nd|rd|th)|[A-Z][a-z]+(?:'s)?)\s+"
+    r"(?:Street|St|Avenue|Ave|Place|Road|Rd|Boulevard|Blvd)\b\.?",
+)
+
+
+def _hide_address(text, place):
+    street = (place.get("tags") or {}).get("addr:street")
+    if street:
+        text = re.sub(re.escape(street), "a nearby street", text, flags=re.IGNORECASE)
+    return re.sub(r"\s+", " ", STREET_PATTERN.sub("a nearby street", text)).strip()
 
 
 COMPASS_POINTS = (
@@ -2004,10 +2036,8 @@ def _compass_clue(place, origin):
         north = latitude - origin[0]
         bearing = (math.degrees(math.atan2(east, north)) + 360) % 360
         direction = COMPASS_POINTS[round(bearing / 45) % 8]
-        text = (
-            f"From where you started, look about {round(meters)} m "
-            f"({round(meters * 3.28084)} ft) to the {direction}"
-        )
+        # [[m:N]] is turned into feet/miles or metres by the app to match the unit toggle.
+        text = f"From where you started, look about [[m:{round(meters)}]] to the {direction}"
     return text + (f", on {street}." if street else ".")
 
 
@@ -2025,7 +2055,13 @@ def _finish_place(place, written=None, origin=None):
     name = place["name"]
     facts = _grounded_facts(place) if place.get("summary") else ""
     clues = []
-    if facts:
+    ai_clues = [
+        _hide_address(_sanitize_groq_clue((written or {}).get(key), name), place)
+        for key in ("clue_1", "clue_2")
+    ] if written else []
+    if len(ai_clues) == 2 and all(ai_clues):
+        clues = ai_clues
+    elif facts:
         for key in ("clue_1", "clue_2"):
             text = _sanitize_groq_clue((written or {}).get(key), name) if written else ""
             if text and _supported_by(text, facts):
@@ -2043,7 +2079,7 @@ def _finish_place(place, written=None, origin=None):
             + ".",
             f"Look for the entrance of {kind[0].lower() + kind[1:]} as you walk.",
         ]
-    if place.get("theme_note"):
+    if place.get("theme_note") and not (len(ai_clues) == 2 and all(ai_clues)):
         note = _sanitize_groq_clue(f"Sourced link to the theme: {place['theme_note']}", name)
         clues = [clues[0], note]
     clues.append(_compass_clue(place, origin or (float(place["latitude"]), float(place["longitude"]))))
@@ -2131,8 +2167,7 @@ def generate_groq_places(
         else:
             selected = ranked[:count]
 
-    rich = [place for place, _stop in selected if place.get("summary")]
-    written = _groq_write_clues(rich)
+    written = _groq_write_clues([place for place, _stop in selected], theme)
     origin = (latitude, longitude)
     stops = [
         (place, _finish_place(place, written.get(place["name"]), origin))
