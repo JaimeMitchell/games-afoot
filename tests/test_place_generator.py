@@ -639,6 +639,66 @@ class PlaceGeneratorTests(unittest.TestCase):
             db.session.commit()
             self.assertEqual(Location.query.first().clues, ["one", "two"])
 
+    def _groq_stops_payload(self):
+        return [
+            {
+                "name": f"Landmark {chr(65 + index)}",
+                "address": f"{index} Main St",
+                "latitude": 40.7335 + index * 0.001,
+                "longitude": -73.9795,
+                "clues": {
+                    "clue_1": "A story from long ago.",
+                    "clue_2": "A tall brick facade.",
+                    "clue_3": "Near the corner.",
+                },
+                "post_discovery_story": "It was founded long ago.",
+            }
+            for index in range(8)
+        ]
+
+    def test_groq_coordinates_back_up_failed_nominatim_verification(self):
+        with patch.dict("os.environ", {"GROQ_API_KEY": "test-key"}), patch(
+            "app.services.place_generator.reverse_geocode_neighborhood",
+            return_value="East Village, New York",
+        ), patch(
+            "app.services.place_generator._groq_stops",
+            return_value=self._groq_stops_payload(),
+        ), patch(
+            "app.services.place_generator._nominatim_verify", return_value=None
+        ), patch(
+            "app.services.place_generator.find_themed_wikipedia_places"
+        ) as wikipedia:
+            result = generate_places(40.7335, -73.9795, 1, 4, "LGBTQI Landmarks")
+
+        self.assertEqual(len(result), 4)
+        wikipedia.assert_not_called()
+
+    def test_groq_verification_uses_relaxed_query_and_bounding_box(self):
+        def fake_get(url, params=None, **kwargs):
+            index = ord(params["q"][len("Landmark ")]) - 65
+            response = Mock()
+            response.json.return_value = [
+                {"lat": str(40.7335 + index * 0.001), "lon": "-73.9795"}
+            ]
+            return response
+
+        with patch.dict("os.environ", {"GROQ_API_KEY": "test-key"}), patch(
+            "app.services.place_generator.reverse_geocode_neighborhood",
+            return_value="East Village, New York",
+        ), patch(
+            "app.services.place_generator._groq_stops",
+            return_value=self._groq_stops_payload(),
+        ), patch(
+            "app.services.place_generator.requests.get", side_effect=fake_get
+        ) as get:
+            result = generate_places(40.7335, -73.9795, 1, 4, "LGBTQI Landmarks")
+
+        self.assertEqual(len(result), 4)
+        params = get.call_args_list[0].kwargs["params"]
+        self.assertEqual(params["q"], "Landmark A, New York, NY")
+        self.assertEqual(params["bounded"], 1)
+        self.assertEqual(len(params["viewbox"].split(",")), 4)
+
 
 if __name__ == "__main__":
     unittest.main()

@@ -248,7 +248,7 @@ function App() {
     const [activeIndex, setActiveIndex] = useState(0);
     const [visited, setVisited] = useState([]);
     const [score, setScore] = useState(0);
-    const [savedClueLevel, setSavedClueLevel] = useState(0);
+    const [savedClueLevel, setSavedClueLevel] = useState(1);
     const [huntId, setHuntId] = useState(null);
     const [busy, setBusy] = useState(false);
     const [restoring, setRestoring] = useState(() => readActiveHuntId() !== null);
@@ -274,7 +274,7 @@ function App() {
             : activeDistance <= 1200
                 ? 1
                 : 0;
-    const unlockedClues = Math.max(nearbyClues, savedClueLevel);
+    const unlockedClues = Math.max(1, nearbyClues, savedClueLevel);
     const isComplete = phase === "hunt" && visited.length === locations.length;
 
     const saveProgress = async (id, changes) => {
@@ -321,7 +321,7 @@ function App() {
                 setVisited(restoredVisited);
                 setActiveIndex(Math.min(Math.max(progress.current_stop_index, 0), stops.length - 1));
                 setScore(progress.score);
-                setSavedClueLevel(progress.unlocked_clue_level > 1 ? progress.unlocked_clue_level : 0);
+                setSavedClueLevel(Math.max(1, progress.unlocked_clue_level || 1));
                 setGameType(hunt.game_type);
                 setDistance(Number(hunt.distance) || 1);
                 setStopCount(Number(hunt.num_sites) || stops.length);
@@ -552,7 +552,7 @@ function App() {
             setActiveIndex(0);
             setVisited([]);
             setScore(0);
-            setSavedClueLevel(0);
+            setSavedClueLevel(1);
             setRouteCoordinates(route?.coordinates || null);
             setDestinationPosition(destination);
             setPhase("hunt");
@@ -573,7 +573,7 @@ function App() {
         const finished = nextVisited.length === locations.length;
         setVisited(nextVisited);
         setScore(nextScore);
-        setSavedClueLevel(0);
+        setSavedClueLevel(1);
         if (activeIndex < locations.length - 1) {
             setActiveIndex(activeIndex + 1);
         }
@@ -601,7 +601,7 @@ function App() {
         clearActiveHuntId();
         setVisited([]);
         setScore(0);
-        setSavedClueLevel(0);
+        setSavedClueLevel(1);
         setActiveIndex(0);
         setHuntId(null);
         setRouteCoordinates(null);

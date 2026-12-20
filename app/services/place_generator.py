@@ -17,6 +17,8 @@ OVERPASS_URL = "https://overpass-api.de/api/interpreter"
 WIKIPEDIA_API_URL = "https://en.wikipedia.org/w/api.php"
 ROUTE_CORRIDOR_METERS = 500
 MIN_STOP_SEPARATION_METERS = 50
+MIN_GROQ_CANDIDATES = 8
+MIN_GROQ_STOPS = 4
 CUSTOM_THEME_FILTERS = [
     '["historic"]',
     '["memorial"]',
@@ -959,12 +961,19 @@ def reverse_geocode_neighborhood(latitude, longitude):
     return ", ".join(parts) if parts else None
 
 
-def _groq_candidate_payload(theme, neighborhood, destination, count):
+def _groq_candidate_payload(theme, neighborhood, destination, count, origin=None, radius_miles=None):
     destination_text = f" The optional destination area is {destination}." if destination else ""
+    origin_text = ""
+    if origin:
+        origin_text = f" The hunt starts at latitude {origin[0]:.5f}, longitude {origin[1]:.5f}"
+        if radius_miles:
+            origin_text += f" and every stop should be within about {radius_miles:g} miles of it"
+        origin_text += "."
     return {
         "model_request": (
-            f"Suggest exactly {count} real, notable places in or near {neighborhood} "
-            f"that match the theme: {theme}.{destination_text} "
+            f"Suggest exactly {count} real, notable landmarks in or near {neighborhood} "
+            f"that match the theme: {theme}. Stay within the same borough or neighborhood "
+            f"as the starting point.{origin_text}{destination_text} "
             "For every place, provide a name, a best-effort street address, "
             "latitude and longitude, a three-part clues object, and post_discovery_story. "
             "Clue 1 must be a historical/cultural story with zero landmark names, "
@@ -996,12 +1005,12 @@ def _groq_client():
     )
 
 
-def _groq_stops(theme, neighborhood, destination, count):
+def _groq_stops(theme, neighborhood, destination, count, origin=None, radius_miles=None):
     client = _groq_client()
     if client is None:
         return None
     prompt = _groq_candidate_payload(
-        theme, neighborhood, destination, count
+        theme, neighborhood, destination, count, origin, radius_miles
     )["model_request"]
     last_error = None
     for model in GROQ_MODELS:
@@ -1032,43 +1041,77 @@ def _groq_stops(theme, neighborhood, destination, count):
     raise PlaceServiceError("The AI place search is temporarily unavailable.") from last_error
 
 
-def _nominatim_verify(name, neighborhood, latitude_hint=None, longitude_hint=None):
-    query = f"{name}, {neighborhood}"
-    try:
-        response = requests.get(
-            f"{NOMINATIM_URL}/search",
-            params={"q": query, "format": "jsonv2", "limit": 5, "addressdetails": 1},
-            headers={"User-Agent": USER_AGENT, "Accept-Language": "en"},
-            timeout=(4, 12),
-        )
-        response.raise_for_status()
-        results = response.json()
-    except (requests.RequestException, ValueError) as error:
-        LOGGER.warning("OpenStreetMap Nominatim verification failed for %s: %s", name, error)
-        return None
+def _bounding_box(points, margin_meters):
+    """Return a Nominatim viewbox string (left,top,right,bottom) around points."""
+    lat_margin = margin_meters / 111_320
+    min_lat = min(point[0] for point in points) - lat_margin
+    max_lat = max(point[0] for point in points) + lat_margin
+    mid_lat = math.radians((min_lat + max_lat) / 2)
+    lon_margin = margin_meters / (111_320 * max(math.cos(mid_lat), 0.01))
+    min_lon = min(point[1] for point in points) - lon_margin
+    max_lon = max(point[1] for point in points) + lon_margin
+    return f"{min_lon:.6f},{max_lat:.6f},{max_lon:.6f},{min_lat:.6f}"
 
-    if not results:
-        return None
-    candidates = []
-    for result in results:
+
+def _relaxed_region(latitude, longitude, fallback_area):
+    if 40.4 <= latitude <= 41.0 and -74.3 <= longitude <= -73.6:
+        return "New York, NY"
+    return fallback_area
+
+
+def _nominatim_search(query, viewbox, bounded):
+    params = {"q": query, "format": "jsonv2", "limit": 5, "viewbox": viewbox}
+    if bounded:
+        params["bounded"] = 1
+    response = requests.get(
+        f"{NOMINATIM_URL}/search",
+        params=params,
+        headers={"User-Agent": USER_AGENT, "Accept-Language": "en"},
+        timeout=(3, 6),
+    )
+    response.raise_for_status()
+    positions = []
+    for result in response.json():
         try:
-            candidate = (float(result["lat"]), float(result["lon"]))
-            candidates.append((candidate, result))
+            positions.append((float(result["lat"]), float(result["lon"])))
         except (KeyError, TypeError, ValueError):
             continue
-    if not candidates:
+    return positions
+
+
+def _nominatim_verify(name, region, viewbox, latitude_hint=None, longitude_hint=None):
+    """Return a verified (latitude, longitude) or None. Raises requests errors."""
+    query = f"{name}, {region}"
+    positions = _nominatim_search(query, viewbox, bounded=True)
+    if not positions and latitude_hint is not None and longitude_hint is not None:
+        hint = (float(latitude_hint), float(longitude_hint))
+        positions = [
+            position
+            for position in _nominatim_search(query, viewbox, bounded=False)
+            if _distance_meters(hint, position) <= 5000
+        ]
+    if not positions:
         return None
     if latitude_hint is not None and longitude_hint is not None:
         hint = (float(latitude_hint), float(longitude_hint))
-        candidate, result = min(
-            candidates,
-            key=lambda item: _distance_meters(hint, item[0]),
-        )
-        if _distance_meters(hint, candidate) > 5000:
-            return None
-        return candidate, result
-    candidate, result = candidates[0]
-    return candidate, result
+        return min(positions, key=lambda position: _distance_meters(hint, position))
+    return positions[0]
+
+
+def _coordinates_from(stop):
+    try:
+        latitude = float(stop.get("latitude"))
+        longitude = float(stop.get("longitude"))
+    except (TypeError, ValueError):
+        return None
+    if (
+        not math.isfinite(latitude)
+        or not math.isfinite(longitude)
+        or not -90 <= latitude <= 90
+        or not -180 <= longitude <= 180
+    ):
+        return None
+    return latitude, longitude
 
 
 def _significant_title_words(name):
@@ -1107,7 +1150,7 @@ def generate_groq_places(
 ):
     start_area = reverse_geocode_neighborhood(latitude, longitude)
     if not start_area:
-        raise PlaceServiceError("The starting neighborhood could not be identified.")
+        start_area = "the area around the starting point"
 
     destination_area = None
     if route_coordinates:
@@ -1120,40 +1163,53 @@ def generate_groq_places(
         str(theme),
         start_area,
         destination_area,
-        count + 2,
+        max(MIN_GROQ_CANDIDATES, count + 2),
+        origin=(latitude, longitude),
+        radius_miles=distance_miles,
     )
     if stops is None:
         return None
 
     radius_meters = round(distance_miles * 1609.34)
-    generated = []
+    anchor_points = (
+        [(float(point[0]), float(point[1])) for point in route_coordinates]
+        if route_coordinates
+        else [(latitude, longitude)]
+    )
+    viewbox = _bounding_box(
+        anchor_points,
+        ROUTE_CORRIDOR_METERS * 2 if route_coordinates else radius_meters * 2,
+    )
+    region = _relaxed_region(latitude, longitude, start_area)
+
+    candidates = []
     used_names = set()
+    nominatim_failures = 0
     for stop in stops:
         if not isinstance(stop, dict):
             continue
         name = str(stop.get("name") or "").strip()
         if not name or _normalized_title(name) in used_names:
             continue
-        verified = _nominatim_verify(
-            name,
-            destination_area or start_area,
-            stop.get("latitude"),
-            stop.get("longitude"),
-        )
-        if not verified:
-            continue
-        position, _ = verified
-        if any(
-            _distance_meters(position, (float(done["latitude"]), float(done["longitude"])))
-            <= MIN_STOP_SEPARATION_METERS
-            for done in generated
-        ):
-            continue
-        if route_coordinates:
-            corridor_distance, _ = _route_metrics(position, route_coordinates)
-            if corridor_distance > ROUTE_CORRIDOR_METERS:
-                continue
-        elif _distance_meters((latitude, longitude), position) > radius_meters:
+        hint = _coordinates_from(stop)
+
+        position = None
+        if nominatim_failures < 2:
+            try:
+                position = _nominatim_verify(
+                    name,
+                    region,
+                    viewbox,
+                    hint[0] if hint else None,
+                    hint[1] if hint else None,
+                )
+                nominatim_failures = 0
+            except (requests.RequestException, ValueError) as error:
+                nominatim_failures += 1
+                LOGGER.warning("Nominatim verification failed for %s: %s", name, error)
+        # Groq's own coordinates are the backup when Nominatim cannot confirm a place.
+        position = position or hint
+        if position is None:
             continue
 
         clues = stop.get("clues") or {}
@@ -1171,22 +1227,48 @@ def generate_groq_places(
         if not clue_one or not clue_two:
             continue
         clue_three = _sanitize_groq_clue(clue_three, name)
+        if not clue_three:
+            address = _sanitize_groq_clue(stop.get("address", ""), name)
+            clue_three = (
+                f"Head toward {address} and look for the stop." if address
+                else "Follow the street grid toward the next stop."
+            )
         story = re.sub(r"\s+", " ", str(stop.get("post_discovery_story") or "").strip())
-        generated.append({
+        if route_coordinates:
+            corridor_distance, progress = _route_metrics(position, route_coordinates)
+            miss, order = corridor_distance / ROUTE_CORRIDOR_METERS, progress
+        else:
+            distance = _distance_meters((latitude, longitude), position)
+            miss, order = distance / radius_meters, distance
+        candidates.append({
             "name": name,
             "latitude": str(position[0]),
             "longitude": str(position[1]),
             "description": story,
             "clues": [clue_one, clue_two, clue_three],
+            "_miss": miss,
+            "_order": order,
         })
         used_names.add(_normalized_title(name))
-        if len(generated) == count:
+
+    needed = min(count, MIN_GROQ_STOPS)
+    selected = []
+    for tolerance in (1.0, 2.0, 3.0):
+        selected = _dedupe_nearby([
+            candidate for candidate in sorted(candidates, key=lambda item: item["_order"])
+            if candidate["_miss"] <= tolerance
+        ])
+        if len(selected) >= needed:
             break
-    if len(generated) < count:
+    if len(selected) < needed:
         raise PlaceServiceError(
-            "Groq suggested places could not all be verified by OpenStreetMap."
+            "The AI place search could not find enough places near that start."
         )
-    return generated
+    selected = selected[:count]
+    for candidate in selected:
+        candidate.pop("_miss")
+        candidate.pop("_order")
+    return selected
 
 
 def _generate_places(
