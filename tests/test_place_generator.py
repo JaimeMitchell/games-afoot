@@ -267,8 +267,8 @@ class PlaceGeneratorTests(unittest.TestCase):
         search = get.call_args_list[0].kwargs["params"]["gsrsearch"].casefold()
         self.assertIn("lesbian", search)
         self.assertIn("lgbtq", search)
-        self.assertIn("stonewall", search)
-        self.assertIn("lesbian herstory archives", search)
+        self.assertNotIn("stonewall", search)
+        self.assertNotIn("lesbian herstory archives", search)
         self.assertEqual(get.call_args_list[0].kwargs["params"]["colimit"], "max")
 
     @patch("app.services.place_generator.requests.get")
@@ -301,7 +301,7 @@ class PlaceGeneratorTests(unittest.TestCase):
         self.assertEqual([place["name"] for place in places], ["Stonewall Inn"])
         search = get.call_args_list[0].kwargs["params"]["gsrsearch"].casefold()
         self.assertIn("lgbtqi", search)
-        self.assertIn("stonewall inn", search)
+        self.assertNotIn("stonewall", search)
         self.assertIn("lesbian", search)
         self.assertEqual(get.call_args_list[0].kwargs["params"]["colimit"], "max")
 
@@ -379,10 +379,10 @@ class PlaceGeneratorTests(unittest.TestCase):
             {place["name"] for place in places},
             {"Stonewall Inn", "Gay Liberation Monument"},
         )
-        self.assertEqual(
-            get.call_args_list[1].kwargs["params"]["gsrsearch"],
-            "LGBTQ Manhattan",
-        )
+        search = get.call_args_list[1].kwargs["params"]["gsrsearch"]
+        self.assertIn("LGBTQ", search)
+        self.assertNotIn("Stonewall", search)
+        self.assertNotIn("Manhattan", search)
 
     @patch("app.services.place_generator.requests.get")
     def test_theme_search_filters_places_to_destination_route_corridor(self, get):
@@ -714,6 +714,28 @@ class PlaceGeneratorTests(unittest.TestCase):
             [place["name"] for place in result],
             ["Landmark A", "Landmark B", "Landmark C"],
         )
+
+    def test_groq_retries_when_it_returns_too_few_stops(self):
+        import json
+        from app.services.place_generator import _groq_stops
+
+        def completion(stops):
+            result = Mock()
+            result.choices = [Mock(message=Mock(content=json.dumps({"stops": stops})))]
+            return result
+
+        client = Mock()
+        client.chat.completions.create.side_effect = [
+            completion(self._groq_stops_payload()[:1]),
+            completion(self._groq_stops_payload()),
+        ]
+        with patch("app.services.place_generator._groq_client", return_value=client):
+            stops = _groq_stops("Jazz", "Brooklyn, NY", None, 8)
+
+        self.assertEqual(len(stops), 8)
+        self.assertEqual(client.chat.completions.create.call_count, 2)
+        retry_prompt = client.chat.completions.create.call_args.kwargs["messages"][1]["content"]
+        self.assertIn("only 1 stops", retry_prompt)
 
 
 if __name__ == "__main__":

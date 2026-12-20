@@ -74,44 +74,19 @@ THEME_FILTERS = {
     ],
 }
 
+# Generic theme synonyms only; specific places must come from the AI or live map data.
 THEME_SEARCH_EXPANSIONS = {
-    "dyke": (
-        "dyke", "lesbian", "queer", "LGBTQ", "lesbian history",
-        "Stonewall Inn", "Henrietta Hudson", "Cubbyhole",
-        "Lesbian Herstory Archives", "Julius restaurant",
-        "National LGBTQ Wall of Honor", "Leslie-Lohman Museum of Art",
-    ),
-    "lesbian": (
-        "lesbian", "dyke", "queer", "LGBTQ", "women's history",
-        "Henrietta Hudson", "Cubbyhole", "Lesbian Herstory Archives",
-        "Julius restaurant", "Stonewall Inn",
-    ),
-    "queer": (
-        "queer", "LGBTQ", "gay", "lesbian", "LGBT history",
-        "Stonewall Inn", "Henrietta Hudson", "Cubbyhole",
-        "Lesbian Herstory Archives", "Julius restaurant",
-    ),
-    "lgbt": (
-        "LGBT", "LGBTQ", "queer", "gay", "lesbian",
-        "Stonewall Inn", "Henrietta Hudson", "Cubbyhole",
-        "Lesbian Herstory Archives", "Julius restaurant",
-    ),
-    "lgbtq": (
-        "LGBTQ", "queer", "gay", "lesbian", "LGBT history",
-        "Stonewall Inn", "Henrietta Hudson", "Cubbyhole",
-        "Lesbian Herstory Archives", "Julius restaurant",
-    ),
+    "dyke": ("dyke", "lesbian", "queer", "LGBTQ", "lesbian history"),
+    "lesbian": ("lesbian", "dyke", "queer", "LGBTQ", "women's history"),
+    "queer": ("queer", "LGBTQ", "gay", "lesbian", "LGBT history"),
+    "lgbt": ("LGBT", "LGBTQ", "queer", "gay", "lesbian"),
+    "lgbtq": ("LGBTQ", "queer", "gay", "lesbian", "LGBT history"),
     "lgbtqi": (
         "LGBTQI", "LGBTQ", "LGBTQIA", "queer history", "gay history",
-        "lesbian history", "Stonewall Inn", "Gay Liberation Monument",
-        "Henrietta Hudson", "Cubbyhole", "Lesbian Herstory Archives",
-        "Julius restaurant", "LGBT Community Center",
+        "lesbian history",
     ),
     "lgbtqia": (
-        "LGBTQIA", "LGBTQI", "queer history", "gay history",
-        "lesbian history", "Stonewall Inn", "Gay Liberation Monument",
-        "Henrietta Hudson", "Cubbyhole", "Lesbian Herstory Archives",
-        "Julius restaurant", "LGBT Community Center",
+        "LGBTQIA", "LGBTQI", "queer history", "gay history", "lesbian history",
     ),
     "jazz": ("jazz", "jazz club", "jazz history", "music venue"),
 }
@@ -447,21 +422,7 @@ def _theme_relevance_words(theme):
 
 
 def _theme_fallback_search_query(theme):
-    words = _theme_relevance_words(theme)
-    if words.intersection({
-        "lgbt",
-        "lgbtq",
-        "lgbtqi",
-        "lgbtqia",
-        "queer",
-        "lesbian",
-        "dyke",
-        "gay",
-    }):
-        return "LGBTQ Manhattan"
-    if "jazz" in words:
-        return "jazz New York City"
-    return f"{theme} New York City"
+    return _theme_search_terms(theme)
 
 
 def find_themed_wikipedia_places(
@@ -997,7 +958,8 @@ def _groq_candidate_payload(theme, neighborhood, destination, count, origin=None
             "nicknames, or street addresses. Clue 2 must be a physical or architectural "
             "detail visible from the street, with zero landmark names or street addresses. "
             "Clue 3 must be a neighborhood compass using cross-streets or a directional "
-            "hint without naming the building. Return only a JSON object shaped as "
+            "hint without naming the building. The stops array must contain exactly "
+            f"{count} objects, never fewer. Return only a JSON object shaped as "
             '{"stops":[{"name":"...", "address":"...", "latitude":..., "longitude":..., '
             '"clues":{"clue_1":"...", "clue_2":"...", "clue_3":"..."}, '
             '"post_discovery_story":"..."}]}'
@@ -1022,6 +984,17 @@ def _groq_client():
     )
 
 
+def _extract_stop_list(payload):
+    if isinstance(payload, list):
+        return payload
+    if not isinstance(payload, dict):
+        return None
+    stops = payload.get("stops")
+    if isinstance(stops, list):
+        return stops
+    return next((value for value in payload.values() if isinstance(value, list)), None)
+
+
 def _groq_stops(theme, neighborhood, destination, count, origin=None, radius_miles=None):
     client = _groq_client()
     if client is None:
@@ -1031,32 +1004,48 @@ def _groq_stops(theme, neighborhood, destination, count, origin=None, radius_mil
     prompt = _groq_candidate_payload(
         theme, neighborhood, destination, count, origin, radius_miles
     )["model_request"]
+    best = []
     last_error = None
     for model in GROQ_MODELS:
-        try:
-            completion = client.chat.completions.create(
-                model=model,
-                messages=[
-                    {
-                        "role": "system",
-                        "content": (
-                            "You are a location-based scavenger hunt generator. "
-                            "Only return real places and factual, verifiable details."
-                        ),
-                    },
-                    {"role": "user", "content": prompt},
-                ],
-                response_format={"type": "json_object"},
-            )
-            content = completion.choices[0].message.content
-            payload = json.loads(content)
-            stops = payload.get("stops")
-            if isinstance(stops, list):
+        user_prompt = prompt
+        for _attempt in range(2):
+            try:
+                completion = client.chat.completions.create(
+                    model=model,
+                    messages=[
+                        {
+                            "role": "system",
+                            "content": (
+                                "You are a location-based scavenger hunt generator. "
+                                "Only return real places and factual, verifiable details."
+                            ),
+                        },
+                        {"role": "user", "content": user_prompt},
+                    ],
+                    response_format={"type": "json_object"},
+                    extra_body={"reasoning_effort": "low"},
+                )
+                stops = _extract_stop_list(
+                    json.loads(completion.choices[0].message.content)
+                )
+            except Exception as error:
+                last_error = error
+                LOGGER.warning("Groq model %s failed: %s", model, error)
+                break
+            if stops is None:
+                last_error = ValueError("Groq returned JSON without a list of stops")
+                break
+            if len(stops) > len(best):
+                best = stops
+            if len(stops) >= count:
                 return stops
-            last_error = ValueError("Groq returned JSON without a stops array")
-        except Exception as error:
-            last_error = error
-            LOGGER.warning("Groq model %s failed: %s", model, error)
+            # Models sometimes return one example instead of the full list.
+            user_prompt = (
+                f"{prompt} Your previous answer contained only {len(stops)} stops. "
+                f"The stops array must contain {count} different objects."
+            )
+    if best:
+        return best
     raise PlaceServiceError(
         f"The AI place search failed: {str(last_error)[:240]}"
     ) from last_error
