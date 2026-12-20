@@ -1306,12 +1306,24 @@ def _coordinates_from(stop):
     return latitude, longitude
 
 
+# Ordinary nouns in a place's name must stay in clues ("a public library"), only
+# its distinctive words give the answer away.
+GENERIC_NAME_WORDS = {
+    "the", "and", "park", "garden", "gardens", "gallery", "library", "theater", "theatre",
+    "memorial", "museum", "church", "center", "centre", "square", "street", "avenue",
+    "house", "hall", "club", "cafe", "school", "monument", "disaster", "arts", "art",
+    "foundation", "institute", "community", "public", "city", "east", "west", "north",
+    "south", "saint", "village", "place", "building", "station", "market", "studio",
+    "space", "bar", "lounge", "company", "society", "association", "playground",
+}
+
+
 def _significant_title_words(name):
     words = re.findall(r"[A-Za-z0-9]+(?:['-][A-Za-z0-9]+)*", name)
     return {
         word.casefold()
         for word in words
-        if len(word) >= 4 and word.casefold() not in {"the", "and"}
+        if len(word) >= 4 and word.casefold() not in GENERIC_NAME_WORDS
     }
 
 
@@ -1719,8 +1731,9 @@ def _groq_curate(theme, neighborhood, candidates, count, route_mode, require_evi
         "is true, taken from the listed details or well-documented history. Never invent "
         "events, dates, performers, anecdotes, or quotes. If you know little about a place, "
         "write clue_1 about what kind of place it is and why it matters to the theme, clue_2 "
-        "about what is visible from the street, and leave out anything uncertain; if you "
-        "cannot do that truthfully, do not choose the place. "
+        "about what is visible from the street, and leave out anything uncertain. Choosing "
+        "a place is decided only by its documented link to the theme and by it standing today, "
+        "so do not skip a genuine match just because you know few details. "
         "For each chosen place write clue_1 (a historical or cultural fact containing no "
         "landmark names, nicknames, or street addresses), clue_2 (a physical or architectural "
         "detail visible from the street, no names or addresses), clue_3 (a neighborhood "
@@ -1850,10 +1863,7 @@ def generate_groq_places(
         for place in candidates:
             if not preset_theme and not place.get("themed"):
                 continue
-            has_facts = (
-                place.get("summary") or place.get("description")
-                or (place.get("tags") or {}).get("historic")
-            )
+            has_facts = place.get("summary") or (place.get("tags") or {}).get("historic")
             if not has_facts:
                 continue
             if id(place) not in used:
