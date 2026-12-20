@@ -496,7 +496,8 @@ def _theme_relevance_words(theme):
     stop_words = {
         "history", "women", "music", "venue", "culture", "city", "new",
         "york", "manhattan", "inn", "bar", "club", "restaurant", "museum",
-        "art", "wall", "honor", "archive", "archives",
+        "art", "wall", "honor", "archive", "archives", "landmark", "landmarks", "places",
+        "sites", "spots", "locations", "hunt", "tour", "walk",
     }
     words = set(_normalized_title(theme).split())
     for keyword, terms in THEME_SEARCH_EXPANSIONS.items():
@@ -1685,10 +1686,13 @@ def _add_wikipedia_extracts(candidates):
 
     titles = {}
     for place in candidates:
-        if place.get("summary"):
+        if "categories" in place:
             continue
-        tag = (place.get("tags") or {}).get("wikipedia", "")
+        tags = place.get("tags") or {}
+        tag = tags.get("wikipedia", "")
         title = place.get("wikipedia_title") or (tag.split(":", 1)[1] if tag.startswith("en:") else "")
+        if not title and not tags:
+            title = place["name"]  # places that came from Wikipedia are named after their article
         if title:
             titles.setdefault(title, []).append(place)
     names = list(titles)
@@ -1701,7 +1705,9 @@ def _add_wikipedia_extracts(candidates):
                 WIKIPEDIA_API_URL,
                 params={
                     "action": "query",
-                    "prop": "extracts",
+                    "prop": "extracts|categories",
+                    "clshow": "!hidden",
+                    "cllimit": "max",
                     "titles": "|".join(chunk),
                     "redirects": "1",
                     "exintro": "1",
@@ -1727,34 +1733,61 @@ def _add_wikipedia_extracts(candidates):
                 for key in ("normalized", "redirects")
                 for item in query.get(key, [])
             }
-            extracts = {
-                page.get("title"): (page.get("extract") or "").strip()
-                for page in (query.get("pages") or {}).values()
-            }
+            pages = {page.get("title"): page for page in (query.get("pages") or {}).values()}
             for requested in titles:
                 final = requested
                 for _ in range(2):
                     final = renamed.get(final, final)
-                extract = extracts.get(final)
-                if extract:
+                page = pages.get(final)
+                if page:
+                    extract = (page.get("extract") or "").strip()
+                    categories = [
+                        category["title"].split(":", 1)[-1]
+                        for category in page.get("categories", [])
+                    ]
                     for place in titles[requested]:
                         # A tag pointing at an unrelated article would give wrong "facts".
                         if _names_match(place["name"], final):
-                            place["summary"] = extract
+                            place["categories"] = categories
+                            if extract and not place.get("summary"):
+                                place["summary"] = extract
+
+
+QUEER_THEME_WORDS = {"lgbt", "lgbtq", "lgbtqi", "lgbtqia", "queer", "gay", "lesbian", "dyke"}
+
+
+def _theme_evidence(place, theme_words):
+    """A sourced note linking a place to a custom theme (map tag, category, or its own text)."""
+    if not theme_words:
+        return None
+    tags = place.get("tags") or {}
+    if tags.get("lgbtq") in ("primary", "only", "yes") and theme_words & QUEER_THEME_WORDS:
+        return "mapped on OpenStreetMap as LGBTQ-focused"
+    for category in place.get("categories") or []:
+        if theme_words & set(_normalized_title(category).split()):
+            return f"filed on Wikipedia under \u201c{category}\u201d"
+    text = " ".join(
+        part for part in (place.get("wikidata_description"), place.get("summary")) if part
+    )
+    if theme_words & set(_normalized_title(text).split()):
+        return "its Wikipedia text mentions the theme"
+    return None
 
 
 def _grounded_facts(place):
     """Everything we actually know about a place from data (never from the AI's memory)."""
     tags = place.get("tags") or {}
     facts = []
+    if tags.get("lgbtq") in ("primary", "only", "yes"):
+        facts.append(f"mapped on OpenStreetMap as LGBTQ-focused (lgbtq={tags['lgbtq']})")
+    if place.get("categories"):
+        facts.append("Wikipedia categories: " + "; ".join(place["categories"][:6]) + ".")
     if place.get("summary"):
         facts.append(place["summary"])
     elif place.get("wikidata_description"):
         facts.append(place["wikidata_description"])
     elif place.get("description") and not place.get("themed"):
         facts.append(place["description"])
-    if tags.get("lgbtq") in ("primary", "only", "yes"):
-        facts.append(f"mapped on OpenStreetMap as LGBTQ-focused (lgbtq={tags['lgbtq']})")
     for key in ("description", "inscription"):
         if tags.get(key):
             facts.append(tags[key])
@@ -1896,7 +1929,10 @@ def _groq_curate(theme, neighborhood, candidates, count, route_mode, require_evi
             entry["votes"] += 1
             entry["rank"] = min(entry["rank"], rank)
     ordered = sorted(votes.items(), key=lambda item: (-item[1]["votes"], item[1]["rank"]))
-    return [(candidates[index], {"pick": entry["pick"]}) for index, entry in ordered]
+    return [
+        (candidates[index], {"pick": entry["pick"], "votes": entry["votes"]})
+        for index, entry in ordered
+    ]
 
 
 def _groq_write_clues(places):
@@ -2007,6 +2043,9 @@ def _finish_place(place, written=None, origin=None):
             + ".",
             f"Look for the entrance of {kind[0].lower() + kind[1:]} as you walk.",
         ]
+    if place.get("theme_note"):
+        note = _sanitize_groq_clue(f"Sourced link to the theme: {place['theme_note']}", name)
+        clues = [clues[0], note]
     clues.append(_compass_clue(place, origin or (float(place["latitude"]), float(place["longitude"]))))
     story = ""
     if place.get("summary"):
@@ -2051,7 +2090,30 @@ def generate_groq_places(
         except PlaceServiceError as error:
             LOGGER.warning("Using unthemed clues because AI curation failed: %s", error)
             chosen = []
-        ranked = list(chosen)
+        theme_words = set() if preset_theme else _theme_relevance_words(theme)
+        for place in candidates_for_ai:
+            place["theme_note"] = _theme_evidence(place, theme_words)
+        if preset_theme:
+            ranked = list(chosen)
+        else:
+            # Custom themes: places with a sourced link to the theme come first, then
+            # places both AI models agree on; a lone AI pick is only a last resort.
+            sourced = [(place, stop) for place, stop in chosen if place["theme_note"]]
+            sourced_ids = {id(place) for place, _stop in sourced}
+            sourced += [
+                (place, None) for place in candidates_for_ai
+                if place["theme_note"] and id(place) not in sourced_ids
+            ]
+            agreed = [
+                (place, stop) for place, stop in chosen
+                if not place["theme_note"] and stop["votes"] >= 2
+            ]
+            ranked = sourced + agreed
+            if len(ranked) < minimum:
+                ranked += [
+                    (place, stop) for place, stop in chosen
+                    if not place["theme_note"] and stop["votes"] < 2
+                ]
         used = {id(place) for place, _stop in ranked}
         # Backups after the AI's picks: for custom themes only places whose own
         # Wikipedia text matched the theme.
