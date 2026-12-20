@@ -665,7 +665,7 @@ class PlaceGeneratorTests(unittest.TestCase):
         self.assertEqual(len(result), 4)
         wikipedia.assert_not_called()
 
-    def test_groq_only_coordinates_outside_radius_are_rejected(self):
+    def test_groq_coordinates_far_from_start_are_rejected(self):
         stops = self._groq_stops_payload()
         for stop in stops:
             stop["latitude"] += 0.5
@@ -677,7 +677,7 @@ class PlaceGeneratorTests(unittest.TestCase):
         ), patch(
             "app.services.place_generator._nominatim_verify", return_value=None
         ):
-            with self.assertRaisesRegex(PlaceServiceError, "inside the 1-mile radius"):
+            with self.assertRaisesRegex(PlaceServiceError, "reasonable distance"):
                 generate_places(40.7335, -73.9795, 1, 4, "LGBTQI Landmarks")
 
     def test_groq_prompt_requests_closest_landmarks_first(self):
@@ -736,6 +736,23 @@ class PlaceGeneratorTests(unittest.TestCase):
         self.assertEqual(client.chat.completions.create.call_count, 2)
         retry_prompt = client.chat.completions.create.call_args.kwargs["messages"][1]["content"]
         self.assertIn("only 1 stops", retry_prompt)
+
+    def test_nearest_stops_just_outside_small_radius_still_fill_the_hunt(self):
+        stops = self._groq_stops_payload()
+        for index, stop in enumerate(stops):
+            stop["latitude"] = 40.7335 + 0.012 + index * 0.0015
+        with patch.dict("os.environ", {"GROQ_API_KEY": "test-key"}), patch(
+            "app.services.place_generator.reverse_geocode_neighborhood",
+            return_value="East Village, Manhattan, New York, NY",
+        ), patch(
+            "app.services.place_generator._groq_stops", return_value=stops
+        ), patch(
+            "app.services.place_generator._nominatim_verify", return_value=None
+        ):
+            result = generate_places(40.7335, -73.9795, 1, 4, "LGBTQI Landmarks")
+
+        self.assertEqual(len(result), 4)
+        self.assertEqual(result[0]["name"], "Landmark A")
 
 
 if __name__ == "__main__":

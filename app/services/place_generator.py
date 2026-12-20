@@ -25,6 +25,8 @@ NYC_COUNTY_BOROUGHS = {
     "Richmond County": "Staten Island",
 }
 GROQ_EXTRA_CANDIDATES = 4
+MAX_VERIFIED_RADIUS_RATIO = 5
+MAX_UNVERIFIED_RADIUS_RATIO = 3
 CUSTOM_THEME_FILTERS = [
     '["historic"]',
     '["memorial"]',
@@ -1263,18 +1265,19 @@ def generate_groq_places(
         })
         used_names.add(_normalized_title(name))
 
-    # Places Nominatim confirmed may sit slightly past the radius; Groq-only
-    # coordinates must fall inside it.
+    # Nearest stops win. Few themed landmarks may sit inside a small radius, so
+    # places just outside it are allowed; wildly distant coordinates are
+    # treated as AI mistakes and dropped.
     selected = _dedupe_nearby([
         candidate
         for candidate in sorted(candidates, key=lambda item: item["_order"])
-        if candidate["_miss"] <= (1.5 if candidate["_verified"] else 1.0)
+        if candidate["_miss"] <= (MAX_VERIFIED_RADIUS_RATIO if candidate["_verified"] else MAX_UNVERIFIED_RADIUS_RATIO)
     ])
     needed = min(count, 4)
     if len(selected) < needed:
         detail = (
             f"Groq suggested {len(stops)} places, but only {len(selected)} had "
-            f"usable coordinates inside the {distance_miles:g}-mile radius."
+            f"usable coordinates within a reasonable distance of the {distance_miles:g}-mile start area."
         )
         if nominatim_error:
             detail += f" OpenStreetMap lookup error: {str(nominatim_error)[:160]}"
