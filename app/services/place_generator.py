@@ -1761,16 +1761,6 @@ def _grounded_facts(place):
     return re.sub(r"\s+", " ", " ".join(facts)).strip()
 
 
-# Specific historical claims that cannot be checked without a source.
-HISTORY_CLAIM = re.compile(
-    r"\b(?:1[5-9]\d\d|20[0-2]\d)\b|\b\d{4}s\b|\b\d{2}(?:st|nd|rd|th)[- ]century\b"
-    r"|\b(?:founded|established|opened|debuted|hosted|premiered|performed|performances|"
-    r"famous|legendary|famed|once|since|survived|activists?|protests?|rallies|marches|"
-    r"squat|crisis|decades?|era|pioneering|iconic)\b",
-    re.IGNORECASE,
-)
-
-
 def _type_phrase(place):
     tags = place.get("tags") or {}
     description = place.get("wikidata_description")
@@ -1782,28 +1772,6 @@ def _type_phrase(place):
             word = value.replace("_", " ")
             return f"A {word}" if field != "historic" else f"A historic {word}"
     return "A public place"
-
-
-def _ground_clues(place, clues, story):
-    """Replace clue text that states unsourced history with plain facts about the kind of place."""
-    tags = place.get("tags") or {}
-    # A one-line Wikidata label says what a place is, not what happened there.
-    if place.get("summary") or tags.get("lgbtq") or tags.get("description") or tags.get("inscription"):
-        return clues, story
-
-    kind = _type_phrase(place)
-    fallbacks = [
-        f"{kind} along your walk"
-        + (", mapped by the community as LGBTQ-focused" if tags.get("lgbtq") in ("primary", "only", "yes") else "")
-        + ".",
-        f"Look for the entrance of {kind[0].lower() + kind[1:]} as you walk.",
-        None,
-    ]
-    grounded = [
-        fallback if fallback and HISTORY_CLAIM.search(clue) else clue
-        for clue, fallback in zip(clues, fallbacks)
-    ]
-    return grounded, ""
 
 
 def _curation_order(candidates, route_mode):
@@ -1822,123 +1790,144 @@ def _curation_order(candidates, route_mode):
 _LAST_CURATION = {}
 
 
-def _groq_curate(theme, neighborhood, candidates, count, route_mode, require_evidence=True):
-    # `count` is how many ranked choices to ask for, best first.
-    """Let the AI choose and describe the best-fitting places from a list of real ones."""
-    client = _groq_client()
-    if client is None:
-        raise PlaceServiceError(
-            "The AI place search is not configured: the openai package or GROQ_API_KEY is missing."
-        )
+def _groq_json(client, model, prompt):
+    completion = client.chat.completions.create(
+        model=model,
+        messages=[
+            {
+                "role": "system",
+                "content": (
+                    "You are a careful local-history researcher. You only state facts you are "
+                    "sure of, including histories documented by the communities themselves."
+                ),
+            },
+            {"role": "user", "content": prompt},
+        ],
+        response_format={"type": "json_object"},
+        extra_body={"reasoning_effort": "low"},
+    )
+    content = completion.choices[0].message.content
+    _LAST_CURATION[model.split("/")[-1]] = f"{completion.choices[0].finish_reason}/{len(content or '')}"
+    return json.loads(content)
+
+
+def _candidate_lines(candidates, route_mode):
     lines = []
     for index, place in enumerate(candidates):
-        summary = _grounded_facts(place)[:420] or "none"
         where = (
             f"{round(place['route_distance'])} m off the route"
             if route_mode
             else f"{round(place['distance'])} m from the start"
         )
-        lines.append(f"{index}. {place['name']} | {_candidate_kind(place)} | {where} | facts: {summary}")
-    route_text = (
-        "The player is walking a route and all places lie on it. "
-        if route_mode else
-        "All places lie within the walking area. "
-    )
+        facts = _grounded_facts(place)[:420] or "none"
+        lines.append(f"{index}. {place['name']} | {_candidate_kind(place)} | {where} | facts: {facts}")
+    return lines
+
+
+def _groq_curate(theme, neighborhood, candidates, count, route_mode, require_evidence=True):
+    """Ask the AI which real places genuinely belong to the theme (picks only; no clue writing).
+
+    `count` is how many ranked picks to ask for, best first. Both models are asked in
+    parallel, and places both choose come first.
+    """
+    from concurrent.futures import ThreadPoolExecutor
+
+    client = _groq_client()
+    if client is None:
+        raise PlaceServiceError(
+            "The AI place search is not configured: the openai package or GROQ_API_KEY is missing."
+        )
+    route_text = "The player is walking a route and all places lie on it. " if route_mode else ""
     prompt = (
-        f"You are curating a walking scavenger hunt in {neighborhood} on the theme: {theme}. "
-        "Below are real places that are already located and verified to be inside the play "
-        f"area. {route_text}Choose up to {count} places that have a DOCUMENTED connection to "
-        "the theme and that you are confident physically stand today and are open to the "
-        "public or visible from the street. Use your own knowledge, including histories "
-        "documented by the communities themselves, to judge which places connect to the "
-        "theme; a place whose facts say 'none' may still be a genuine match. Accuracy "
-        "matters more than filling the list, so do not choose places you cannot connect to "
-        "the theme. Never choose a place that has been "
-        "demolished, closed, or replaced (for example a vanished club or a built-over "
-        "garden), and never choose a place whose link to the theme is merely that it is "
-        "in the same neighborhood. Among equally good matches prefer the nearer ones. "
-        "List them best first, favoring well-documented, notable places. "
-        "Use only the ids given; never invent places. For every chosen place also return "
-        '"stands_today" (true only if you are confident it exists today) and '
-        '"theme_evidence" (one factual sentence stating its documented link to the theme). '
-        "TRUTH RULE: each place lists its known facts after 'facts:'. Clue_1 and the story may "
-        "only restate those listed facts. Histories documented by communities themselves "
-        "(community archives, oral histories, community-run publications) are real history, "
-        "but only use them when they appear in the listed facts. For a place whose facts are "
-        "'none', describe only the type of place (for example 'a neighborhood bar' or 'a small "
-        "theater') with no dates, events, people, performers, or history, and no claim about "
-        "its appearance. Never invent events, dates, performers, anecdotes, or quotes. "
-        "Choosing "
-        "a place is decided only by its documented link to the theme and by it standing today, "
-        "so do not skip a genuine match just because you know few details. "
-        "For each chosen place write clue_1 (a historical or cultural fact containing no "
-        "landmark names, nicknames, or street addresses), clue_2 (a physical or architectural "
-        "detail visible from the street, no names or addresses), clue_3 (a neighborhood "
-        "compass using cross-streets or directions without naming the place), and "
-        "post_discovery_story. Base every statement on the listed details or widely "
-        "documented facts. Return only JSON shaped as "
-        '{"stops":[{"id":0,"stands_today":true,"theme_evidence":"...",'
-        '"clues":{"clue_1":"...","clue_2":"...","clue_3":"..."},'
-        '"post_discovery_story":"..."}]}.\n\nPlaces:\n' + "\n".join(lines)
+        f"Theme: {theme}. Area: {neighborhood}. {route_text}Below are real, mapped places that "
+        f"lie inside the play area. Choose up to {count} that have a genuine, documented "
+        "connection to the theme and that still stand today (visible from the street or open "
+        "to the public). Use your own knowledge, including histories documented by the "
+        "communities themselves; a place whose facts say 'none' can still be a genuine match. "
+        "Never choose a place that has been demolished, closed, or replaced, and never one "
+        "whose only link to the theme is its neighborhood. Do not choose places you cannot "
+        "connect to the theme. List them best first. Use only the ids given. For each pick "
+        'return "stands_today" (true only if you are confident it exists today) and '
+        '"theme_evidence" (one factual sentence naming the documented link to the theme). '
+        'Return only JSON shaped as {"picks":[{"id":0,"stands_today":true,'
+        '"theme_evidence":"..."}]}.\n\nPlaces:\n' + "\n".join(_candidate_lines(candidates, route_mode))
     )
-    last_error = None
-    chosen = []
-    seen = set()
     stats = _LAST_CURATION
     stats.clear()
     stats.update(candidates=len(candidates), returned=0, not_standing=0, no_evidence=0, bad_id=0)
-    for model in GROQ_MODELS:
+
+    def ask(model):
         try:
-            completion = client.chat.completions.create(
-                model=model,
-                messages=[
-                    {
-                        "role": "system",
-                        "content": (
-                            "You are a location-based scavenger hunt writer. "
-                            "Only use the places provided and documented, verifiable facts, "
-                            "including histories documented by the communities themselves. "
-                            "Never invent stories."
-                        ),
-                    },
-                    {"role": "user", "content": prompt},
-                ],
-                response_format={"type": "json_object"},
-                extra_body={"reasoning_effort": "low"},
-            )
-            content = completion.choices[0].message.content
-            stats[f"{model.split('/')[-1]}"] = (
-                f"{completion.choices[0].finish_reason}/{len(content or '')}"
-            )
-            stops = _extract_stop_list(json.loads(content))
+            payload = _groq_json(client, model, prompt)
         except Exception as error:
-            last_error = error
-            LOGGER.warning("Groq curation with %s failed: %s", model, error)
-            continue
-        for stop in stops or []:
+            LOGGER.warning("Groq selection with %s failed: %s", model, error)
+            stats[f"{model.split('/')[-1]}_error"] = str(error)[:80]
+            return None
+        picks = payload.get("picks") if isinstance(payload, dict) else None
+        if picks is None:
+            picks = _extract_stop_list(payload)
+        return picks or []
+
+    with ThreadPoolExecutor(max_workers=len(GROQ_MODELS)) as executor:
+        answers = list(executor.map(ask, GROQ_MODELS))
+
+    if all(answer is None for answer in answers):
+        raise PlaceServiceError("The AI place search failed for every model.")
+
+    votes = {}
+    for answer in answers:
+        for rank, pick in enumerate(answer or []):
             stats["returned"] += 1
             try:
-                index = int(stop.get("id"))
+                index = int(pick.get("id"))
             except (AttributeError, TypeError, ValueError):
                 stats["bad_id"] += 1
                 continue
-            if index in seen or not 0 <= index < len(candidates):
+            if not 0 <= index < len(candidates):
                 stats["bad_id"] += 1
                 continue
-            if not _is_true(stop.get("stands_today")):
+            if not _is_true(pick.get("stands_today")):
                 stats["not_standing"] += 1
                 continue
-            if require_evidence and not str(stop.get("theme_evidence") or "").strip():
+            if require_evidence and not str(pick.get("theme_evidence") or "").strip():
                 stats["no_evidence"] += 1
                 continue
-            seen.add(index)
-            chosen.append((candidates[index], stop))
-        # Another model may recognise more genuine matches, so only stop once there are enough.
-        if len(chosen) >= max(1, count // 2):
-            return chosen
-    if chosen or last_error is None:
-        return chosen
-    raise PlaceServiceError(f"The AI place search failed: {str(last_error)[:240]}")
+            entry = votes.setdefault(index, {"votes": 0, "rank": rank, "pick": pick})
+            entry["votes"] += 1
+            entry["rank"] = min(entry["rank"], rank)
+    ordered = sorted(votes.items(), key=lambda item: (-item[1]["votes"], item[1]["rank"]))
+    return [(candidates[index], {"pick": entry["pick"]}) for index, entry in ordered]
+
+
+def _groq_write_clues(places):
+    """Have the AI restate only the supplied facts as clues, for places that have real facts."""
+    client = _groq_client()
+    if client is None or not places:
+        return {}
+    blocks = "\n\n".join(
+        f"{index}. FACTS: {_grounded_facts(place)[:600]}" for index, place in enumerate(places)
+    )
+    prompt = (
+        "Write two clues per place for a walking scavenger hunt, using ONLY the facts given "
+        "for that place. clue_1: one true fact from the text, with no names, nicknames or "
+        "addresses. clue_2: a second true fact or detail from the text, same rules. Do not "
+        "add anything that is not in the text: no dates, people, events or descriptions of "
+        "appearance beyond what the text states. If the text offers only one usable fact, "
+        'repeat nothing and leave clue_2 empty. Return only JSON shaped as {"clues":[{"id":0,'
+        '"clue_1":"...","clue_2":"..."}]}.\n\n' + blocks
+    )
+    try:
+        payload = _groq_json(client, GROQ_MODELS[0], prompt)
+    except Exception as error:
+        LOGGER.warning("Groq clue writing failed: %s", error)
+        return {}
+    written = {}
+    for item in (payload.get("clues") if isinstance(payload, dict) else None) or []:
+        try:
+            written[int(item.get("id"))] = item
+        except (AttributeError, TypeError, ValueError):
+            continue
+    return {places[index]["name"]: item for index, item in written.items() if 0 <= index < len(places)}
 
 
 def _spread_along_route(ranked, count, route_length):
@@ -1963,20 +1952,72 @@ def _spread_along_route(ranked, count, route_length):
     return chosen
 
 
-def _finish_place(place, curated=None):
-    """Turn a real candidate into a hunt stop, preferring AI-written clues."""
-    parsed = _parse_groq_clues(curated, place["name"]) if curated else None
-    if parsed:
-        clue_one, clue_two, clue_three, story = parsed
-        clues, story = _ground_clues(place, [clue_one, clue_two, clue_three], story)
-        return {
-            "name": place["name"],
-            "latitude": str(place["latitude"]),
-            "longitude": str(place["longitude"]),
-            "description": story or place.get("summary") or place.get("description") or "",
-            "clues": clues,
-        }
-    return generate_landmark_details(place, place.get("summary", ""))
+COMPASS_POINTS = (
+    "north", "northeast", "east", "southeast", "south", "southwest", "west", "northwest"
+)
+
+
+def _compass_clue(place, origin):
+    latitude, longitude = float(place["latitude"]), float(place["longitude"])
+    meters = _distance_meters(origin, (latitude, longitude))
+    street = (place.get("tags") or {}).get("addr:street")
+    if meters < 40:
+        text = "It is right next to where you started"
+    else:
+        east = (longitude - origin[1]) * math.cos(math.radians(origin[0]))
+        north = latitude - origin[0]
+        bearing = (math.degrees(math.atan2(east, north)) + 360) % 360
+        direction = COMPASS_POINTS[round(bearing / 45) % 8]
+        text = (
+            f"From where you started, look about {round(meters)} m "
+            f"({round(meters * 3.28084)} ft) to the {direction}"
+        )
+    return text + (f", on {street}." if street else ".")
+
+
+def _supported_by(clue, facts):
+    """True when most of the clue's substantive words come from the supplied facts."""
+    words = [word for word in _normalized_title(clue).split() if len(word) > 4 or word.isdigit()]
+    if not words:
+        return False
+    known = set(_normalized_title(facts).split())
+    return sum(word in known for word in words) / len(words) >= 0.6
+
+
+def _finish_place(place, written=None, origin=None):
+    """Build a stop whose clues come only from data we hold about the place."""
+    name = place["name"]
+    facts = _grounded_facts(place) if place.get("summary") else ""
+    clues = []
+    if facts:
+        for key in ("clue_1", "clue_2"):
+            text = _sanitize_groq_clue((written or {}).get(key), name) if written else ""
+            if text and _supported_by(text, facts):
+                clues.append(text)
+        if len(clues) < 2:
+            clues += [
+                clue for clue in build_clues(place, place["summary"])[:2] if clue not in clues
+            ][: 2 - len(clues)]
+    else:
+        kind = _type_phrase(place)
+        lgbtq = (place.get("tags") or {}).get("lgbtq") in ("primary", "only", "yes")
+        clues = [
+            f"{kind} along your walk"
+            + (", mapped by the community as LGBTQ-focused" if lgbtq else "")
+            + ".",
+            f"Look for the entrance of {kind[0].lower() + kind[1:]} as you walk.",
+        ]
+    clues.append(_compass_clue(place, origin or (float(place["latitude"]), float(place["longitude"]))))
+    story = ""
+    if place.get("summary"):
+        story = " ".join(_sentence_fragments(place["summary"])[:2])[:320]
+    return {
+        "name": name,
+        "latitude": str(place["latitude"]),
+        "longitude": str(place["longitude"]),
+        "description": story or place.get("wikidata_description") or place.get("description") or "",
+        "clues": clues,
+    }
 
 
 def generate_groq_places(
@@ -2028,7 +2069,13 @@ def generate_groq_places(
         else:
             selected = ranked[:count]
 
-    stops = [(place, _finish_place(place, stop)) for place, stop in selected]
+    rich = [place for place, _stop in selected if place.get("summary")]
+    written = _groq_write_clues(rich)
+    origin = (latitude, longitude)
+    stops = [
+        (place, _finish_place(place, written.get(place["name"]), origin))
+        for place, _stop in selected
+    ]
 
     if len(stops) < minimum:
         try:

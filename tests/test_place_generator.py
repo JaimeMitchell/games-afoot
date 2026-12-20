@@ -847,7 +847,7 @@ class PlaceGeneratorTests(unittest.TestCase):
         ), patch(
             "app.services.place_generator._groq_curate",
             side_effect=PlaceServiceError("Groq down"),
-        ):
+        ), patch("app.services.place_generator._groq_write_clues", return_value={}):
             result = generate_places(40.7335, -73.9795, 1, 3, "Hidden history")
 
         self.assertEqual([place["name"] for place in result], ["Real 0", "Real 1", "Real 2"])
@@ -933,31 +933,31 @@ class PlaceGeneratorTests(unittest.TestCase):
             with self.assertRaisesRegex(PlaceServiceError, "Only 0 matching places"):
                 generate_places(40.7335, -73.9795, 1, 4, "LGBTQI Landmarks")
 
+    def test_stops_without_sourced_facts_get_type_clues_and_a_computed_direction(self):
+        from app.services.place_generator import _finish_place
 
-    def test_unsourced_history_is_replaced_by_the_type_of_place(self):
-        from app.services.place_generator import _ground_clues
+        place = {"name": "Club X", "latitude": 40.7335, "longitude": -73.9795,
+                 "tags": {"amenity": "bar", "addr:street": "Avenue A"}}
+        stop = _finish_place(place, origin=(40.7300, -73.9795))
 
-        place = {"name": "Club X", "tags": {"amenity": "bar"}}
-        clues, story = _ground_clues(
+        self.assertEqual(stop["clues"][0], "A bar along your walk.")
+        self.assertIn("to the north, on Avenue A.", stop["clues"][2])
+        self.assertEqual(stop["description"], "")
+
+    def test_clues_use_only_the_supplied_facts(self):
+        from app.services.place_generator import _finish_place
+
+        place = {"name": "Tompkins Square Park", "latitude": 40.7265, "longitude": -73.9817,
+                 "tags": {}, "summary": "The park hosted rallies in 1988. It opened in 1834."}
+        stop = _finish_place(
             place,
-            ["A legendary drag queen debuted her costume here in 1985.",
-             "A green door.", "Near the corner."],
-            "It hosted famous parties.",
+            written={"clue_1": "Rallies were held here in 1988.",
+                     "clue_2": "A famous drag queen debuted a costume here."},
+            origin=(40.7300, -73.9795),
         )
 
-        self.assertEqual(clues[0], "A bar along your walk.")
-        self.assertNotIn("1985", " ".join(clues))
-        self.assertEqual(story, "")
-        self.assertEqual(clues[2], "Near the corner.")
-
-    def test_clues_are_kept_when_the_place_has_sourced_facts(self):
-        from app.services.place_generator import _ground_clues
-
-        place = {"name": "Park", "tags": {}, "summary": "The park hosted rallies in 1988."}
-        clues, story = _ground_clues(place, ["Rallies were held here in 1988.", "b", "c"], "s")
-
-        self.assertEqual(clues[0], "Rallies were held here in 1988.")
-        self.assertEqual(story, "s")
+        self.assertEqual(stop["clues"][0], "Rallies were held here in 1988")
+        self.assertNotIn("drag queen", " ".join(stop["clues"]))
 
 
 if __name__ == "__main__":
