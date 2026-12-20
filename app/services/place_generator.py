@@ -19,7 +19,9 @@ OVERPASS_FALLBACK_URLS = (
     "https://overpass.kumi.systems/api/interpreter",
 )
 WIKIPEDIA_API_URL = "https://en.wikipedia.org/w/api.php"
-ROUTE_CORRIDOR_METERS = 400
+ROUTE_CORRIDOR_METERS = 300
+# A stop beyond either end of the route must hug that end, not sit on the far side of it.
+ROUTE_END_OVERSHOOT_METERS = 100
 MIN_STOP_SEPARATION_METERS = 50
 NYC_COUNTY_BOROUGHS = {
     "New York County": "Manhattan",
@@ -33,6 +35,9 @@ GROQ_EXTRA_CANDIDATES = 4
 MAX_VERIFIED_RADIUS_RATIO = 1
 MAX_UNVERIFIED_RADIUS_RATIO = 1
 MAX_CURATION_CANDIDATES = 160
+# Notable mapped places (they link to Wikidata), minus streets, neighborhoods and similar areas.
+NOTABLE_FILTER = '["wikidata"][!"highway"][!"place"][!"boundary"][!"landuse"][!"route"][!"railway"]'
+
 CUSTOM_THEME_FILTERS = [
     '["historic"]',
     '["memorial"]',
@@ -41,6 +46,11 @@ CUSTOM_THEME_FILTERS = [
     '["tourism"="attraction"]',
     '["tourism"="artwork"]',
     '["lgbtq"]',
+    NOTABLE_FILTER,
+    '["heritage"]',
+    '["tourism"="gallery"]',
+    '["amenity"="cinema"]',
+    '["amenity"="library"]',
     '["amenity"="bar"]',
     '["amenity"="nightclub"]',
     '["amenity"="theatre"]',
@@ -52,21 +62,29 @@ THEME_FILTERS = {
     "hidden history": [
         '["historic"]',
         '["memorial"]',
+        '["heritage"]',
         '["tourism"="museum"]',
         '["amenity"="museum"]',
+        NOTABLE_FILTER,
     ],
     "architecture & design": [
         '["historic"]',
         '["building"~"^(church|cathedral|castle|civic|museum|train_station)$"]',
         '["tourism"="attraction"]',
         '["amenity"="place_of_worship"]',
+        '["heritage"]',
+        NOTABLE_FILTER,
     ],
     "art & culture": [
         '["tourism"="artwork"]',
         '["artwork_type"]',
         '["tourism"="museum"]',
         '["amenity"="arts_centre"]',
+        '["tourism"="gallery"]',
+        '["amenity"="theatre"]',
+        '["amenity"="cinema"]',
         '["historic"]',
+        NOTABLE_FILTER,
     ],
     "green spaces": [
         '["leisure"="park"]',
@@ -83,6 +101,7 @@ THEME_FILTERS = {
         '["leisure"="park"]',
         '["leisure"="garden"]',
         '["memorial"="plaque"]',
+        NOTABLE_FILTER,
     ],
 }
 
@@ -173,6 +192,20 @@ def _route_metrics(point, route_coordinates):
             nearest_progress = cumulative_distance + fraction * segment_length
         cumulative_distance += segment_length
     return nearest_distance, nearest_progress
+
+
+def _route_length(route_coordinates):
+    return sum(
+        _distance_meters(start, end)
+        for start, end in zip(route_coordinates, route_coordinates[1:])
+    )
+
+
+def _thin_route(route_coordinates, max_points=60):
+    if len(route_coordinates) <= max_points:
+        return list(route_coordinates)
+    step = (len(route_coordinates) - 1) / (max_points - 1)
+    return [route_coordinates[round(index * step)] for index in range(max_points)]
 
 
 def _sample_route_coordinates(route_coordinates, max_points=16):
@@ -308,9 +341,11 @@ def _overpass_places(
                 str(game_type).strip().casefold(),
                 THEME_FILTERS["local favorites"],
             )
+        path = ",".join(
+            f"{point[0]},{point[1]}" for point in _thin_route(route_coordinates)
+        )
         clauses = "\n".join(
-            f'  nwr(around:{ROUTE_CORRIDOR_METERS},{point[0]},{point[1]}){tag_filter};'
-            for point in _sample_route_coordinates(route_coordinates)
+            f'  nwr(around:{ROUTE_CORRIDOR_METERS},{path}){tag_filter};'
             for tag_filter in filters
         )
         query = f"[out:json][timeout:10];\n(\n{clauses}\n);\nout center tags;"
@@ -399,15 +434,17 @@ def find_wikipedia_places(latitude, longitude, radius_meters, count):
                 "generator": "geosearch",
                 "ggscoord": f"{latitude}|{longitude}",
                 "ggsradius": min(radius_meters, 10000),
-                "ggslimit": min(50, max(10, count * 4)),
+                "ggslimit": min(150, max(10, count * 4)),
                 "prop": "coordinates|extracts|description",
                 "exintro": "1",
                 "explaintext": "1",
+                "exlimit": "max",
+                "exchars": 400,
                 "ggsnamespace": "0",
                 "format": "json",
             },
             headers={"User-Agent": USER_AGENT},
-            timeout=(1, 3.5),
+            timeout=(2, 8),
         )
         response.raise_for_status()
         pages = response.json().get("query", {}).get("pages", {})
@@ -437,6 +474,7 @@ def find_wikipedia_places(latitude, longitude, radius_meters, count):
             "tags": {},
             "distance": distance,
             "summary": (page.get("extract") or "").strip(),
+            "description": (page.get("description") or "").strip(),
         })
     return sorted(places, key=lambda place: place["distance"])
 
@@ -501,7 +539,7 @@ def find_themed_wikipedia_places(
                 "format": "json",
             },
             headers={"User-Agent": USER_AGENT},
-            timeout=(1, 4),
+            timeout=(2, 8),
         )
         response.raise_for_status()
         pages = response.json().get("query", {}).get("pages", {})
@@ -582,7 +620,7 @@ def find_themed_wikipedia_places(
                     "format": "json",
                 },
                 headers={"User-Agent": USER_AGENT},
-                timeout=(1, 3),
+                timeout=(2, 6),
             )
             fallback_response.raise_for_status()
             fallback_pages = fallback_response.json().get("query", {}).get("pages", {})
@@ -608,7 +646,7 @@ def find_themed_wikipedia_places(
                     "format": "json",
                 },
                 headers={"User-Agent": USER_AGENT},
-                timeout=(1, 3),
+                timeout=(2, 6),
             )
             geosearch_response.raise_for_status()
             geosearch_pages = geosearch_response.json().get("query", {}).get("pages", {})
@@ -642,7 +680,7 @@ def find_themed_wikipedia_places(
                     "format": "json",
                 },
                 headers={"User-Agent": USER_AGENT},
-                timeout=(1, 3),
+                timeout=(2, 6),
             )
             extract_response.raise_for_status()
             extracts = extract_response.json().get("query", {}).get("pages", {})
@@ -699,11 +737,18 @@ DEFUNCT_PATTERNS = re.compile(
 )
 
 
+DEFUNCT_DESCRIPTION = re.compile(
+    r"\b(?:former|formerly|defunct|demolished|destroyed|closed|ceased|disbanded|razed|lost)\b"
+    r"|^\d{4}s?\b(?!.*\b(?:riot|protest|disaster|fire|march)\b)",
+    re.IGNORECASE,
+)
+
+
 def _looks_defunct(place):
-    """Wikipedia describes vanished places in the past tense; skip those."""
-    lead = " ".join(
-        _sentence_fragments((place.get("summary") or "")[:600])[:2]
-    )
+    """Wikipedia describes vanished places as 'former' or in the past tense; skip those."""
+    if DEFUNCT_DESCRIPTION.search(place.get("description") or ""):
+        return True
+    lead = (_sentence_fragments((place.get("summary") or "")[:600]) or [""])[0]
     return bool(DEFUNCT_PATTERNS.search(lead))
 
 
@@ -1393,6 +1438,8 @@ def _groq_memory_places(
             continue
         clue_one, clue_two, clue_three, story = parsed
         if route_coordinates:
+            if _place_fit(position, (latitude, longitude), radius_meters, route_coordinates) is None:
+                continue
             corridor_distance, progress = _route_metrics(position, route_coordinates)
             miss, order = corridor_distance / ROUTE_CORRIDOR_METERS, progress
         else:
@@ -1440,6 +1487,12 @@ def _place_fit(position, origin, radius_meters, route_coordinates):
     if route_coordinates:
         route_distance, route_progress = _route_metrics(position, route_coordinates)
         if route_distance > ROUTE_CORRIDOR_METERS:
+            return None
+        at_an_end = (
+            route_progress <= 2
+            or route_progress >= _route_length(route_coordinates) - 2
+        )
+        if at_an_end and route_distance > ROUTE_END_OVERSHOOT_METERS:
             return None
         return distance, route_distance, route_progress
     if distance > radius_meters:
@@ -1575,6 +1628,7 @@ def _curation_order(candidates, route_mode):
 
 
 def _groq_curate(theme, neighborhood, candidates, count, route_mode, require_evidence=True):
+    # `count` is how many ranked choices to ask for, best first.
     """Let the AI choose and describe the best-fitting places from a list of real ones."""
     client = _groq_client()
     if client is None:
@@ -1607,6 +1661,7 @@ def _groq_curate(theme, neighborhood, candidates, count, route_mode, require_evi
         "demolished, closed, or replaced (for example a vanished club or a built-over "
         "garden), and never choose a place whose link to the theme is merely that it is "
         "in the same neighborhood. Among equally good matches prefer the nearer ones. "
+        "List them best first, favoring well-documented, notable places. "
         "Use only the ids given; never invent places. For every chosen place also return "
         '"stands_today" (true only if you are confident it exists today) and '
         '"theme_evidence" (one factual sentence stating its documented link to the theme). '
@@ -1664,6 +1719,28 @@ def _groq_curate(theme, neighborhood, candidates, count, route_mode, require_evi
     raise PlaceServiceError(f"The AI place search failed: {str(last_error)[:240]}")
 
 
+def _spread_along_route(ranked, count, route_length):
+    """Pick from best-first choices so stops are spread over the whole route, not bunched at one end."""
+    if len(ranked) <= count or route_length <= 0:
+        return ranked[:count]
+    chosen = []
+    for index in range(count):
+        low = route_length * index / count
+        high = route_length * (index + 1) / count
+        last = index == count - 1
+        for item in ranked:
+            progress = item[0]["route_progress"]
+            if item not in chosen and low <= progress and (progress < high or last):
+                chosen.append(item)
+                break
+    for item in ranked:
+        if len(chosen) >= count:
+            break
+        if item not in chosen:
+            chosen.append(item)
+    return chosen
+
+
 def _finish_place(place, curated=None):
     """Turn a real candidate into a hunt stop, preferring AI-written clues."""
     parsed = _parse_groq_clues(curated, place["name"]) if curated else None
@@ -1704,23 +1781,25 @@ def generate_groq_places(
             chosen = _groq_curate(
                 theme, neighborhood,
                 _curation_order(candidates, route_mode)[:MAX_CURATION_CANDIDATES],
-                count, route_mode, require_evidence=not preset_theme,
+                min(count * 2, 12), route_mode, require_evidence=not preset_theme,
             )
         except PlaceServiceError as error:
             LOGGER.warning("Using unthemed clues because AI curation failed: %s", error)
             chosen = []
-        selected = [(place, stop) for place, stop in chosen[:count]]
-        used = {id(place) for place, _stop in selected}
-        # Fill gaps with the nearest remaining real places, but for custom themes only
-        # places whose own Wikipedia text matched the theme.
+        ranked = list(chosen)
+        used = {id(place) for place, _stop in ranked}
+        # Backups after the AI's picks: for custom themes only places whose own
+        # Wikipedia text matched the theme.
         for place in candidates:
-            if len(selected) >= count:
-                break
             if not preset_theme and not place.get("themed"):
                 continue
             if id(place) not in used:
-                selected.append((place, None))
+                ranked.append((place, None))
                 used.add(id(place))
+        if route_mode:
+            selected = _spread_along_route(ranked, count, _route_length(route_coordinates))
+        else:
+            selected = ranked[:count]
 
     stops = [(place, _finish_place(place, stop)) for place, stop in selected]
 
