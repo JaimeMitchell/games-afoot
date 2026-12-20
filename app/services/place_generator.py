@@ -14,8 +14,9 @@ NOMINATIM_URL = "https://nominatim.openstreetmap.org"
 GROQ_BASE_URL = "https://api.groq.com/openai/v1"
 GROQ_MODELS = ("openai/gpt-oss-120b", "openai/gpt-oss-20b")
 OVERPASS_URL = "https://overpass-api.de/api/interpreter"
+OVERPASS_FALLBACK_URL = "https://overpass.kumi.systems/api/interpreter"
 WIKIPEDIA_API_URL = "https://en.wikipedia.org/w/api.php"
-ROUTE_CORRIDOR_METERS = 500
+ROUTE_CORRIDOR_METERS = 400
 MIN_STOP_SEPARATION_METERS = 50
 NYC_COUNTY_BOROUGHS = {
     "New York County": "Manhattan",
@@ -25,8 +26,10 @@ NYC_COUNTY_BOROUGHS = {
     "Richmond County": "Staten Island",
 }
 GROQ_EXTRA_CANDIDATES = 4
-MAX_VERIFIED_RADIUS_RATIO = 5
-MAX_UNVERIFIED_RADIUS_RATIO = 3
+# Stops must never lie beyond the chosen distance (or route corridor).
+MAX_VERIFIED_RADIUS_RATIO = 1
+MAX_UNVERIFIED_RADIUS_RATIO = 1
+MAX_CURATION_CANDIDATES = 45
 CUSTOM_THEME_FILTERS = [
     '["historic"]',
     '["memorial"]',
@@ -108,7 +111,7 @@ def _overpass_query(latitude, longitude, radius_meters, game_type, filters=None)
         f'  nwr(around:{radius_meters},{latitude},{longitude}){tag_filter};'
         for tag_filter in filters
     )
-    return f"[out:json][timeout:5];\n(\n{clauses}\n);\nout center tags;"
+    return f"[out:json][timeout:10];\n(\n{clauses}\n);\nout center tags;"
 
 
 def _element_position(element):
@@ -240,6 +243,26 @@ def find_landmarks(
     filters=None,
     route_coordinates=None,
 ):
+    landmarks = _overpass_places(
+        latitude,
+        longitude,
+        radius_meters,
+        game_type,
+        filters=filters,
+        route_coordinates=route_coordinates,
+    )
+    return _spread_landmarks(landmarks, count)
+
+
+def _overpass_places(
+    latitude,
+    longitude,
+    radius_meters,
+    game_type,
+    filters=None,
+    route_coordinates=None,
+):
+    """Every named OpenStreetMap place in the search area, nearest (or first on the route) first."""
     if route_coordinates:
         if filters is None:
             filters = THEME_FILTERS.get(
@@ -251,22 +274,29 @@ def find_landmarks(
             for point in _sample_route_coordinates(route_coordinates)
             for tag_filter in filters
         )
-        query = f"[out:json][timeout:5];\n(\n{clauses}\n);\nout center tags;"
+        query = f"[out:json][timeout:10];\n(\n{clauses}\n);\nout center tags;"
     else:
         query = _overpass_query(
             latitude, longitude, radius_meters, game_type, filters=filters
         )
-    try:
-        response = requests.post(
-            OVERPASS_URL,
-            data={"data": query},
-            headers={"User-Agent": USER_AGENT},
-            timeout=(1, 5),
-        )
-        response.raise_for_status()
-        payload = response.json()
-    except (requests.RequestException, ValueError) as error:
-        LOGGER.exception("OpenStreetMap Overpass search failed")
+    payload = None
+    error = None
+    # The main public Overpass server regularly returns 502/429, so try a mirror too.
+    for url in (OVERPASS_URL, OVERPASS_FALLBACK_URL):
+        try:
+            response = requests.post(
+                url,
+                data={"data": query},
+                headers={"User-Agent": USER_AGENT},
+                timeout=(3, 12),
+            )
+            response.raise_for_status()
+            payload = response.json()
+            break
+        except (requests.RequestException, ValueError) as caught:
+            error = caught
+            LOGGER.warning("OpenStreetMap Overpass search via %s failed: %s", url, caught)
+    if payload is None:
         raise PlaceServiceError(
             "The public map search is temporarily unavailable. Please try again."
         ) from error
@@ -307,10 +337,9 @@ def find_landmarks(
         }
 
     sort_key = "route_progress" if route_coordinates else "distance"
-    landmarks = _dedupe_nearby(
+    return _dedupe_nearby(
         sorted(found.values(), key=lambda place: place[sort_key])
     )
-    return _spread_landmarks(landmarks, count)
 
 
 def _dedupe_nearby(places, min_meters=MIN_STOP_SEPARATION_METERS):
@@ -937,15 +966,19 @@ def reverse_geocode_neighborhood(latitude, longitude):
 
 
 def _groq_candidate_payload(theme, neighborhood, destination, count, origin=None, radius_miles=None):
-    destination_text = f" The optional destination area is {destination}." if destination else ""
+    destination_text = (
+        f" The player is walking to {destination}; only suggest places along the walking "
+        "route between the starting point and that destination."
+        if destination else ""
+    )
     origin_text = ""
     if origin:
         origin_text = f" The hunt starts at latitude {origin[0]:.5f}, longitude {origin[1]:.5f}"
         if radius_miles:
             origin_text += (
                 f". Prioritize the matching landmarks closest to that starting point "
-                f"(within {radius_miles:g} miles), listing the nearest ones first, "
-                "and only go farther out if there are not enough nearby"
+                f"(within {radius_miles:g} miles), listing the nearest ones first. "
+                f"Never include a place farther than {radius_miles:g} miles from that point"
             )
         origin_text += "."
     return {
@@ -1152,14 +1185,42 @@ def _sanitize_groq_clue(text, name):
     return re.sub(r"\s+", " ", cleaned).strip(" ,;.-")
 
 
-def generate_groq_places(
+def _parse_groq_clues(stop, name):
+    clues = stop.get("clues") or {}
+    if isinstance(clues, dict):
+        clue_one = clues.get("clue_1", "")
+        clue_two = clues.get("clue_2", "")
+        clue_three = clues.get("clue_3", "")
+    elif isinstance(clues, list) and len(clues) >= 3:
+        clue_one, clue_two, clue_three = clues[:3]
+    else:
+        return None
+
+    clue_one = _sanitize_groq_clue(clue_one, name)
+    clue_two = _sanitize_groq_clue(clue_two, name)
+    if not clue_one or not clue_two:
+        return None
+    clue_three = _sanitize_groq_clue(clue_three, name)
+    if not clue_three:
+        address = _sanitize_groq_clue(stop.get("address", ""), name)
+        clue_three = (
+            f"Head toward {address} and look for the stop." if address
+            else "Follow the street grid toward the next stop."
+        )
+    story = re.sub(r"\s+", " ", str(stop.get("post_discovery_story") or "").strip())
+    return clue_one, clue_two, clue_three, story
+
+
+def _groq_memory_places(
     latitude,
     longitude,
     distance_miles,
     count,
     theme,
     route_coordinates=None,
+    minimum=None,
 ):
+    """Ask the AI to name themed places, then keep only those verifiably inside the play area."""
     start_area = reverse_geocode_neighborhood(latitude, longitude)
     if not start_area:
         start_area = "the area around the starting point"
@@ -1225,28 +1286,10 @@ def generate_groq_places(
         if position is None:
             continue
 
-        clues = stop.get("clues") or {}
-        if isinstance(clues, dict):
-            clue_one = clues.get("clue_1", "")
-            clue_two = clues.get("clue_2", "")
-            clue_three = clues.get("clue_3", "")
-        elif isinstance(clues, list) and len(clues) >= 3:
-            clue_one, clue_two, clue_three = clues[:3]
-        else:
+        parsed = _parse_groq_clues(stop, name)
+        if parsed is None:
             continue
-
-        clue_one = _sanitize_groq_clue(clue_one, name)
-        clue_two = _sanitize_groq_clue(clue_two, name)
-        if not clue_one or not clue_two:
-            continue
-        clue_three = _sanitize_groq_clue(clue_three, name)
-        if not clue_three:
-            address = _sanitize_groq_clue(stop.get("address", ""), name)
-            clue_three = (
-                f"Head toward {address} and look for the stop." if address
-                else "Follow the street grid toward the next stop."
-            )
-        story = re.sub(r"\s+", " ", str(stop.get("post_discovery_story") or "").strip())
+        clue_one, clue_two, clue_three, story = parsed
         if route_coordinates:
             corridor_distance, progress = _route_metrics(position, route_coordinates)
             miss, order = corridor_distance / ROUTE_CORRIDOR_METERS, progress
@@ -1273,7 +1316,7 @@ def generate_groq_places(
         for candidate in sorted(candidates, key=lambda item: item["_order"])
         if candidate["_miss"] <= (MAX_VERIFIED_RADIUS_RATIO if candidate["_verified"] else MAX_UNVERIFIED_RADIUS_RATIO)
     ])
-    needed = min(count, 4)
+    needed = min(count, 4) if minimum is None else minimum
     if len(selected) < needed:
         detail = (
             f"Groq suggested {len(stops)} places, but only {len(selected)} had "
@@ -1287,6 +1330,272 @@ def generate_groq_places(
         for key in ("_miss", "_order", "_verified"):
             candidate.pop(key)
     return selected
+
+
+def _place_fit(position, origin, radius_meters, route_coordinates):
+    """Return (distance_from_start, route_distance, route_progress), or None when outside the play area."""
+    distance = _distance_meters(origin, position)
+    if route_coordinates:
+        route_distance, route_progress = _route_metrics(position, route_coordinates)
+        if route_distance > ROUTE_CORRIDOR_METERS:
+            return None
+        return distance, route_distance, route_progress
+    if distance > radius_meters:
+        return None
+    return distance, None, None
+
+
+def _gather_real_candidates(
+    latitude,
+    longitude,
+    radius_meters,
+    count,
+    theme,
+    route_coordinates=None,
+):
+    """Real, mapped places inside the play area: coordinates come from OpenStreetMap and Wikipedia."""
+    from concurrent.futures import ThreadPoolExecutor
+
+    theme_key = str(theme).strip().casefold()
+    filters = THEME_FILTERS.get(theme_key, CUSTOM_THEME_FILTERS)
+    wanted = max(count * 3, 12)
+
+    def overpass():
+        try:
+            return _overpass_places(
+                latitude, longitude, radius_meters, theme,
+                filters=filters, route_coordinates=route_coordinates,
+            )
+        except PlaceServiceError as error:
+            LOGGER.warning("Overpass candidates unavailable: %s", error)
+            return []
+
+    def themed_wikipedia():
+        try:
+            return find_themed_wikipedia_places(
+                latitude, longitude, radius_meters, wanted, str(theme),
+                route_coordinates=route_coordinates,
+            )
+        except Exception as error:
+            LOGGER.warning("Themed Wikipedia candidates unavailable: %s", error)
+            return []
+
+    def nearby_wikipedia():
+        try:
+            if route_coordinates:
+                places = []
+                for point in _sample_route_coordinates(route_coordinates, max_points=4):
+                    places.extend(
+                        find_wikipedia_places(point[0], point[1], ROUTE_CORRIDOR_METERS, 10)
+                    )
+                return places
+            return find_wikipedia_places(latitude, longitude, radius_meters, wanted)
+        except Exception as error:
+            LOGGER.warning("Nearby Wikipedia candidates unavailable: %s", error)
+            return []
+
+    with ThreadPoolExecutor(max_workers=3) as executor:
+        futures = [
+            executor.submit(themed_wikipedia),
+            executor.submit(overpass),
+            executor.submit(nearby_wikipedia),
+        ]
+        results = [future.result() for future in futures]
+
+    origin = (latitude, longitude)
+    candidates = []
+    seen_names = set()
+    for place in (place for group in results for place in group):
+        key = _normalized_title(place["name"])
+        if not key or key in seen_names:
+            continue
+        fit = _place_fit(
+            (float(place["latitude"]), float(place["longitude"])),
+            origin, radius_meters, route_coordinates,
+        )
+        if fit is None:
+            continue
+        seen_names.add(key)
+        candidates.append({
+            **place,
+            "distance": fit[0],
+            "route_distance": fit[1],
+            "route_progress": fit[2],
+        })
+    # Overpass hits on a Wikipedia-described place add little; keep one entry per spot.
+    candidates = _dedupe_nearby(candidates)
+    order_key = "route_progress" if route_coordinates else "distance"
+    candidates.sort(key=lambda place: place[order_key])
+    return candidates
+
+
+def _candidate_kind(place):
+    tags = place.get("tags") or {}
+    for field in ("historic", "tourism", "amenity", "leisure", "memorial", "artwork_type", "building"):
+        if tags.get(field) and tags[field] != "yes":
+            return f"{field}={tags[field]}"
+    return (place.get("description") or "place")[:60]
+
+
+def _groq_curate(theme, neighborhood, candidates, count, route_mode):
+    """Let the AI choose and describe the best-fitting places from a list of real ones."""
+    client = _groq_client()
+    if client is None:
+        raise PlaceServiceError(
+            "The AI place search is not configured: the openai package or GROQ_API_KEY is missing."
+        )
+    lines = []
+    for index, place in enumerate(candidates):
+        summary = re.sub(r"\s+", " ", place.get("summary") or "").strip()[:220]
+        where = (
+            f"{round(place['route_distance'])} m off the route"
+            if route_mode
+            else f"{round(place['distance'])} m from the start"
+        )
+        lines.append(f"{index}. {place['name']} | {_candidate_kind(place)} | {where} | {summary}")
+    route_text = (
+        "The player is walking a route; the places are in walking order and all lie on it. "
+        if route_mode else
+        "The places are listed nearest first; all lie within the walking area. "
+    )
+    prompt = (
+        f"You are curating a walking scavenger hunt in {neighborhood} on the theme: {theme}. "
+        "Below are real places that are already located and verified to be inside the play "
+        f"area. {route_text}Choose exactly {count} that best match the theme (fewer only if "
+        "fewer exist). Strongly prefer places with a genuine connection to the theme, and "
+        "among equally good matches prefer the nearer or earlier ones. Skip places unrelated "
+        "to the theme unless too few remain. Use only the ids given; never invent places. "
+        "For each chosen place write clue_1 (a historical or cultural story containing no "
+        "landmark names, nicknames, or street addresses), clue_2 (a physical or architectural "
+        "detail visible from the street, no names or addresses), clue_3 (a neighborhood "
+        "compass using cross-streets or directions without naming the place), and "
+        "post_discovery_story. Base every statement on the listed details or widely "
+        "documented facts. Return only JSON shaped as "
+        '{"stops":[{"id":0,"clues":{"clue_1":"...","clue_2":"...","clue_3":"..."},'
+        '"post_discovery_story":"..."}]}.\n\nPlaces:\n' + "\n".join(lines)
+    )
+    last_error = None
+    for model in GROQ_MODELS:
+        try:
+            completion = client.chat.completions.create(
+                model=model,
+                messages=[
+                    {
+                        "role": "system",
+                        "content": (
+                            "You are a location-based scavenger hunt writer. "
+                            "Only use the places provided and factual, verifiable details."
+                        ),
+                    },
+                    {"role": "user", "content": prompt},
+                ],
+                response_format={"type": "json_object"},
+                extra_body={"reasoning_effort": "low"},
+            )
+            stops = _extract_stop_list(json.loads(completion.choices[0].message.content))
+        except Exception as error:
+            last_error = error
+            LOGGER.warning("Groq curation with %s failed: %s", model, error)
+            continue
+        chosen = []
+        seen = set()
+        for stop in stops or []:
+            try:
+                index = int(stop.get("id"))
+            except (AttributeError, TypeError, ValueError):
+                continue
+            if index in seen or not 0 <= index < len(candidates):
+                continue
+            seen.add(index)
+            chosen.append((candidates[index], stop))
+        if chosen:
+            return chosen
+        last_error = ValueError("Groq did not choose any of the provided places")
+    raise PlaceServiceError(f"The AI place search failed: {str(last_error)[:240]}")
+
+
+def _finish_place(place, curated=None):
+    """Turn a real candidate into a hunt stop, preferring AI-written clues."""
+    parsed = _parse_groq_clues(curated, place["name"]) if curated else None
+    if parsed:
+        clue_one, clue_two, clue_three, story = parsed
+        return {
+            "name": place["name"],
+            "latitude": str(place["latitude"]),
+            "longitude": str(place["longitude"]),
+            "description": story or place.get("summary") or place.get("description") or "",
+            "clues": [clue_one, clue_two, clue_three],
+        }
+    return generate_landmark_details(place, place.get("summary", ""))
+
+
+def generate_groq_places(
+    latitude,
+    longitude,
+    distance_miles,
+    count,
+    theme,
+    route_coordinates=None,
+):
+    """Build a hunt from real nearby places, strictly inside the distance or along the route."""
+    radius_meters = round(distance_miles * 1609.34)
+    route_mode = bool(route_coordinates)
+    order_key = "route_progress" if route_mode else "distance"
+    minimum = min(count, 3)
+
+    candidates = _gather_real_candidates(
+        latitude, longitude, radius_meters, count, theme, route_coordinates
+    )
+    selected = []
+    if candidates:
+        neighborhood = reverse_geocode_neighborhood(latitude, longitude) or "the area around the starting point"
+        try:
+            chosen = _groq_curate(
+                theme, neighborhood, candidates[:MAX_CURATION_CANDIDATES], count, route_mode
+            )
+        except PlaceServiceError as error:
+            LOGGER.warning("Using unthemed clues because AI curation failed: %s", error)
+            chosen = []
+        selected = [(place, stop) for place, stop in chosen[:count]]
+        used = {id(place) for place, _stop in selected}
+        # Fill any gap with the nearest remaining real places.
+        for place in candidates:
+            if len(selected) >= count:
+                break
+            if id(place) not in used:
+                selected.append((place, None))
+                used.add(id(place))
+
+    stops = [(place, _finish_place(place, stop)) for place, stop in selected]
+
+    if len(stops) < minimum:
+        try:
+            extra = _groq_memory_places(
+                latitude, longitude, distance_miles, count - len(stops), theme,
+                route_coordinates=route_coordinates, minimum=0,
+            )
+        except PlaceServiceError as error:
+            LOGGER.warning("AI place suggestions could not add stops: %s", error)
+            extra = []
+        known = {_normalized_title(stop["name"]) for _place, stop in stops}
+        for stop in extra:
+            if _normalized_title(stop["name"]) in known:
+                continue
+            position = (float(stop["latitude"]), float(stop["longitude"]))
+            fit = _place_fit(position, (latitude, longitude), radius_meters, route_coordinates)
+            if fit is None:
+                continue
+            stops.append(({order_key: fit[2] if route_mode else fit[0]}, stop))
+
+    if len(stops) < minimum:
+        where = "along that route" if route_mode else f"within {distance_miles:g} mile(s) of the start"
+        raise PlaceServiceError(
+            f"Only {len(stops)} matching places were found {where}. "
+            + ("Try a different theme or destination." if route_mode else "Try a different theme or a longer distance.")
+        )
+
+    stops.sort(key=lambda pair: pair[0][order_key])
+    return _dedupe_nearby([stop for _place, stop in stops])[:count]
 
 
 def _generate_places(

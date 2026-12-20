@@ -97,7 +97,7 @@ class PlaceGeneratorTests(unittest.TestCase):
             post.call_args.kwargs["headers"]["User-Agent"].split("/")[0],
             "GamesAfoot",
         )
-        self.assertEqual(post.call_args.kwargs["timeout"], (1, 5))
+        self.assertEqual(post.call_args.kwargs["timeout"], (3, 12))
         self.assertIn(
             "around:1609,47.6062,-122.3321",
             post.call_args.kwargs["data"]["data"],
@@ -138,7 +138,7 @@ class PlaceGeneratorTests(unittest.TestCase):
         )
 
         self.assertEqual([place["name"] for place in places], ["On-route memorial"])
-        self.assertIn("around:500,", post.call_args.kwargs["data"]["data"])
+        self.assertIn("around:400,", post.call_args.kwargs["data"]["data"])
 
     @patch("app.services.place_generator.requests.get")
     def test_wikipedia_geosearch_requests_nearby_page_coordinates_and_extracts(self, get):
@@ -658,12 +658,11 @@ class PlaceGeneratorTests(unittest.TestCase):
         ), patch(
             "app.services.place_generator._nominatim_verify", return_value=None
         ), patch(
-            "app.services.place_generator.find_themed_wikipedia_places"
-        ) as wikipedia:
+            "app.services.place_generator._gather_real_candidates", return_value=[]
+        ):
             result = generate_places(40.7335, -73.9795, 1, 4, "LGBTQI Landmarks")
 
         self.assertEqual(len(result), 4)
-        wikipedia.assert_not_called()
 
     def test_groq_coordinates_far_from_start_are_rejected(self):
         stops = self._groq_stops_payload()
@@ -676,8 +675,10 @@ class PlaceGeneratorTests(unittest.TestCase):
             "app.services.place_generator._groq_stops", return_value=stops
         ), patch(
             "app.services.place_generator._nominatim_verify", return_value=None
+        ), patch(
+            "app.services.place_generator._gather_real_candidates", return_value=[]
         ):
-            with self.assertRaisesRegex(PlaceServiceError, "reasonable distance"):
+            with self.assertRaisesRegex(PlaceServiceError, "Only 0 matching places"):
                 generate_places(40.7335, -73.9795, 1, 4, "LGBTQI Landmarks")
 
     def test_groq_prompt_requests_closest_landmarks_first(self):
@@ -707,6 +708,8 @@ class PlaceGeneratorTests(unittest.TestCase):
             "app.services.place_generator._groq_stops", return_value=stops
         ), patch(
             "app.services.place_generator._nominatim_verify", return_value=None
+        ), patch(
+            "app.services.place_generator._gather_real_candidates", return_value=[]
         ):
             result = generate_places(40.7335, -73.9795, 4, 3, "LGBTQI Landmarks")
 
@@ -737,10 +740,10 @@ class PlaceGeneratorTests(unittest.TestCase):
         retry_prompt = client.chat.completions.create.call_args.kwargs["messages"][1]["content"]
         self.assertIn("only 1 stops", retry_prompt)
 
-    def test_nearest_stops_just_outside_small_radius_still_fill_the_hunt(self):
+    def test_stops_just_outside_the_radius_are_never_used(self):
         stops = self._groq_stops_payload()
         for index, stop in enumerate(stops):
-            stop["latitude"] = 40.7335 + 0.012 + index * 0.0015
+            stop["latitude"] = 40.7335 + 0.02 + index * 0.0015
         with patch.dict("os.environ", {"GROQ_API_KEY": "test-key"}), patch(
             "app.services.place_generator.reverse_geocode_neighborhood",
             return_value="East Village, Manhattan, New York, NY",
@@ -748,11 +751,101 @@ class PlaceGeneratorTests(unittest.TestCase):
             "app.services.place_generator._groq_stops", return_value=stops
         ), patch(
             "app.services.place_generator._nominatim_verify", return_value=None
+        ), patch(
+            "app.services.place_generator._gather_real_candidates", return_value=[]
         ):
-            result = generate_places(40.7335, -73.9795, 1, 4, "LGBTQI Landmarks")
+            with self.assertRaisesRegex(PlaceServiceError, "Only 0 matching places"):
+                generate_places(40.7335, -73.9795, 1, 4, "LGBTQI Landmarks")
 
-        self.assertEqual(len(result), 4)
-        self.assertEqual(result[0]["name"], "Landmark A")
+    def _real_place(self, name, lat, lon=-73.9795, summary=""):
+        return {
+            "name": name, "latitude": lat, "longitude": lon, "tags": {"historic": "building"},
+            "summary": summary,
+        }
+
+    def test_real_nearby_places_outside_the_radius_are_excluded(self):
+        from app.services.place_generator import _gather_real_candidates
+
+        near = self._real_place("Near Hall", 40.7340)
+        far = self._real_place("Far Hall", 40.7335 + 0.05)
+        with patch(
+            "app.services.place_generator._overpass_places", return_value=[near, far]
+        ), patch(
+            "app.services.place_generator.find_themed_wikipedia_places", return_value=[]
+        ), patch(
+            "app.services.place_generator.find_wikipedia_places", return_value=[]
+        ):
+            result = _gather_real_candidates(40.7335, -73.9795, 1609, 4, "Hidden history")
+
+        self.assertEqual([place["name"] for place in result], ["Near Hall"])
+
+    def test_real_places_must_lie_on_the_route(self):
+        from app.services.place_generator import _gather_real_candidates
+
+        route = [(40.7300, -73.9800), (40.7400, -73.9800)]
+        on_route = self._real_place("On Route", 40.7350, -73.9801)
+        off_route = self._real_place("Off Route", 40.7350, -73.9700)
+        with patch(
+            "app.services.place_generator._overpass_places",
+            return_value=[on_route, off_route],
+        ), patch(
+            "app.services.place_generator.find_themed_wikipedia_places", return_value=[]
+        ), patch(
+            "app.services.place_generator.find_wikipedia_places", return_value=[]
+        ):
+            result = _gather_real_candidates(
+                40.7300, -73.9800, 1609, 4, "Hidden history", route_coordinates=route
+            )
+
+        self.assertEqual([place["name"] for place in result], ["On Route"])
+
+    def test_groq_chooses_only_from_real_nearby_places(self):
+        candidates = [
+            {**self._real_place(f"Real {index}", 40.7335 + index * 0.001), "distance": 100 * index,
+             "route_distance": None, "route_progress": None}
+            for index in range(5)
+        ]
+        chosen = [
+            (candidates[1], {"clues": {"clue_1": "An old story.", "clue_2": "A brick arch.",
+                                       "clue_3": "East of the avenue."},
+                             "post_discovery_story": "Built long ago."}),
+            (candidates[3], {"clues": {"clue_1": "Another story.", "clue_2": "Green doors.",
+                                       "clue_3": "By the corner."}}),
+        ]
+        with patch.dict("os.environ", {"GROQ_API_KEY": "test-key"}), patch(
+            "app.services.place_generator._gather_real_candidates", return_value=candidates
+        ), patch(
+            "app.services.place_generator.reverse_geocode_neighborhood", return_value="East Village"
+        ), patch(
+            "app.services.place_generator._groq_curate", return_value=chosen
+        ), patch(
+            "app.services.place_generator._groq_memory_places"
+        ) as memory:
+            result = generate_places(40.7335, -73.9795, 1, 3, "Hidden history")
+
+        self.assertEqual(
+            [place["name"] for place in result], ["Real 0", "Real 1", "Real 3"]
+        )
+        self.assertEqual(result[1]["latitude"], str(40.7345))
+        memory.assert_not_called()
+
+    def test_curation_failure_still_returns_the_nearest_real_places(self):
+        candidates = [
+            {**self._real_place(f"Real {index}", 40.7335 + index * 0.001, summary="A historic site."),
+             "distance": 100 * index, "route_distance": None, "route_progress": None}
+            for index in range(4)
+        ]
+        with patch.dict("os.environ", {"GROQ_API_KEY": "test-key"}), patch(
+            "app.services.place_generator._gather_real_candidates", return_value=candidates
+        ), patch(
+            "app.services.place_generator.reverse_geocode_neighborhood", return_value="East Village"
+        ), patch(
+            "app.services.place_generator._groq_curate",
+            side_effect=PlaceServiceError("Groq down"),
+        ):
+            result = generate_places(40.7335, -73.9795, 1, 3, "Hidden history")
+
+        self.assertEqual([place["name"] for place in result], ["Real 0", "Real 1", "Real 2"])
 
 
 if __name__ == "__main__":
