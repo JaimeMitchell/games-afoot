@@ -1,6 +1,8 @@
 import logging
 import math
+import os
 import re
+import json
 from difflib import SequenceMatcher
 
 import requests
@@ -8,6 +10,9 @@ import requests
 
 LOGGER = logging.getLogger(__name__)
 USER_AGENT = "GamesAfoot/1.0 (open-source location-based scavenger hunt)"
+NOMINATIM_URL = "https://nominatim.openstreetmap.org"
+GROQ_BASE_URL = "https://groq.com"
+GROQ_MODELS = ("llama-3.3-70b-versatile", "llama-3.1-8b-instant")
 OVERPASS_URL = "https://overpass-api.de/api/interpreter"
 WIKIPEDIA_API_URL = "https://en.wikipedia.org/w/api.php"
 ROUTE_CORRIDOR_METERS = 500
@@ -886,6 +891,276 @@ def generate_landmark_details(place, summary=""):
     }
 
 
+def reverse_geocode_neighborhood(latitude, longitude):
+    """Return a general place label, never the raw coordinates."""
+    try:
+        response = requests.get(
+            f"{NOMINATIM_URL}/reverse",
+            params={
+                "lat": latitude,
+                "lon": longitude,
+                "format": "jsonv2",
+                "zoom": 14,
+                "addressdetails": 1,
+            },
+            headers={"User-Agent": USER_AGENT, "Accept-Language": "en"},
+            timeout=(4, 12),
+        )
+        response.raise_for_status()
+        payload = response.json()
+    except (requests.RequestException, ValueError) as error:
+        LOGGER.warning("OpenStreetMap reverse geocoding failed: %s", error)
+        return None
+
+    address = payload.get("address") or {}
+    place_name = next(
+        (
+            address.get(field)
+            for field in (
+                "suburb",
+                "neighbourhood",
+                "quarter",
+                "village",
+                "town",
+                "city",
+                "county",
+            )
+            if address.get(field)
+        ),
+        None,
+    )
+    city = address.get("city") or address.get("town") or address.get("village") or address.get("county")
+    parts = []
+    if place_name:
+        parts.append(place_name)
+    if city and city not in parts:
+        parts.append(city)
+    if not parts:
+        display_name = str(payload.get("display_name") or "").strip()
+        if display_name:
+            parts.append(", ".join(display_name.split(",")[:3]))
+    return ", ".join(parts) if parts else None
+
+
+def _groq_candidate_payload(theme, neighborhood, destination, count):
+    destination_text = f" The optional destination area is {destination}." if destination else ""
+    return {
+        "model_request": (
+            f"Suggest exactly {count} real, notable places in or near {neighborhood} "
+            f"that match the theme: {theme}.{destination_text} "
+            "For every place, provide a name, a best-effort street address, "
+            "latitude and longitude, a three-part clues object, and post_discovery_story. "
+            "Clue 1 must be a historical/cultural story with zero landmark names, "
+            "nicknames, or street addresses. Clue 2 must be a physical or architectural "
+            "detail visible from the street, with zero landmark names or street addresses. "
+            "Clue 3 must be a neighborhood compass using cross-streets or a directional "
+            "hint without naming the building. Return only a JSON object shaped as "
+            '{"stops":[{"name":"...", "address":"...", "latitude":..., "longitude":..., '
+            '"clues":{"clue_1":"...", "clue_2":"...", "clue_3":"..."}, '
+            '"post_discovery_story":"..."}]}'
+        )
+    }
+
+
+def _groq_client():
+    api_key = os.environ.get("GROQ_API_KEY")
+    if not api_key:
+        return None
+    try:
+        from openai import OpenAI
+    except ImportError:
+        LOGGER.warning("The openai package is not installed")
+        return None
+    return OpenAI(api_key=api_key, base_url=GROQ_BASE_URL)
+
+
+def _groq_stops(theme, neighborhood, destination, count):
+    client = _groq_client()
+    if client is None:
+        return None
+    prompt = _groq_candidate_payload(
+        theme, neighborhood, destination, count
+    )["model_request"]
+    last_error = None
+    for model in GROQ_MODELS:
+        try:
+            completion = client.chat.completions.create(
+                model=model,
+                messages=[
+                    {
+                        "role": "system",
+                        "content": (
+                            "You are a location-based scavenger hunt generator. "
+                            "Only return real places and factual, verifiable details."
+                        ),
+                    },
+                    {"role": "user", "content": prompt},
+                ],
+                response_format={"type": "json_object"},
+            )
+            content = completion.choices[0].message.content
+            payload = json.loads(content)
+            stops = payload.get("stops")
+            if isinstance(stops, list):
+                return stops
+            last_error = ValueError("Groq returned JSON without a stops array")
+        except Exception as error:
+            last_error = error
+            LOGGER.warning("Groq model %s failed: %s", model, error)
+    raise PlaceServiceError("The AI place search is temporarily unavailable.") from last_error
+
+
+def _nominatim_verify(name, neighborhood, latitude_hint=None, longitude_hint=None):
+    query = f"{name}, {neighborhood}"
+    try:
+        response = requests.get(
+            f"{NOMINATIM_URL}/search",
+            params={"q": query, "format": "jsonv2", "limit": 5, "addressdetails": 1},
+            headers={"User-Agent": USER_AGENT, "Accept-Language": "en"},
+            timeout=(4, 12),
+        )
+        response.raise_for_status()
+        results = response.json()
+    except (requests.RequestException, ValueError) as error:
+        LOGGER.warning("OpenStreetMap Nominatim verification failed for %s: %s", name, error)
+        return None
+
+    if not results:
+        return None
+    candidates = []
+    for result in results:
+        try:
+            candidate = (float(result["lat"]), float(result["lon"]))
+            candidates.append((candidate, result))
+        except (KeyError, TypeError, ValueError):
+            continue
+    if not candidates:
+        return None
+    if latitude_hint is not None and longitude_hint is not None:
+        hint = (float(latitude_hint), float(longitude_hint))
+        candidate, result = min(
+            candidates,
+            key=lambda item: _distance_meters(hint, item[0]),
+        )
+        if _distance_meters(hint, candidate) > 5000:
+            return None
+        return candidate, result
+    candidate, result = candidates[0]
+    return candidate, result
+
+
+def _significant_title_words(name):
+    words = re.findall(r"[A-Za-z0-9]+(?:['-][A-Za-z0-9]+)*", name)
+    return {
+        word.casefold()
+        for word in words
+        if len(word) >= 4 and word.casefold() not in {"the", "and"}
+    }
+
+
+def _sanitize_groq_clue(text, name):
+    cleaned = re.sub(r"\s+", " ", str(text or "").strip())
+    name_variants = {
+        name,
+        re.sub(r"\s*\([^)]*\)", "", name).strip(),
+    }
+    cleaned = _mask_landmark_name(cleaned, name, name_variants)
+    for word in _significant_title_words(name):
+        cleaned = re.sub(
+            rf"\b{re.escape(word)}\b",
+            "this landmark",
+            cleaned,
+            flags=re.IGNORECASE,
+        )
+    return re.sub(r"\s+", " ", cleaned).strip(" ,;.-")
+
+
+def generate_groq_places(
+    latitude,
+    longitude,
+    distance_miles,
+    count,
+    theme,
+    route_coordinates=None,
+):
+    start_area = reverse_geocode_neighborhood(latitude, longitude)
+    if not start_area:
+        raise PlaceServiceError("The starting neighborhood could not be identified.")
+
+    destination_area = None
+    if route_coordinates:
+        destination_area = reverse_geocode_neighborhood(
+            route_coordinates[-1][0],
+            route_coordinates[-1][1],
+        )
+
+    stops = _groq_stops(
+        str(theme),
+        start_area,
+        destination_area,
+        count + 2,
+    )
+    if stops is None:
+        return None
+
+    radius_meters = round(distance_miles * 1609.34)
+    generated = []
+    used_names = set()
+    for stop in stops:
+        if not isinstance(stop, dict):
+            continue
+        name = str(stop.get("name") or "").strip()
+        if not name or _normalized_title(name) in used_names:
+            continue
+        verified = _nominatim_verify(
+            name,
+            destination_area or start_area,
+            stop.get("latitude"),
+            stop.get("longitude"),
+        )
+        if not verified:
+            continue
+        position, _ = verified
+        if route_coordinates:
+            corridor_distance, _ = _route_metrics(position, route_coordinates)
+            if corridor_distance > ROUTE_CORRIDOR_METERS:
+                continue
+        elif _distance_meters((latitude, longitude), position) > radius_meters:
+            continue
+
+        clues = stop.get("clues") or {}
+        if isinstance(clues, dict):
+            clue_one = clues.get("clue_1", "")
+            clue_two = clues.get("clue_2", "")
+            clue_three = clues.get("clue_3", "")
+        elif isinstance(clues, list) and len(clues) >= 3:
+            clue_one, clue_two, clue_three = clues[:3]
+        else:
+            continue
+
+        clue_one = _sanitize_groq_clue(clue_one, name)
+        clue_two = _sanitize_groq_clue(clue_two, name)
+        if not clue_one or not clue_two:
+            continue
+        clue_three = _sanitize_groq_clue(clue_three, name)
+        story = re.sub(r"\s+", " ", str(stop.get("post_discovery_story") or "").strip())
+        generated.append({
+            "name": name,
+            "latitude": str(position[0]),
+            "longitude": str(position[1]),
+            "description": story,
+            "clues": [clue_one, clue_two, clue_three],
+        })
+        used_names.add(_normalized_title(name))
+        if len(generated) == count:
+            break
+    if len(generated) < count:
+        raise PlaceServiceError(
+            "Groq suggested places could not all be verified by OpenStreetMap."
+        )
+    return generated
+
+
 def generate_places(
     latitude,
     longitude,
@@ -894,6 +1169,18 @@ def generate_places(
     game_type,
     route_coordinates=None,
 ):
+    if os.environ.get("GROQ_API_KEY"):
+        groq_places = generate_groq_places(
+            latitude,
+            longitude,
+            distance_miles,
+            count,
+            game_type,
+            route_coordinates=route_coordinates,
+        )
+        if groq_places is not None:
+            return groq_places
+
     radius_meters = round(distance_miles * 1609.34)
     if route_coordinates is not None:
         route_coordinates = _validate_route_coordinates(route_coordinates)
