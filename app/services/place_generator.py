@@ -2164,7 +2164,6 @@ def generate_groq_places(
         raise PlaceServiceError(
             f"Only {len(stops)} matching places were found {where}. "
             + ("Try a different theme or destination." if route_mode else "Try a different theme or a longer distance.")
-            + f" [pool {len(candidates)}, AI {dict(_LAST_CURATION)}]"
         )
 
     stops.sort(key=lambda pair: pair[0][order_key])
