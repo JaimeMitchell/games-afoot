@@ -2020,6 +2020,28 @@ def _hide_address(text, place):
     return re.sub(r"\s+", " ", STREET_PATTERN.sub("a nearby street", text)).strip()
 
 
+def _spread_along_route(ranked, count, route_length):
+    """Pick from best-first choices so stops are spread over the whole route, not bunched at one end."""
+    if len(ranked) <= count or route_length <= 0:
+        return ranked[:count]
+    chosen = []
+    for index in range(count):
+        low = route_length * index / count
+        high = route_length * (index + 1) / count
+        last = index == count - 1
+        for item in ranked:
+            progress = item[0]["route_progress"]
+            if item not in chosen and low <= progress and (progress < high or last):
+                chosen.append(item)
+                break
+    for item in ranked:
+        if len(chosen) >= count:
+            break
+        if item not in chosen:
+            chosen.append(item)
+    return chosen
+
+
 COMPASS_POINTS = (
     "north", "northeast", "east", "southeast", "south", "southwest", "west", "northwest"
 )

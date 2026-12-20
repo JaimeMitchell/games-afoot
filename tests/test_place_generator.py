@@ -963,5 +963,14 @@ class PlaceGeneratorTests(unittest.TestCase):
         self.assertIn("[[m:", stop["clues"][2])
 
 
+    def test_route_stops_are_spread_along_the_whole_route(self):
+        from app.services.place_generator import _spread_along_route
+
+        ranked = [({"route_progress": value, "name": str(value)}, None) for value in (10, 20, 30, 900, 500)]
+        picked = _spread_along_route(ranked, 3, 1000)
+
+        self.assertEqual(sorted(place["route_progress"] for place, _ in picked), [10, 500, 900])
+
+
 if __name__ == "__main__":
     unittest.main()
