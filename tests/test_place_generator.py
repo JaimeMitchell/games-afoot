@@ -567,28 +567,20 @@ class PlaceGeneratorTests(unittest.TestCase):
 
         self.assertEqual(result[0]["name"], "Nearby History")
 
-    def test_groq_failure_falls_back_to_public_map_places(self):
-        place = {
-            "name": "Nearby History",
-            "latitude": 40.73,
-            "longitude": -73.98,
-            "tags": {},
-            "distance": 1000,
-            "summary": "A history page.",
-        }
+    def test_groq_failure_is_reported_instead_of_falling_back(self):
         with patch.dict("os.environ", {"GROQ_API_KEY": "test-key"}), patch(
             "app.services.place_generator.generate_groq_places",
-            side_effect=PlaceServiceError("The AI place search is temporarily unavailable."),
+            side_effect=PlaceServiceError("The AI place search failed: 401 bad key"),
         ), patch(
-            "app.services.place_generator.find_landmarks",
-            return_value=[place],
-        ), patch(
-            "app.services.place_generator.find_wikipedia_places",
-            return_value=[],
-        ):
-            result = generate_places(40.7299, -73.9765, 4, 1, "Hidden history")
+            "app.services.place_generator.find_landmarks"
+        ) as landmarks, patch(
+            "app.services.place_generator.find_themed_wikipedia_places"
+        ) as wikipedia:
+            with self.assertRaisesRegex(PlaceServiceError, "401 bad key"):
+                generate_places(40.7299, -73.9765, 4, 1, "Hidden history")
 
-        self.assertEqual(result[0]["name"], "Nearby History")
+        landmarks.assert_not_called()
+        wikipedia.assert_not_called()
 
     def test_groq_client_uses_groq_api_endpoint(self):
         from app.services.place_generator import GROQ_BASE_URL
@@ -672,6 +664,32 @@ class PlaceGeneratorTests(unittest.TestCase):
 
         self.assertEqual(len(result), 4)
         wikipedia.assert_not_called()
+
+    def test_groq_only_coordinates_outside_radius_are_rejected(self):
+        stops = self._groq_stops_payload()
+        for stop in stops:
+            stop["latitude"] += 0.5
+        with patch.dict("os.environ", {"GROQ_API_KEY": "test-key"}), patch(
+            "app.services.place_generator.reverse_geocode_neighborhood",
+            return_value="East Village, Manhattan, New York, NY",
+        ), patch(
+            "app.services.place_generator._groq_stops", return_value=stops
+        ), patch(
+            "app.services.place_generator._nominatim_verify", return_value=None
+        ):
+            with self.assertRaisesRegex(PlaceServiceError, "inside the 1-mile radius"):
+                generate_places(40.7335, -73.9795, 1, 4, "LGBTQI Landmarks")
+
+    def test_groq_prompt_requests_extra_varied_picks_across_radius(self):
+        from app.services.place_generator import _groq_candidate_payload
+
+        prompt = _groq_candidate_payload(
+            "LGBTQI Landmarks", "East Village, Manhattan, NY", None, 8,
+            origin=(40.7335, -73.9795), radius_miles=4,
+        )["model_request"]
+        self.assertIn("exactly 8 distinct", prompt)
+        self.assertIn("vary its picks", prompt)
+        self.assertIn("whole 4-mile radius", prompt)
 
     def test_groq_verification_uses_relaxed_query_and_bounding_box(self):
         def fake_get(url, params=None, **kwargs):

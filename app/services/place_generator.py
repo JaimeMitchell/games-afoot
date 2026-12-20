@@ -12,13 +12,19 @@ LOGGER = logging.getLogger(__name__)
 USER_AGENT = "GamesAfoot/1.0 (open-source location-based scavenger hunt)"
 NOMINATIM_URL = "https://nominatim.openstreetmap.org"
 GROQ_BASE_URL = "https://api.groq.com/openai/v1"
-GROQ_MODELS = ("llama-3.3-70b-versatile", "llama-3.1-8b-instant")
+GROQ_MODELS = ("llama-3.3-70b-versatile",)
 OVERPASS_URL = "https://overpass-api.de/api/interpreter"
 WIKIPEDIA_API_URL = "https://en.wikipedia.org/w/api.php"
 ROUTE_CORRIDOR_METERS = 500
 MIN_STOP_SEPARATION_METERS = 50
-MIN_GROQ_CANDIDATES = 8
-MIN_GROQ_STOPS = 4
+NYC_COUNTY_BOROUGHS = {
+    "New York County": "Manhattan",
+    "Kings County": "Brooklyn",
+    "Queens County": "Queens",
+    "Bronx County": "The Bronx",
+    "Richmond County": "Staten Island",
+}
+GROQ_EXTRA_CANDIDATES = 4
 CUSTOM_THEME_FILTERS = [
     '["historic"]',
     '["memorial"]',
@@ -949,11 +955,17 @@ def reverse_geocode_neighborhood(latitude, longitude):
         None,
     )
     city = address.get("city") or address.get("town") or address.get("village") or address.get("county")
+    borough = address.get("borough") or NYC_COUNTY_BOROUGHS.get(address.get("county"))
+    state = address.get("state")
     parts = []
-    if place_name:
-        parts.append(place_name)
-    if city and city not in parts:
-        parts.append(city)
+    for part in (
+        place_name,
+        borough,
+        city,
+        "NY" if state == "New York" else state,
+    ):
+        if part and part not in parts:
+            parts.append(part)
     if not parts:
         display_name = str(payload.get("display_name") or "").strip()
         if display_name:
@@ -967,13 +979,18 @@ def _groq_candidate_payload(theme, neighborhood, destination, count, origin=None
     if origin:
         origin_text = f" The hunt starts at latitude {origin[0]:.5f}, longitude {origin[1]:.5f}"
         if radius_miles:
-            origin_text += f" and every stop should be within about {radius_miles:g} miles of it"
+            origin_text += (
+                f". Spread the picks across the whole {radius_miles:g}-mile radius "
+                "(near and far, across different neighborhoods and boroughs) "
+                "instead of clustering them around the starting block"
+            )
         origin_text += "."
     return {
         "model_request": (
-            f"Suggest exactly {count} real, notable landmarks in or near {neighborhood} "
-            f"that match the theme: {theme}. Stay within the same borough or neighborhood "
-            f"as the starting point.{origin_text}{destination_text} "
+            f"Suggest exactly {count} distinct, real, notable landmarks in or near {neighborhood} "
+            f"that match the theme: {theme}. Every place must be a different physical "
+            f"building or site, and each run should vary its picks, including lesser-known "
+            f"places rather than only the most famous ones.{origin_text}{destination_text} "
             "For every place, provide a name, a best-effort street address, "
             "latitude and longitude, a three-part clues object, and post_discovery_story. "
             "Clue 1 must be a historical/cultural story with zero landmark names, "
@@ -1008,7 +1025,9 @@ def _groq_client():
 def _groq_stops(theme, neighborhood, destination, count, origin=None, radius_miles=None):
     client = _groq_client()
     if client is None:
-        return None
+        raise PlaceServiceError(
+            "The AI place search is not configured: the openai package or GROQ_API_KEY is missing."
+        )
     prompt = _groq_candidate_payload(
         theme, neighborhood, destination, count, origin, radius_miles
     )["model_request"]
@@ -1028,6 +1047,7 @@ def _groq_stops(theme, neighborhood, destination, count, origin=None, radius_mil
                     {"role": "user", "content": prompt},
                 ],
                 response_format={"type": "json_object"},
+                temperature=0.9,
             )
             content = completion.choices[0].message.content
             payload = json.loads(content)
@@ -1038,7 +1058,9 @@ def _groq_stops(theme, neighborhood, destination, count, origin=None, radius_mil
         except Exception as error:
             last_error = error
             LOGGER.warning("Groq model %s failed: %s", model, error)
-    raise PlaceServiceError("The AI place search is temporarily unavailable.") from last_error
+    raise PlaceServiceError(
+        f"The AI place search failed: {str(last_error)[:240]}"
+    ) from last_error
 
 
 def _bounding_box(points, margin_meters):
@@ -1163,13 +1185,10 @@ def generate_groq_places(
         str(theme),
         start_area,
         destination_area,
-        max(MIN_GROQ_CANDIDATES, count + 2),
+        count + GROQ_EXTRA_CANDIDATES,
         origin=(latitude, longitude),
         radius_miles=distance_miles,
     )
-    if stops is None:
-        return None
-
     radius_meters = round(distance_miles * 1609.34)
     anchor_points = (
         [(float(point[0]), float(point[1])) for point in route_coordinates]
@@ -1185,6 +1204,7 @@ def generate_groq_places(
     candidates = []
     used_names = set()
     nominatim_failures = 0
+    nominatim_error = None
     for stop in stops:
         if not isinstance(stop, dict):
             continue
@@ -1194,6 +1214,7 @@ def generate_groq_places(
         hint = _coordinates_from(stop)
 
         position = None
+        verified = False
         if nominatim_failures < 2:
             try:
                 position = _nominatim_verify(
@@ -1204,8 +1225,10 @@ def generate_groq_places(
                     hint[1] if hint else None,
                 )
                 nominatim_failures = 0
+                verified = position is not None
             except (requests.RequestException, ValueError) as error:
                 nominatim_failures += 1
+                nominatim_error = error
                 LOGGER.warning("Nominatim verification failed for %s: %s", name, error)
         # Groq's own coordinates are the backup when Nominatim cannot confirm a place.
         position = position or hint
@@ -1248,26 +1271,30 @@ def generate_groq_places(
             "clues": [clue_one, clue_two, clue_three],
             "_miss": miss,
             "_order": order,
+            "_verified": verified,
         })
         used_names.add(_normalized_title(name))
 
-    needed = min(count, MIN_GROQ_STOPS)
-    selected = []
-    for tolerance in (1.0, 2.0, 3.0):
-        selected = _dedupe_nearby([
-            candidate for candidate in sorted(candidates, key=lambda item: item["_order"])
-            if candidate["_miss"] <= tolerance
-        ])
-        if len(selected) >= needed:
-            break
+    # Places Nominatim confirmed may sit slightly past the radius; Groq-only
+    # coordinates must fall inside it.
+    selected = _dedupe_nearby([
+        candidate
+        for candidate in sorted(candidates, key=lambda item: item["_order"])
+        if candidate["_miss"] <= (1.5 if candidate["_verified"] else 1.0)
+    ])
+    needed = min(count, 4)
     if len(selected) < needed:
-        raise PlaceServiceError(
-            "The AI place search could not find enough places near that start."
+        detail = (
+            f"Groq suggested {len(stops)} places, but only {len(selected)} had "
+            f"usable coordinates inside the {distance_miles:g}-mile radius."
         )
-    selected = selected[:count]
+        if nominatim_error:
+            detail += f" OpenStreetMap lookup error: {str(nominatim_error)[:160]}"
+        raise PlaceServiceError(f"The AI place search could not fill this hunt. {detail}")
+    selected = _spread_landmarks(selected, count)
     for candidate in selected:
-        candidate.pop("_miss")
-        candidate.pop("_order")
+        for key in ("_miss", "_order", "_verified"):
+            candidate.pop(key)
     return selected
 
 
@@ -1282,20 +1309,15 @@ def _generate_places(
     if route_coordinates is not None:
         route_coordinates = _validate_route_coordinates(route_coordinates)
     if os.environ.get("GROQ_API_KEY"):
-        try:
-            groq_places = generate_groq_places(
-                latitude,
-                longitude,
-                distance_miles,
-                count,
-                game_type,
-                route_coordinates=route_coordinates,
-            )
-        except PlaceServiceError as error:
-            LOGGER.warning("Falling back to OpenStreetMap and Wikipedia: %s", error)
-            groq_places = None
-        if groq_places is not None:
-            return groq_places
+        # Errors propagate so the real cause reaches the JSON error message.
+        return generate_groq_places(
+            latitude,
+            longitude,
+            distance_miles,
+            count,
+            game_type,
+            route_coordinates=route_coordinates,
+        )
 
     radius_meters = round(distance_miles * 1609.34)
     custom_theme = str(game_type).strip().casefold() not in THEME_FILTERS
