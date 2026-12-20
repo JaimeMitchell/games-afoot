@@ -20,6 +20,31 @@ const API_TIMEOUT_MS = 15000;
 const WALKING_ROUTE_URL = "https://routing.openstreetmap.de/routed-foot/route/v1/driving";
 const CUSTOM_THEME = "__custom__";
 const DEFAULT_THEME = "LGBTQI Landmarks";
+const ACTIVE_HUNT_KEY = "activeHuntId";
+
+function readActiveHuntId() {
+    try {
+        return window.localStorage.getItem(ACTIVE_HUNT_KEY);
+    } catch {
+        return null;
+    }
+}
+
+function saveActiveHuntId(huntId) {
+    try {
+        window.localStorage.setItem(ACTIVE_HUNT_KEY, String(huntId));
+    } catch {
+        // Storage can be unavailable (private mode); the hunt just won't survive a refresh.
+    }
+}
+
+function clearActiveHuntId() {
+    try {
+        window.localStorage.removeItem(ACTIVE_HUNT_KEY);
+    } catch {
+        // Nothing to clear if storage is unavailable.
+    }
+}
 
 async function apiRequest(path, options = {}) {
     const controller = new AbortController();
@@ -142,10 +167,12 @@ function searchZoneIcon(number, active) {
     });
 }
 
-async function findWalkingRoute(origin, destination) {
+async function findWalkingRoute(origin, destination, via = []) {
     const controller = new AbortController();
     const timeoutId = setTimeout(() => controller.abort(), API_TIMEOUT_MS);
-    const coordinates = `${origin[1]},${origin[0]};${destination[1]},${destination[0]}`;
+    const coordinates = [origin, ...via, destination]
+        .map(([latitude, longitude]) => `${longitude},${latitude}`)
+        .join(";");
 
     try {
         const response = await fetch(
@@ -220,8 +247,11 @@ function App() {
     const [locations, setLocations] = useState([]);
     const [activeIndex, setActiveIndex] = useState(0);
     const [visited, setVisited] = useState([]);
+    const [score, setScore] = useState(0);
+    const [savedClueLevel, setSavedClueLevel] = useState(0);
     const [huntId, setHuntId] = useState(null);
     const [busy, setBusy] = useState(false);
+    const [restoring, setRestoring] = useState(() => readActiveHuntId() !== null);
     const [notice, setNotice] = useState("");
     const [showHowToPlay, setShowHowToPlay] = useState(false);
     const [unit, setUnit] = useState("imperial");
@@ -237,15 +267,105 @@ function App() {
         : Number.POSITIVE_INFINITY;
     const isNear = activeDistance <= ARRIVAL_RADIUS_METERS;
     const isInGpsFallback = activeDistance <= GPS_FALLBACK_RADIUS_METERS && !isNear;
-    const unlockedClues = activeDistance <= 120
+    const nearbyClues = activeDistance <= 120
         ? 3
         : activeDistance <= 400
             ? 2
             : activeDistance <= 1200
                 ? 1
                 : 0;
-    const score = visited.length * 100;
+    const unlockedClues = Math.max(nearbyClues, savedClueLevel);
     const isComplete = phase === "hunt" && visited.length === locations.length;
+
+    const saveProgress = async (id, changes) => {
+        try {
+            await apiRequest(`/hunts/${id}/progress`, {
+                method: "PATCH",
+                body: JSON.stringify(changes),
+            });
+        } catch {
+            setNotice("Progress could not be saved. It may not survive a refresh.");
+        }
+    };
+
+    useEffect(() => {
+        const storedId = readActiveHuntId();
+        if (storedId === null) return undefined;
+
+        let cancelled = false;
+        const restoreHunt = async () => {
+            try {
+                const payload = await apiRequest(`/hunts/${encodeURIComponent(storedId)}/progress`);
+                if (cancelled) return;
+
+                const { hunt, progress } = payload;
+                const stops = normalizeLocations(payload.stops);
+                if (progress.is_complete === true || !stops.length) {
+                    clearActiveHuntId();
+                    return;
+                }
+
+                const completedIds = new Set(progress.completed_stop_ids);
+                const restoredVisited = stops
+                    .map((stop, index) => (completedIds.has(stop.id) ? index : -1))
+                    .filter((index) => index >= 0);
+                if (restoredVisited.length === stops.length) {
+                    clearActiveHuntId();
+                    return;
+                }
+                const restoredStart = [Number(hunt.start_latitude), Number(hunt.start_longitude)];
+                const hasStart = restoredStart.every(Number.isFinite);
+
+                setHuntId(hunt.id);
+                setLocations(stops);
+                setVisited(restoredVisited);
+                setActiveIndex(Math.min(Math.max(progress.current_stop_index, 0), stops.length - 1));
+                setScore(progress.score);
+                setSavedClueLevel(progress.unlocked_clue_level > 1 ? progress.unlocked_clue_level : 0);
+                setGameType(hunt.game_type);
+                setDistance(Number(hunt.distance) || 1);
+                setStopCount(Number(hunt.num_sites) || stops.length);
+                if (hasStart) {
+                    setStartPosition(restoredStart);
+                    setPlayerPosition(restoredStart);
+                }
+                setPhase("hunt");
+
+                if (hasStart) {
+                    try {
+                        const route = await findWalkingRoute(
+                            restoredStart,
+                            [stops[stops.length - 1].latitude, stops[stops.length - 1].longitude],
+                            stops.slice(0, -1).map((stop) => [stop.latitude, stop.longitude])
+                        );
+                        if (!cancelled) setRouteCoordinates(route.coordinates);
+                    } catch {
+                        // The route is decorative; the hunt is still playable without it.
+                    }
+                }
+            } catch (error) {
+                if (cancelled) return;
+                if (/not found|\(404\)/i.test(error.message)) {
+                    clearActiveHuntId();
+                } else {
+                    setNotice("Could not restore your hunt. Refresh to try again.");
+                }
+            } finally {
+                if (!cancelled) setRestoring(false);
+            }
+        };
+        void restoreHunt();
+
+        return () => {
+            cancelled = true;
+        };
+    }, []);
+
+    useEffect(() => {
+        if (phase !== "hunt" || huntId == null || nearbyClues <= savedClueLevel) return;
+        setSavedClueLevel(nearbyClues);
+        void saveProgress(huntId, { unlocked_clue_level: nearbyClues });
+    }, [phase, huntId, nearbyClues, savedClueLevel]);
 
     useEffect(() => {
         if (phase !== "hunt" || !navigator.geolocation) return undefined;
@@ -368,6 +488,7 @@ function App() {
     const startHunt = async (event) => {
         event.preventDefault();
         destinationPreviewRequest.current += 1;
+        clearActiveHuntId();
         setBusy(true);
         setNotice("");
 
@@ -424,9 +545,12 @@ function App() {
             setGameType(selectedTheme);
             setActiveIndex(0);
             setVisited([]);
+            setScore(0);
+            setSavedClueLevel(0);
             setRouteCoordinates(route?.coordinates || null);
             setDestinationPosition(destination);
             setPhase("hunt");
+            saveActiveHuntId(hunt.id);
         } catch (error) {
             setNotice(error.error || error.message || "Unable to start a hunt right now.");
         } finally {
@@ -436,11 +560,26 @@ function App() {
 
     const completeStop = (allowGpsFallback = false) => {
         if (!activeLocation || (!isNear && !allowGpsFallback)) return;
-        setVisited((current) =>
-            current.includes(activeIndex) ? current : [...current, activeIndex]
-        );
+        if (visited.includes(activeIndex)) return;
+
+        const nextVisited = [...visited, activeIndex];
+        const nextScore = nextVisited.length * 100;
+        const finished = nextVisited.length === locations.length;
+        setVisited(nextVisited);
+        setScore(nextScore);
+        setSavedClueLevel(0);
         if (activeIndex < locations.length - 1) {
-            setActiveIndex((index) => index + 1);
+            setActiveIndex(activeIndex + 1);
+        }
+
+        if (finished) clearActiveHuntId();
+        if (huntId != null) {
+            void saveProgress(huntId, {
+                discovered_stop_id: activeLocation.id,
+                score: nextScore,
+                unlocked_clue_level: 1,
+                ...(finished ? { is_complete: true } : {}),
+            });
         }
     };
 
@@ -453,7 +592,10 @@ function App() {
         destinationPreviewRequest.current += 1;
         setPhase("setup");
         setLocations([]);
+        clearActiveHuntId();
         setVisited([]);
+        setScore(0);
+        setSavedClueLevel(0);
         setActiveIndex(0);
         setHuntId(null);
         setRouteCoordinates(null);
@@ -610,8 +752,8 @@ function App() {
                                 </div>
 
                                 {notice && <p className="notice" role="alert">{notice}</p>}
-                                <button className="primary-button" type="submit" disabled={busy}>
-                                    {busy ? "Creating hunt…" : "Start Hunt"} <span aria-hidden="true">→</span>
+                                <button className="primary-button" type="submit" disabled={busy || restoring}>
+                                    {restoring ? "Restoring hunt…" : busy ? "Creating hunt…" : "Start Hunt"} <span aria-hidden="true">→</span>
                                 </button>
                             </form>
                         </div>
