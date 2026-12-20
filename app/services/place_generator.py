@@ -1849,8 +1849,11 @@ def _groq_curate(theme, neighborhood, candidates, count, route_mode, require_evi
         "Below are real places that are already located and verified to be inside the play "
         f"area. {route_text}Choose up to {count} places that have a DOCUMENTED connection to "
         "the theme and that you are confident physically stand today and are open to the "
-        "public or visible from the street. Accuracy matters more than filling the list: "
-        "choose fewer, or none, rather than guess. Never choose a place that has been "
+        "public or visible from the street. Use your own knowledge, including histories "
+        "documented by the communities themselves, to judge which places connect to the "
+        "theme; a place whose facts say 'none' may still be a genuine match. Accuracy "
+        "matters more than filling the list, so do not choose places you cannot connect to "
+        "the theme. Never choose a place that has been "
         "demolished, closed, or replaced (for example a vanished club or a built-over "
         "garden), and never choose a place whose link to the theme is merely that it is "
         "in the same neighborhood. Among equally good matches prefer the nearer ones. "
@@ -1903,7 +1906,11 @@ def _groq_curate(theme, neighborhood, candidates, count, route_mode, require_evi
                 response_format={"type": "json_object"},
                 extra_body={"reasoning_effort": "low"},
             )
-            stops = _extract_stop_list(json.loads(completion.choices[0].message.content))
+            content = completion.choices[0].message.content
+            stats[f"{model.split('/')[-1]}"] = (
+                f"{completion.choices[0].finish_reason}/{len(content or '')}"
+            )
+            stops = _extract_stop_list(json.loads(content))
         except Exception as error:
             last_error = error
             LOGGER.warning("Groq curation with %s failed: %s", model, error)
