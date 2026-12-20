@@ -940,7 +940,7 @@ class PlaceGeneratorTests(unittest.TestCase):
                  "tags": {"amenity": "bar", "addr:street": "Avenue A"}}
         stop = _finish_place(place, origin=(40.7300, -73.9795))
 
-        self.assertEqual(stop["clues"][0], "A bar along your walk.")
+        self.assertEqual(stop["clues"][0], "A bar.")
         self.assertIn("to the north, on Avenue A.", stop["clues"][2])
         self.assertEqual(stop["description"], "")
 

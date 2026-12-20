@@ -2,6 +2,7 @@ import logging
 import math
 import os
 import re
+import time
 import json
 from difflib import SequenceMatcher
 
@@ -1964,10 +1965,15 @@ def _groq_write_clues(places, theme=""):
     )
 
     def ask(model):
-        try:
-            payload = _groq_json(client, model, prompt)
-        except Exception as error:
-            LOGGER.warning("Groq clue writing with %s failed: %s", model, error)
+        payload = None
+        for attempt in range(2):
+            try:
+                payload = _groq_json(client, model, prompt)
+                break
+            except Exception as error:
+                LOGGER.warning("Groq clue writing with %s failed: %s", model, error)
+                time.sleep(2.5)  # most failures here are rate limits from the previous call
+        if payload is None:
             return {}
         result = {}
         for item in (payload.get("clues") if isinstance(payload, dict) else None) or []:
@@ -2081,6 +2087,8 @@ def _finish_place(place, written=None, origin=None):
         _hide_address(_sanitize_groq_clue((written or {}).get(key), name), place)
         for key in ("clue_1", "clue_2")
     ] if written else []
+    if any(text.count("a nearby street") >= 2 for text in ai_clues):
+        ai_clues = []
     if len(ai_clues) == 2 and all(ai_clues):
         clues = ai_clues
     elif facts:
@@ -2096,10 +2104,8 @@ def _finish_place(place, written=None, origin=None):
         kind = _type_phrase(place)
         lgbtq = (place.get("tags") or {}).get("lgbtq") in ("primary", "only", "yes")
         clues = [
-            f"{kind} along your walk"
-            + (", mapped by the community as LGBTQ-focused" if lgbtq else "")
-            + ".",
-            f"Look for the entrance of {kind[0].lower() + kind[1:]} as you walk.",
+            kind + (", mapped by the community as LGBTQ-focused" if lgbtq else "") + ".",
+            "Use the search zone on the map to narrow down where to look.",
         ]
     if place.get("theme_note") and not (len(ai_clues) == 2 and all(ai_clues)):
         note = _sanitize_groq_clue(f"Sourced link to the theme: {place['theme_note']}", name)
