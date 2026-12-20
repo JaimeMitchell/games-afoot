@@ -92,7 +92,7 @@ a { color: inherit; text-decoration: none; }
 }
 
 .about-link, .eyebrow, .field-label, .gps-link, .range-ends,
-.card-kicker, .summary-tag, .map-badge, .map-legend, .score-card > span {
+.card-kicker, .summary-tag, .map-legend, .score-card > span {
     font-family: var(--mono);
     font-size: 9px;
     letter-spacing: .11em;
@@ -240,14 +240,13 @@ select {
 .map-panel { position: absolute; inset: 0; overflow: hidden; background: var(--map-wash); }
 .map-panel .leaflet-container { height: 100%; min-height: 0; width: 100%; z-index: 0; background: var(--map-wash); }
 .leaflet-top.leaflet-left { left: auto; right: 0; }
-.leaflet-top.leaflet-left .leaflet-control { margin-left: 0; margin-right: 14px; margin-top: 134px; }
+.leaflet-top.leaflet-left .leaflet-control { margin-left: 0; margin-right: 14px; margin-top: 84px; }
 .leaflet-control-zoom a,
 .leaflet-control-attribution {
     border-color: var(--ink) !important;
     background: var(--paper) !important;
     color: var(--ink) !important;
 }
-.map-badge { border-radius: 9999px; position: absolute; z-index: 500; top: 84px; right: 14px; background: var(--paper); box-shadow: var(--shadow-float); padding: 11px 13px; color: var(--ink); font-size: 10px; font-weight: 700; }
 .locate-button {
     position: absolute;
     right: 14px;
@@ -507,8 +506,7 @@ select {
     .stop-row select { width: 118px; }
     .locate-button { right: 10px; bottom: 56px; width: 44px; height: 44px; }
     .locate-button img { width: 32px; height: 32px; }
-    .map-badge { top: 70px; right: 10px; }
-    .leaflet-top.leaflet-left .leaflet-control { margin-right: 10px; margin-top: 116px; }
+    .leaflet-top.leaflet-left .leaflet-control { margin-right: 10px; margin-top: 70px; }
     .map-legend { right: 10px; bottom: 34px; gap: 9px; padding: 8px; }
     .hunt-summary { flex-wrap: wrap; margin-bottom: 20px; }
 }

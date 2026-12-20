@@ -884,7 +884,6 @@ function App() {
                 </aside>
 
                 <section className="map-panel" aria-label="Hunt map">
-                    <div className="map-badge">HUNT MAP</div>
                     <MapContainer center={center} zoom={14} scrollWheelZoom>
                         <TileLayer
                             attribution='&copy; <a href="https://www.openstreetmap.org/copyright">OpenStreetMap</a>'
