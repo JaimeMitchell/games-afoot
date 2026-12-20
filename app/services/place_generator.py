@@ -16,6 +16,7 @@ GROQ_MODELS = ("llama-3.3-70b-versatile", "llama-3.1-8b-instant")
 OVERPASS_URL = "https://overpass-api.de/api/interpreter"
 WIKIPEDIA_API_URL = "https://en.wikipedia.org/w/api.php"
 ROUTE_CORRIDOR_METERS = 500
+MIN_STOP_SEPARATION_METERS = 50
 CUSTOM_THEME_FILTERS = [
     '["historic"]',
     '["memorial"]',
@@ -321,8 +322,24 @@ def find_landmarks(
         }
 
     sort_key = "route_progress" if route_coordinates else "distance"
-    landmarks = sorted(found.values(), key=lambda place: place[sort_key])
+    landmarks = _dedupe_nearby(
+        sorted(found.values(), key=lambda place: place[sort_key])
+    )
     return _spread_landmarks(landmarks, count)
+
+
+def _dedupe_nearby(places, min_meters=MIN_STOP_SEPARATION_METERS):
+    """Keep the first place of any group sitting within min_meters of each other."""
+    kept = []
+    for place in places:
+        position = (float(place["latitude"]), float(place["longitude"]))
+        if all(
+            _distance_meters(position, (float(other["latitude"]), float(other["longitude"])))
+            > min_meters
+            for other in kept
+        ):
+            kept.append(place)
+    return kept
 
 
 def _spread_landmarks(landmarks, count):
@@ -1126,6 +1143,12 @@ def generate_groq_places(
         if not verified:
             continue
         position, _ = verified
+        if any(
+            _distance_meters(position, (float(done["latitude"]), float(done["longitude"])))
+            <= MIN_STOP_SEPARATION_METERS
+            for done in generated
+        ):
+            continue
         if route_coordinates:
             corridor_distance, _ = _route_metrics(position, route_coordinates)
             if corridor_distance > ROUTE_CORRIDOR_METERS:
@@ -1166,7 +1189,7 @@ def generate_groq_places(
     return generated
 
 
-def generate_places(
+def _generate_places(
     latitude,
     longitude,
     distance_miles,
@@ -1217,6 +1240,7 @@ def generate_places(
             str(game_type),
             route_coordinates=route_coordinates,
         )
+        themed_places = _dedupe_nearby(themed_places)
         if themed_places:
             if osm_places:
                 osm_positions = [
@@ -1275,6 +1299,7 @@ def generate_places(
             landmarks.append(place)
             names.add(normalized_name)
 
+    landmarks = _dedupe_nearby(landmarks)
     if route_coordinates:
         landmarks = [
             place
@@ -1306,6 +1331,25 @@ def generate_places(
         )
         for place in landmarks[:count]
     ]
+
+
+def generate_places(
+    latitude,
+    longitude,
+    distance_miles,
+    count,
+    game_type,
+    route_coordinates=None,
+):
+    places = _generate_places(
+        latitude,
+        longitude,
+        distance_miles,
+        count,
+        game_type,
+        route_coordinates=route_coordinates,
+    )
+    return _dedupe_nearby(places)
 
 
 def geocode_address(address):

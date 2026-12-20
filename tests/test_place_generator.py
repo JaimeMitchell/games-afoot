@@ -595,6 +595,50 @@ class PlaceGeneratorTests(unittest.TestCase):
 
         self.assertEqual(GROQ_BASE_URL, "https://api.groq.com/openai/v1")
 
+    def test_stops_within_50_meters_are_deduplicated(self):
+        places = [
+            {"name": "Stonewall riots", "latitude": 40.7338, "longitude": -74.0021,
+             "tags": {}, "distance": 100, "summary": "A history page."},
+            {"name": "Stonewall Inn", "latitude": 40.73388889, "longitude": -74.00222222,
+             "tags": {}, "distance": 110, "summary": "A bar."},
+            {"name": "Cubbyhole", "latitude": 40.73769444, "longitude": -74.00377778,
+             "tags": {}, "distance": 500, "summary": "A bar."},
+        ]
+        with patch(
+            "app.services.place_generator.find_landmarks", return_value=places
+        ), patch(
+            "app.services.place_generator.find_wikipedia_places", return_value=[]
+        ):
+            result = generate_places(40.7299, -73.9765, 4, 3, "Hidden history")
+
+        self.assertEqual(
+            [place["name"] for place in result], ["Stonewall riots", "Cubbyhole"]
+        )
+
+    def test_location_clues_column_uses_postgres_string_array(self):
+        from sqlalchemy.dialects import postgresql
+        from sqlalchemy.schema import CreateTable
+        from app.models.location import Location
+
+        ddl = str(CreateTable(Location.__table__).compile(dialect=postgresql.dialect()))
+        self.assertIn("clues VARCHAR[]", ddl)
+
+    def test_location_clues_round_trip_as_plain_list(self):
+        from app import create_app
+        from app.db import db
+        from app.models.hunt import Hunt
+        from app.models.location import Location
+
+        app = create_app({"SQLALCHEMY_DATABASE_URI": "sqlite:///:memory:", "TESTING": True})
+        with app.app_context():
+            db.create_all()
+            hunt = Hunt(start_latitude="1", start_longitude="2", distance="1",
+                        num_sites="1", game_type="x")
+            db.session.add(Location(name="a", latitude="1", longitude="2",
+                                    description="d", clues=["one", "two"], hunt=hunt))
+            db.session.commit()
+            self.assertEqual(Location.query.first().clues, ["one", "two"])
+
 
 if __name__ == "__main__":
     unittest.main()
