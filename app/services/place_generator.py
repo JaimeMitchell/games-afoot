@@ -14,7 +14,10 @@ NOMINATIM_URL = "https://nominatim.openstreetmap.org"
 GROQ_BASE_URL = "https://api.groq.com/openai/v1"
 GROQ_MODELS = ("openai/gpt-oss-120b", "openai/gpt-oss-20b")
 OVERPASS_URL = "https://overpass-api.de/api/interpreter"
-OVERPASS_FALLBACK_URL = "https://overpass.kumi.systems/api/interpreter"
+OVERPASS_FALLBACK_URLS = (
+    "https://overpass.openstreetmap.fr/api/interpreter",
+    "https://overpass.kumi.systems/api/interpreter",
+)
 WIKIPEDIA_API_URL = "https://en.wikipedia.org/w/api.php"
 ROUTE_CORRIDOR_METERS = 400
 MIN_STOP_SEPARATION_METERS = 50
@@ -29,7 +32,7 @@ GROQ_EXTRA_CANDIDATES = 4
 # Stops must never lie beyond the chosen distance (or route corridor).
 MAX_VERIFIED_RADIUS_RATIO = 1
 MAX_UNVERIFIED_RADIUS_RATIO = 1
-MAX_CURATION_CANDIDATES = 45
+MAX_CURATION_CANDIDATES = 160
 CUSTOM_THEME_FILTERS = [
     '["historic"]',
     '["memorial"]',
@@ -37,7 +40,11 @@ CUSTOM_THEME_FILTERS = [
     '["amenity"="museum"]',
     '["tourism"="attraction"]',
     '["tourism"="artwork"]',
+    '["lgbtq"]',
     '["amenity"="bar"]',
+    '["amenity"="nightclub"]',
+    '["amenity"="theatre"]',
+    '["amenity"="arts_centre"]',
     '["amenity"="community_centre"]',
 ]
 
@@ -254,6 +261,38 @@ def find_landmarks(
     return _spread_landmarks(landmarks, count)
 
 
+def _post_overpass(query):
+    error = None
+    # The main public Overpass server regularly returns 502/429, so try a mirror too.
+    for url in (OVERPASS_URL, *OVERPASS_FALLBACK_URLS):
+        try:
+            response = requests.post(
+                url,
+                data={"data": query},
+                headers={"User-Agent": USER_AGENT},
+                timeout=(3, 12),
+            )
+            response.raise_for_status()
+            return response.json()
+        except (requests.RequestException, ValueError) as caught:
+            error = caught
+            LOGGER.warning("OpenStreetMap Overpass search via %s failed: %s", url, caught)
+    raise PlaceServiceError(
+        "The public map search is temporarily unavailable. Please try again."
+    ) from error
+
+
+# OpenStreetMap marks closed or demolished places with lifecycle prefixes.
+LIFECYCLE_PREFIXES = ("disused", "abandoned", "demolished", "razed", "removed", "was", "destroyed")
+
+
+def _is_defunct_element(tags):
+    return any(
+        key.split(":", 1)[0] in LIFECYCLE_PREFIXES and ":" in key
+        for key in tags
+    ) or tags.get("disused") == "yes" or tags.get("abandoned") == "yes"
+
+
 def _overpass_places(
     latitude,
     longitude,
@@ -279,27 +318,7 @@ def _overpass_places(
         query = _overpass_query(
             latitude, longitude, radius_meters, game_type, filters=filters
         )
-    payload = None
-    error = None
-    # The main public Overpass server regularly returns 502/429, so try a mirror too.
-    for url in (OVERPASS_URL, OVERPASS_FALLBACK_URL):
-        try:
-            response = requests.post(
-                url,
-                data={"data": query},
-                headers={"User-Agent": USER_AGENT},
-                timeout=(3, 12),
-            )
-            response.raise_for_status()
-            payload = response.json()
-            break
-        except (requests.RequestException, ValueError) as caught:
-            error = caught
-            LOGGER.warning("OpenStreetMap Overpass search via %s failed: %s", url, caught)
-    if payload is None:
-        raise PlaceServiceError(
-            "The public map search is temporarily unavailable. Please try again."
-        ) from error
+    payload = _post_overpass(query)
 
     if payload.get("remark"):
         LOGGER.error("Overpass returned an error: %s", payload["remark"])
@@ -312,7 +331,7 @@ def _overpass_places(
     for element in payload.get("elements", []):
         tags = element.get("tags", {})
         name = (tags.get("name") or tags.get("official_name") or "").strip()
-        if tags.get("access") in {"private", "no"}:
+        if tags.get("access") in {"private", "no"} or _is_defunct_element(tags):
             continue
         position = _element_position(element)
         if not name or not position:
@@ -672,6 +691,84 @@ def _is_non_landmark_page(name, description):
     } or any(marker in description for marker in broad_descriptions)
 
 
+DEFUNCT_PATTERNS = re.compile(
+    r"\b(?:was|were)\s+(?:an?|the)\b"
+    r"|\b(?:demolished|razed|torn down|destroyed|burned down|defunct|no longer|"
+    r"ceased|closed (?:in|on|its|down|permanently)|shut down|shuttered|bulldozed)\b",
+    re.IGNORECASE,
+)
+
+
+def _looks_defunct(place):
+    """Wikipedia describes vanished places in the past tense; skip those."""
+    lead = " ".join(
+        _sentence_fragments((place.get("summary") or "")[:600])[:2]
+    )
+    return bool(DEFUNCT_PATTERNS.search(lead))
+
+
+NAME_STOP_WORDS = {"the", "of", "and", "at", "in", "on"}
+
+
+def _name_tokens(value):
+    value = re.sub(r"\s*\([^)]*\)", "", value)
+    return [
+        word for word in _normalized_title(value).split()
+        if word not in NAME_STOP_WORDS
+    ]
+
+
+def _names_match(first, second):
+    one, two = _name_tokens(first), _name_tokens(second)
+    if not one or not two:
+        return False
+    joined_one, joined_two = " ".join(one), " ".join(two)
+    if joined_one == joined_two:
+        return True
+    shorter, longer = sorted((joined_one, joined_two), key=len)
+    if len(shorter) >= 6 and shorter in longer:
+        return True
+    overlap = len(set(one) & set(two)) / max(len(set(one)), len(set(two)))
+    return overlap >= 0.67 or SequenceMatcher(None, joined_one, joined_two).ratio() >= 0.85
+
+
+def _confirm_standing_in_osm(places):
+    """Keep only places that currently exist as a named feature on the map at that spot."""
+    if not places:
+        return []
+    clauses = "\n".join(
+        f'  nwr(around:100,{place["latitude"]},{place["longitude"]})["name"];'
+        for place in places
+    )
+    try:
+        payload = _post_overpass(
+            f"[out:json][timeout:10];\n(\n{clauses}\n);\nout center tags;"
+        )
+    except PlaceServiceError as error:
+        LOGGER.warning("Could not confirm places on the map; dropping them: %s", error)
+        return []
+
+    elements = []
+    for element in payload.get("elements", []):
+        tags = element.get("tags", {})
+        position = _element_position(element)
+        if position is None or _is_defunct_element(tags):
+            continue
+        names = [tags.get(key) for key in ("name", "official_name", "alt_name", "short_name")]
+        elements.append((position, [name for name in names if name]))
+
+    confirmed = []
+    for place in places:
+        position = (float(place["latitude"]), float(place["longitude"]))
+        if any(
+            _distance_meters(position, element_position) <= 150
+            and any(_names_match(place["name"], name) for name in names)
+            for element_position, names in elements
+        ):
+            confirmed.append(place)
+    return confirmed
+
+
 def _wikipedia_summary_for(place, wikipedia_places):
     target = _normalized_title(place["name"])
     matches = [
@@ -987,8 +1084,12 @@ def _groq_candidate_payload(theme, neighborhood, destination, count, origin=None
             f"that match the theme: {theme}. Every place must be a different physical "
             f"building or site, including lesser-known places and not only the most "
             f"famous ones.{origin_text}{destination_text} "
+            "Only include places that physically stand today and are visible or open to the "
+            "public; never include demolished, closed, or replaced places, and never include "
+            "a place whose only link to the theme is its neighborhood. "
             "For every place, provide a name, a best-effort street address, "
-            "latitude and longitude, a three-part clues object, and post_discovery_story. "
+            "latitude and longitude, stands_today (true only if you are confident it exists "
+            "today), a three-part clues object, and post_discovery_story. "
             "Clue 1 must be a historical/cultural story with zero landmark names, "
             "nicknames, or street addresses. Clue 2 must be a physical or architectural "
             "detail visible from the street, with zero landmark names or street addresses. "
@@ -996,7 +1097,7 @@ def _groq_candidate_payload(theme, neighborhood, destination, count, origin=None
             "hint without naming the building. The stops array must contain exactly "
             f"{count} objects, never fewer. Return only a JSON object shaped as "
             '{"stops":[{"name":"...", "address":"...", "latitude":..., "longitude":..., '
-            '"clues":{"clue_1":"...", "clue_2":"...", "clue_3":"..."}, '
+            '"stands_today":true, "clues":{"clue_1":"...", "clue_2":"...", "clue_3":"..."}, '
             '"post_discovery_story":"..."}]}'
         )
     }
@@ -1281,9 +1382,10 @@ def _groq_memory_places(
                 nominatim_failures += 1
                 nominatim_error = error
                 LOGGER.warning("Nominatim verification failed for %s: %s", name, error)
-        # Groq's own coordinates are the backup when Nominatim cannot confirm a place.
-        position = position or hint
-        if position is None:
+        # A place the map cannot confirm may be misplaced or gone, so it is dropped.
+        if position is None or not verified:
+            continue
+        if not _is_true(stop.get("stands_today")):
             continue
 
         parsed = _parse_groq_clues(stop, name)
@@ -1402,6 +1504,20 @@ def _gather_real_candidates(
         ]
         results = [future.result() for future in futures]
 
+    for place in results[0]:
+        place["themed"] = True
+    # Wikipedia also covers vanished places, so only keep ones OpenStreetMap shows today.
+    for index in (0, 2):
+        wiki_places = [place for place in results[index] if not _looks_defunct(place)]
+        in_area = [
+            place for place in wiki_places
+            if _place_fit(
+                (float(place["latitude"]), float(place["longitude"])),
+                (latitude, longitude), radius_meters, route_coordinates,
+            ) is not None
+        ][:30]
+        results[index] = _confirm_standing_in_osm(in_area)
+
     origin = (latitude, longitude)
     candidates = []
     seen_names = set()
@@ -1431,13 +1547,34 @@ def _gather_real_candidates(
 
 def _candidate_kind(place):
     tags = place.get("tags") or {}
+    kind = (place.get("description") or "place")[:60]
     for field in ("historic", "tourism", "amenity", "leisure", "memorial", "artwork_type", "building"):
         if tags.get(field) and tags[field] != "yes":
-            return f"{field}={tags[field]}"
-    return (place.get("description") or "place")[:60]
+            kind = f"{field}={tags[field]}"
+            break
+    if tags.get("lgbtq"):
+        kind += f", map tag lgbtq={tags['lgbtq']}"
+    return kind
 
 
-def _groq_curate(theme, neighborhood, candidates, count, route_mode):
+def _is_true(value):
+    return value is True or str(value).strip().casefold() == "true"
+
+
+def _curation_order(candidates, route_mode):
+    """Theme-matched and notable places first, so nearby noise cannot crowd them out."""
+    def rank(place):
+        tags = place.get("tags") or {}
+        notable = (
+            place.get("themed") or tags.get("lgbtq") or tags.get("wikidata")
+            or tags.get("wikipedia") or place.get("summary")
+        )
+        return (0 if notable else 1, place["route_progress"] if route_mode else place["distance"])
+
+    return sorted(candidates, key=rank)
+
+
+def _groq_curate(theme, neighborhood, candidates, count, route_mode, require_evidence=True):
     """Let the AI choose and describe the best-fitting places from a list of real ones."""
     client = _groq_client()
     if client is None:
@@ -1446,7 +1583,9 @@ def _groq_curate(theme, neighborhood, candidates, count, route_mode):
         )
     lines = []
     for index, place in enumerate(candidates):
-        summary = re.sub(r"\s+", " ", place.get("summary") or "").strip()[:220]
+        summary = re.sub(
+            r"\s+", " ", place.get("summary") or (place.get("tags") or {}).get("description") or ""
+        ).strip()[:300]
         where = (
             f"{round(place['route_distance'])} m off the route"
             if route_mode
@@ -1454,24 +1593,31 @@ def _groq_curate(theme, neighborhood, candidates, count, route_mode):
         )
         lines.append(f"{index}. {place['name']} | {_candidate_kind(place)} | {where} | {summary}")
     route_text = (
-        "The player is walking a route; the places are in walking order and all lie on it. "
+        "The player is walking a route and all places lie on it. "
         if route_mode else
-        "The places are listed nearest first; all lie within the walking area. "
+        "All places lie within the walking area. "
     )
     prompt = (
         f"You are curating a walking scavenger hunt in {neighborhood} on the theme: {theme}. "
         "Below are real places that are already located and verified to be inside the play "
-        f"area. {route_text}Choose exactly {count} that best match the theme (fewer only if "
-        "fewer exist). Strongly prefer places with a genuine connection to the theme, and "
-        "among equally good matches prefer the nearer or earlier ones. Skip places unrelated "
-        "to the theme unless too few remain. Use only the ids given; never invent places. "
+        f"area. {route_text}Choose up to {count} places that have a DOCUMENTED connection to "
+        "the theme and that you are confident physically stand today and are open to the "
+        "public or visible from the street. Accuracy matters more than filling the list: "
+        "choose fewer, or none, rather than guess. Never choose a place that has been "
+        "demolished, closed, or replaced (for example a vanished club or a built-over "
+        "garden), and never choose a place whose link to the theme is merely that it is "
+        "in the same neighborhood. Among equally good matches prefer the nearer ones. "
+        "Use only the ids given; never invent places. For every chosen place also return "
+        '"stands_today" (true only if you are confident it exists today) and '
+        '"theme_evidence" (one factual sentence stating its documented link to the theme). '
         "For each chosen place write clue_1 (a historical or cultural story containing no "
         "landmark names, nicknames, or street addresses), clue_2 (a physical or architectural "
         "detail visible from the street, no names or addresses), clue_3 (a neighborhood "
         "compass using cross-streets or directions without naming the place), and "
         "post_discovery_story. Base every statement on the listed details or widely "
         "documented facts. Return only JSON shaped as "
-        '{"stops":[{"id":0,"clues":{"clue_1":"...","clue_2":"...","clue_3":"..."},'
+        '{"stops":[{"id":0,"stands_today":true,"theme_evidence":"...",'
+        '"clues":{"clue_1":"...","clue_2":"...","clue_3":"..."},'
         '"post_discovery_story":"..."}]}.\n\nPlaces:\n' + "\n".join(lines)
     )
     last_error = None
@@ -1506,11 +1652,15 @@ def _groq_curate(theme, neighborhood, candidates, count, route_mode):
                 continue
             if index in seen or not 0 <= index < len(candidates):
                 continue
+            if not _is_true(stop.get("stands_today")):
+                continue
+            if require_evidence and not str(stop.get("theme_evidence") or "").strip():
+                continue
             seen.add(index)
             chosen.append((candidates[index], stop))
         if chosen:
             return chosen
-        last_error = ValueError("Groq did not choose any of the provided places")
+        return []
     raise PlaceServiceError(f"The AI place search failed: {str(last_error)[:240]}")
 
 
@@ -1542,6 +1692,7 @@ def generate_groq_places(
     route_mode = bool(route_coordinates)
     order_key = "route_progress" if route_mode else "distance"
     minimum = min(count, 3)
+    preset_theme = str(theme).strip().casefold() in THEME_FILTERS
 
     candidates = _gather_real_candidates(
         latitude, longitude, radius_meters, count, theme, route_coordinates
@@ -1551,17 +1702,22 @@ def generate_groq_places(
         neighborhood = reverse_geocode_neighborhood(latitude, longitude) or "the area around the starting point"
         try:
             chosen = _groq_curate(
-                theme, neighborhood, candidates[:MAX_CURATION_CANDIDATES], count, route_mode
+                theme, neighborhood,
+                _curation_order(candidates, route_mode)[:MAX_CURATION_CANDIDATES],
+                count, route_mode, require_evidence=not preset_theme,
             )
         except PlaceServiceError as error:
             LOGGER.warning("Using unthemed clues because AI curation failed: %s", error)
             chosen = []
         selected = [(place, stop) for place, stop in chosen[:count]]
         used = {id(place) for place, _stop in selected}
-        # Fill any gap with the nearest remaining real places.
+        # Fill gaps with the nearest remaining real places, but for custom themes only
+        # places whose own Wikipedia text matched the theme.
         for place in candidates:
             if len(selected) >= count:
                 break
+            if not preset_theme and not place.get("themed"):
+                continue
             if id(place) not in used:
                 selected.append((place, None))
                 used.add(id(place))

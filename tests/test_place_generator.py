@@ -12,6 +12,10 @@ from app.services.place_generator import (
 )
 
 
+def _confirm_at_hint(name, region, viewbox, latitude_hint=None, longitude_hint=None):
+    return (latitude_hint, longitude_hint)
+
+
 class PlaceGeneratorTests(unittest.TestCase):
     def test_progressive_clues_mask_the_name_until_the_final_clue(self):
         place = {
@@ -644,11 +648,12 @@ class PlaceGeneratorTests(unittest.TestCase):
                     "clue_3": "Near the corner.",
                 },
                 "post_discovery_story": "It was founded long ago.",
+                "stands_today": True,
             }
             for index in range(8)
         ]
 
-    def test_groq_coordinates_back_up_failed_nominatim_verification(self):
+    def test_groq_places_the_map_confirms_fill_the_hunt(self):
         with patch.dict("os.environ", {"GROQ_API_KEY": "test-key"}), patch(
             "app.services.place_generator.reverse_geocode_neighborhood",
             return_value="East Village, New York",
@@ -656,7 +661,7 @@ class PlaceGeneratorTests(unittest.TestCase):
             "app.services.place_generator._groq_stops",
             return_value=self._groq_stops_payload(),
         ), patch(
-            "app.services.place_generator._nominatim_verify", return_value=None
+            "app.services.place_generator._nominatim_verify", side_effect=_confirm_at_hint
         ), patch(
             "app.services.place_generator._gather_real_candidates", return_value=[]
         ):
@@ -674,7 +679,7 @@ class PlaceGeneratorTests(unittest.TestCase):
         ), patch(
             "app.services.place_generator._groq_stops", return_value=stops
         ), patch(
-            "app.services.place_generator._nominatim_verify", return_value=None
+            "app.services.place_generator._nominatim_verify", side_effect=_confirm_at_hint
         ), patch(
             "app.services.place_generator._gather_real_candidates", return_value=[]
         ):
@@ -707,7 +712,7 @@ class PlaceGeneratorTests(unittest.TestCase):
         ), patch(
             "app.services.place_generator._groq_stops", return_value=stops
         ), patch(
-            "app.services.place_generator._nominatim_verify", return_value=None
+            "app.services.place_generator._nominatim_verify", side_effect=_confirm_at_hint
         ), patch(
             "app.services.place_generator._gather_real_candidates", return_value=[]
         ):
@@ -750,7 +755,7 @@ class PlaceGeneratorTests(unittest.TestCase):
         ), patch(
             "app.services.place_generator._groq_stops", return_value=stops
         ), patch(
-            "app.services.place_generator._nominatim_verify", return_value=None
+            "app.services.place_generator._nominatim_verify", side_effect=_confirm_at_hint
         ), patch(
             "app.services.place_generator._gather_real_candidates", return_value=[]
         ):
@@ -846,6 +851,87 @@ class PlaceGeneratorTests(unittest.TestCase):
             result = generate_places(40.7335, -73.9795, 1, 3, "Hidden history")
 
         self.assertEqual([place["name"] for place in result], ["Real 0", "Real 1", "Real 2"])
+
+
+    def test_name_matching_tolerates_wikipedia_and_map_naming_differences(self):
+        from app.services.place_generator import _names_match
+
+        self.assertTrue(_names_match("St. Brigid Roman Catholic Church (Manhattan)", "St. Brigid Roman Catholic Church"))
+        self.assertTrue(_names_match("The Pyramid Club", "Pyramid Club"))
+        self.assertFalse(_names_match("Chico Mendez Mural Garden", "Apartment 5"))
+
+    def test_past_tense_wikipedia_leads_are_treated_as_vanished(self):
+        from app.services.place_generator import _looks_defunct
+
+        self.assertTrue(_looks_defunct({"summary": "Club 57 was a nightclub in New York City."}))
+        self.assertTrue(_looks_defunct({"summary": "The garden was demolished in 1997."}))
+        self.assertFalse(_looks_defunct({"summary": "Tompkins Square Park is a public park in Manhattan."}))
+
+    def test_places_missing_from_the_map_are_dropped(self):
+        from app.services.place_generator import _confirm_standing_in_osm
+
+        standing = self._real_place("Tompkins Square Park", 40.7265)
+        gone = self._real_place("Chico Mendez Mural Garden", 40.7280)
+        payload = {"elements": [
+            {"lat": 40.7265, "lon": -73.9795, "tags": {"name": "Tompkins Square Park"}},
+            {"lat": 40.7280, "lon": -73.9795, "tags": {"name": "Apartment Building"}},
+            {"lat": 40.7280, "lon": -73.9795, "tags": {"name": "Chico Mendez Mural Garden",
+                                                         "disused:leisure": "garden"}},
+        ]}
+        with patch("app.services.place_generator._post_overpass", return_value=payload):
+            result = _confirm_standing_in_osm([standing, gone])
+
+        self.assertEqual([place["name"] for place in result], ["Tompkins Square Park"])
+
+    def test_unconfirmable_wikipedia_places_are_dropped_when_the_map_is_down(self):
+        from app.services.place_generator import _confirm_standing_in_osm
+
+        with patch(
+            "app.services.place_generator._post_overpass",
+            side_effect=PlaceServiceError("down"),
+        ):
+            self.assertEqual(_confirm_standing_in_osm([self._real_place("Anywhere", 40.7)]), [])
+
+    def test_groq_curation_rejects_places_not_standing_or_without_theme_evidence(self):
+        import json
+        from app.services.place_generator import _groq_curate
+
+        candidates = [
+            {**self._real_place(name, 40.7335), "distance": 100, "route_distance": None,
+             "route_progress": None}
+            for name in ("Gone Club", "No Evidence", "Good Place")
+        ]
+        stops = [
+            {"id": 0, "stands_today": False, "theme_evidence": "Was a famous club.", "clues": {}},
+            {"id": 1, "stands_today": True, "theme_evidence": "", "clues": {}},
+            {"id": 2, "stands_today": True, "theme_evidence": "Hosted the first march.", "clues": {}},
+        ]
+        completion = Mock()
+        completion.choices = [Mock(message=Mock(content=json.dumps({"stops": stops})))]
+        client = Mock()
+        client.chat.completions.create.return_value = completion
+        with patch("app.services.place_generator._groq_client", return_value=client):
+            chosen = _groq_curate("LGBTQI", "East Village", candidates, 3, False)
+
+        self.assertEqual([place["name"] for place, _stop in chosen], ["Good Place"])
+
+    def test_custom_themes_are_not_filled_with_unrelated_places(self):
+        candidates = [
+            {**self._real_place(f"Bar {index}", 40.7335 + index * 0.001), "distance": 100 * index,
+             "route_distance": None, "route_progress": None}
+            for index in range(5)
+        ]
+        with patch.dict("os.environ", {"GROQ_API_KEY": "test-key"}), patch(
+            "app.services.place_generator._gather_real_candidates", return_value=candidates
+        ), patch(
+            "app.services.place_generator.reverse_geocode_neighborhood", return_value="East Village"
+        ), patch(
+            "app.services.place_generator._groq_curate", return_value=[]
+        ), patch(
+            "app.services.place_generator._groq_memory_places", return_value=[]
+        ):
+            with self.assertRaisesRegex(PlaceServiceError, "Only 0 matching places"):
+                generate_places(40.7335, -73.9795, 1, 4, "LGBTQI Landmarks")
 
 
 if __name__ == "__main__":
