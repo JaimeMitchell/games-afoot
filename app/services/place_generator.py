@@ -19,6 +19,7 @@ OVERPASS_FALLBACK_URLS = (
     "https://overpass.kumi.systems/api/interpreter",
 )
 WIKIPEDIA_API_URL = "https://en.wikipedia.org/w/api.php"
+WIKIDATA_API_URL = "https://www.wikidata.org/w/api.php"
 ROUTE_CORRIDOR_METERS = 300
 # A stop beyond either end of the route must hug that end, not sit on the far side of it.
 ROUTE_END_OVERSHOOT_METERS = 100
@@ -1614,13 +1615,58 @@ def _is_true(value):
     return value is True or str(value).strip().casefold() == "true"
 
 
+def _add_wikidata_descriptions(candidates):
+    """Attach Wikidata's one-line description so the AI knows what each place actually is."""
+    from concurrent.futures import ThreadPoolExecutor
+
+    by_id = {}
+    for place in candidates:
+        wikidata_id = (place.get("tags") or {}).get("wikidata")
+        if wikidata_id and re.fullmatch(r"Q\d+", wikidata_id):
+            by_id.setdefault(wikidata_id, []).append(place)
+    ids = list(by_id)
+    if not ids:
+        return
+
+    def fetch(chunk):
+        try:
+            response = requests.get(
+                WIKIDATA_API_URL,
+                params={
+                    "action": "wbgetentities",
+                    "ids": "|".join(chunk),
+                    "props": "descriptions",
+                    "languages": "en",
+                    "format": "json",
+                },
+                headers={"User-Agent": USER_AGENT},
+                timeout=(2, 6),
+            )
+            response.raise_for_status()
+            return response.json().get("entities", {})
+        except (requests.RequestException, ValueError) as error:
+            LOGGER.warning("Wikidata descriptions unavailable: %s", error)
+            return {}
+
+    chunks = [ids[index:index + 50] for index in range(0, len(ids), 50)]
+    with ThreadPoolExecutor(max_workers=3) as executor:
+        for entities in executor.map(fetch, chunks):
+            for wikidata_id, entity in entities.items():
+                description = ((entity.get("descriptions") or {}).get("en") or {}).get("value")
+                if description:
+                    for place in by_id.get(wikidata_id, []):
+                        place["wikidata_description"] = description
+                        if not place.get("description"):
+                            place["description"] = description
+
+
 def _curation_order(candidates, route_mode):
     """Theme-matched and notable places first, so nearby noise cannot crowd them out."""
     def rank(place):
         tags = place.get("tags") or {}
         notable = (
             place.get("themed") or tags.get("lgbtq") or tags.get("wikidata")
-            or tags.get("wikipedia") or place.get("summary")
+            or tags.get("wikipedia") or place.get("summary") or place.get("description")
         )
         return (0 if notable else 1, place["route_progress"] if route_mode else place["distance"])
 
@@ -1637,9 +1683,13 @@ def _groq_curate(theme, neighborhood, candidates, count, route_mode, require_evi
         )
     lines = []
     for index, place in enumerate(candidates):
-        summary = re.sub(
-            r"\s+", " ", place.get("summary") or (place.get("tags") or {}).get("description") or ""
-        ).strip()[:300]
+        facts = [
+            place.get("wikidata_description"),
+            place.get("summary"),
+            (place.get("tags") or {}).get("description"),
+            (place.get("tags") or {}).get("inscription"),
+        ]
+        summary = re.sub(r"\s+", " ", " ".join(fact for fact in facts if fact)).strip()[:320]
         where = (
             f"{round(place['route_distance'])} m off the route"
             if route_mode
@@ -1665,7 +1715,13 @@ def _groq_curate(theme, neighborhood, candidates, count, route_mode, require_evi
         "Use only the ids given; never invent places. For every chosen place also return "
         '"stands_today" (true only if you are confident it exists today) and '
         '"theme_evidence" (one factual sentence stating its documented link to the theme). '
-        "For each chosen place write clue_1 (a historical or cultural story containing no "
+        "TRUTH RULE: every statement in the clues and story must be a fact you are certain "
+        "is true, taken from the listed details or well-documented history. Never invent "
+        "events, dates, performers, anecdotes, or quotes. If you know little about a place, "
+        "write clue_1 about what kind of place it is and why it matters to the theme, clue_2 "
+        "about what is visible from the street, and leave out anything uncertain; if you "
+        "cannot do that truthfully, do not choose the place. "
+        "For each chosen place write clue_1 (a historical or cultural fact containing no "
         "landmark names, nicknames, or street addresses), clue_2 (a physical or architectural "
         "detail visible from the street, no names or addresses), clue_3 (a neighborhood "
         "compass using cross-streets or directions without naming the place), and "
@@ -1777,10 +1833,11 @@ def generate_groq_places(
     selected = []
     if candidates:
         neighborhood = reverse_geocode_neighborhood(latitude, longitude) or "the area around the starting point"
+        candidates_for_ai = _curation_order(candidates, route_mode)[:MAX_CURATION_CANDIDATES]
+        _add_wikidata_descriptions(candidates_for_ai)
         try:
             chosen = _groq_curate(
-                theme, neighborhood,
-                _curation_order(candidates, route_mode)[:MAX_CURATION_CANDIDATES],
+                theme, neighborhood, candidates_for_ai,
                 min(count * 2, 12), route_mode, require_evidence=not preset_theme,
             )
         except PlaceServiceError as error:
@@ -1792,6 +1849,12 @@ def generate_groq_places(
         # Wikipedia text matched the theme.
         for place in candidates:
             if not preset_theme and not place.get("themed"):
+                continue
+            has_facts = (
+                place.get("summary") or place.get("description")
+                or (place.get("tags") or {}).get("historic")
+            )
+            if not has_facts:
                 continue
             if id(place) not in used:
                 ranked.append((place, None))
