@@ -142,7 +142,7 @@ class PlaceGeneratorTests(unittest.TestCase):
         )
 
         self.assertEqual([place["name"] for place in places], ["On-route memorial"])
-        self.assertIn("around:300,", post.call_args.kwargs["data"]["data"])
+        self.assertIn("around:400,", post.call_args.kwargs["data"]["data"])
 
     @patch("app.services.place_generator.requests.get")
     def test_wikipedia_geosearch_requests_nearby_page_coordinates_and_extracts(self, get):

@@ -20,7 +20,7 @@ OVERPASS_FALLBACK_URLS = (
 )
 WIKIPEDIA_API_URL = "https://en.wikipedia.org/w/api.php"
 WIKIDATA_API_URL = "https://www.wikidata.org/w/api.php"
-ROUTE_CORRIDOR_METERS = 300
+ROUTE_CORRIDOR_METERS = 400
 # A stop beyond either end of the route must hug that end, not sit on the far side of it.
 ROUTE_END_OVERSHOOT_METERS = 100
 MIN_STOP_SEPARATION_METERS = 50
@@ -1745,6 +1745,8 @@ def _groq_curate(theme, neighborhood, candidates, count, route_mode, require_evi
         '"post_discovery_story":"..."}]}.\n\nPlaces:\n' + "\n".join(lines)
     )
     last_error = None
+    chosen = []
+    seen = set()
     for model in GROQ_MODELS:
         try:
             completion = client.chat.completions.create(
@@ -1767,8 +1769,6 @@ def _groq_curate(theme, neighborhood, candidates, count, route_mode, require_evi
             last_error = error
             LOGGER.warning("Groq curation with %s failed: %s", model, error)
             continue
-        chosen = []
-        seen = set()
         for stop in stops or []:
             try:
                 index = int(stop.get("id"))
@@ -1782,9 +1782,11 @@ def _groq_curate(theme, neighborhood, candidates, count, route_mode, require_evi
                 continue
             seen.add(index)
             chosen.append((candidates[index], stop))
-        if chosen:
+        # Another model may recognise more genuine matches, so only stop once there are enough.
+        if len(chosen) >= max(1, count // 2):
             return chosen
-        return []
+    if chosen or last_error is None:
+        return chosen
     raise PlaceServiceError(f"The AI place search failed: {str(last_error)[:240]}")
 
 
@@ -1837,7 +1839,7 @@ def generate_groq_places(
     radius_meters = round(distance_miles * 1609.34)
     route_mode = bool(route_coordinates)
     order_key = "route_progress" if route_mode else "distance"
-    minimum = min(count, 3)
+    minimum = min(count, 2)
     preset_theme = str(theme).strip().casefold() in THEME_FILTERS
 
     candidates = _gather_real_candidates(
