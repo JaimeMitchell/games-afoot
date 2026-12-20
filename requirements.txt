@@ -1,0 +1,6 @@
+Flask
+Flask-Cors
+Flask-Migrate
+Flask-SQLAlchemy
+psycopg2-binary
+requests

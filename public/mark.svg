@@ -1,0 +1,16 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="839 -3 270 270"><g id="lenses">
+<g transform="translate(924 115)">
+<path d="M-27 40L-61 79" stroke="#132F4B" stroke-width="18" stroke-linecap="round"/>
+<path d="M-35 49L-61 79" stroke="#132F4B" stroke-width="24" stroke-linecap="round"/>
+<path d="M-40 51L-61 72" stroke="#98C6D1" stroke-width="3" stroke-linecap="round"/>
+<circle r="53" fill="#132F4B"/><circle r="36" fill="#D3EBF0"/>
+<clipPath id="rim"><circle r="35.5"/></clipPath>
+<g clip-path="url(#rim)" transform="rotate(-24)">
+<path d="M-26 -38V36 M-3 -38V36 M21 -38V36 M-38 -19H39 M-38 4H39 M-38 24H39" fill="none" stroke="#fffdf5" stroke-width="5"/>
+<path d="M-36 16L-2 4V-20L23 -31" fill="none" stroke="#256788" stroke-width="5"/>
+</g>
+<path d="M-37 -12Q-30 -36 -7 -39" stroke="#fbf6ee" opacity=".85" fill="none" stroke-width="2.5"/>
+</g>
+<g transform="translate(1040 115)" fill="#C23D20">
+<path fill-rule="evenodd" d="M0 83C-8 61 -53 37 -53 0a53 53 0 1 1 106 0C53 38 9 61 0 83ZM0 -31A29 31 0 1 0 0 31A29 31 0 1 0 0 -31Z"/>
+</g></g></svg>

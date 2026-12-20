@@ -1,0 +1,33 @@
+import os
+from flask import Flask
+from flask_cors import CORS
+from .routes.game_routes import bp, geocode_bp
+from .db import db, migrate
+from .models import location
+from .models import hunt
+
+
+def create_app(test_config=None):
+    app = Flask(__name__)
+
+    app.config['SQLALCHEMY_TRACK_MODIFICATIONS'] = False
+    database_url = os.environ.get("DATABASE_URL")
+    if database_url and database_url.startswith("postgres://"):
+        database_url = database_url.replace("postgres://", "postgresql://", 1)
+    if database_url and database_url.startswith("postgresql://"):
+        database_url = database_url.replace(
+            "postgresql://", "postgresql+psycopg2://", 1
+        )
+
+    app.config['SQLALCHEMY_DATABASE_URI'] = database_url
+    if test_config:
+        app.config.update(test_config)
+    CORS(app)
+
+    db.init_app(app)
+    migrate.init_app(app, db)
+
+    app.register_blueprint(bp)
+    app.register_blueprint(geocode_bp)
+
+    return app
