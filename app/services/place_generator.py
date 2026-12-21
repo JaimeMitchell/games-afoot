@@ -268,11 +268,6 @@ def _validate_route_coordinates(route_coordinates):
         ):
             raise ValueError("The destination route contains invalid coordinates.")
         normalized.append((latitude, longitude))
-    if sum(
-        _distance_meters(start, end)
-        for start, end in zip(normalized, normalized[1:])
-    ) > 80_467:
-        raise ValueError("Destination routes must be 50 miles or shorter.")
     return normalized
 
 
@@ -2392,10 +2387,17 @@ def generate_places(
 
 
 def geocode_address(address):
+    # Pasted map coordinates also work for places missing from the search index.
+    if re.fullmatch(r"[+-]?\d{1,2}\.\d+\s*,\s*[+-]?\d{1,3}\.\d+", address):
+        lat, lon = map(float, address.split(","))
+        if -90 <= lat <= 90 and -180 <= lon <= 180:
+            return {"latitude": lat, "longitude": lon}
+        return None
+
     try:
         response = requests.get(
             "https://nominatim.openstreetmap.org/search",
-            params={"q": address, "format": "jsonv2", "limit": 1},
+            params={"q": address, "format": "jsonv2", "limit": 5},
             headers={"User-Agent": USER_AGENT, "Accept-Language": "en"},
             timeout=(4, 12),
         )
@@ -2409,4 +2411,16 @@ def geocode_address(address):
 
     if not results:
         return None
-    return {"latitude": float(results[0]["lat"]), "longitude": float(results[0]["lon"])}
+    matches = [
+        {"latitude": float(row["lat"]), "longitude": float(row["lon"]),
+         "label": row.get("display_name") or row.get("name") or address}
+        for row in results
+    ]
+    # A single fuzzy business match can still be a different venue.
+    name = results[0].get("name")
+    def words(text):
+        return " ".join(re.findall(r"\w+", text.casefold()))
+
+    if len(matches) > 1 or (name and f" {words(name)} " not in f" {words(address)} "):
+        return {"matches": matches}
+    return {"latitude": matches[0]["latitude"], "longitude": matches[0]["longitude"]}

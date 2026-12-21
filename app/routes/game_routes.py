@@ -31,7 +31,7 @@ def lookup_address():
     except PlaceServiceError as error:
         return make_response(jsonify({"message": str(error)}), 502)
     if result is None:
-        return make_response(jsonify({"message": "No matching address was found."}), 404)
+        return make_response(jsonify({"message": "No match found. Enter a street address or paste coordinates (latitude, longitude)."}), 404)
     return jsonify(result)
 
 @bp.post("", strict_slashes=False)

@@ -180,7 +180,18 @@ h1 em { color: var(--signal); font-weight: 700; }
 .field-label { color: var(--ink); display: block; font-size: 10px; font-weight: 700; margin: 20px 0 8px; }
 
 .destination-label span { color: var(--muted); font-weight: 400; }
-.location-field { display: flex; align-items: center; border: 1px solid var(--line-strong); height: 46px; padding: 0 12px; background: var(--paper); border-radius: 12px; }
+.location-field { position: relative; display: flex; align-items: center; border: 1px solid var(--line-strong); height: 46px; padding: 0 12px; background: var(--paper); border-radius: 12px; }
+.address-popup {
+    position: absolute; z-index: 10; top: calc(100% + 5px); left: 0; right: 0;
+    background: var(--paper); color: var(--ink); border: 1px solid var(--line-strong);
+    border-radius: 12px; box-shadow: var(--shadow-float); overflow: auto;
+    max-height: min(32dvh, 255px); font-size: 14px; line-height: 1.4;
+}
+.address-popup ul { margin: 0; padding: 0; list-style: none; }
+.address-popup li, .address-popup [role="status"] { padding: 12px; }
+.address-popup li { cursor: pointer; min-height: 44px; }
+.address-popup li + li { border-top: 1px solid var(--line); }
+.address-popup li:hover, .address-popup li[aria-selected="true"] { background: var(--map-wash); color: var(--signal-dark); }
 .field-icon { color: var(--signal); font-size: 20px; margin-right: 10px; }
 .location-field input { border: 0; outline: 0; min-width: 0; width: 100%; color: var(--ink); font-size: 13px; background: transparent; }
 .location-field input::placeholder { color: var(--muted-light); }

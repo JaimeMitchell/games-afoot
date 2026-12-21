@@ -9,6 +9,7 @@ import {
     useMapEvents,
 } from "react-leaflet";
 import L from "leaflet";
+import AddressCombobox from "./AddressCombobox";
 
 const API_BASE = (import.meta.env.VITE_API_URL || "/api").replace(/\/$/, "");
 const DEFAULT_CENTER = [40.7128, -74.0060];
@@ -451,6 +452,8 @@ function App() {
     const [showHowToPlay, setShowHowToPlay] = useState(false);
     const [unit, setUnit] = useState("imperial");
     const destinationPreviewRequest = useRef(0);
+    const [placeChoices, setPlaceChoices] = useState(null);
+    const selectedPlaces = useRef({});
 
     const activeLocation = locations[activeIndex];
     const center = playerPosition || startPosition || DEFAULT_CENTER;
@@ -602,6 +605,7 @@ function App() {
     }, [showHowToPlay]);
 
     const locateMe = (automatic = false) => {
+        if (placeChoices?.label === "start") setPlaceChoices(null);
         const request = ++locationRequest.current;
         if (!automatic) setNotice("");
         if (!navigator.geolocation) {
@@ -627,6 +631,10 @@ function App() {
                     if (phase !== "hunt") {
                         setStartPosition(position);
                         setAddress("Current location");
+                        selectedPlaces.current.start = null;
+                        if (selectedPlaces.current.destination) {
+                            void previewDestination(selectedPlaces.current.destination.label, position);
+                        }
                     }
                 },
                 (error) => {
@@ -663,14 +671,20 @@ function App() {
             throw new Error("Enter an address or use your current location.");
         }
 
-        const result = await apiRequest(`/geocode?q=${encodeURIComponent(query)}`);
-        return [Number(result.latitude), Number(result.longitude)];
+        return resolveGeocodedAddress(query, "start");
     };
 
     const resolveGeocodedAddress = async (value, label) => {
         const query = value.trim();
         if (!query) throw new Error(`Enter a ${label} address.`);
+        const selected = selectedPlaces.current[label];
+        if (selected?.label === query) return [selected.latitude, selected.longitude];
         const result = await apiRequest(`/geocode?q=${encodeURIComponent(query)}`);
+        if (result.matches) {
+            const error = new Error(`Choose a suggestion in the ${label} field. If it’s missing, enter a street address or paste coordinates (latitude, longitude).`);
+            error.choices = { label, matches: result.matches };
+            throw error;
+        }
         const position = [Number(result.latitude), Number(result.longitude)];
         if (!position.every(Number.isFinite)) {
             throw new Error(`The ${label} address could not be located.`);
@@ -678,17 +692,16 @@ function App() {
         return position;
     };
 
-    const previewDestination = async (value) => {
+    const previewDestination = async (value, selectedOrigin) => {
         const requestId = ++destinationPreviewRequest.current;
         const query = value.trim();
         if (!query) return;
 
         setNotice("");
         try {
-            const [origin, destination] = await Promise.all([
-                resolveAddress(),
-                resolveGeocodedAddress(query, "destination"),
-            ]);
+            const origin = selectedOrigin ?? await resolveAddress();
+            if (requestId !== destinationPreviewRequest.current) return;
+            const destination = await resolveGeocodedAddress(query, "destination");
             if (requestId !== destinationPreviewRequest.current) return;
             const route = await findWalkingRoute(origin, destination);
             if (requestId !== destinationPreviewRequest.current) return;
@@ -699,7 +712,24 @@ function App() {
             if (requestId !== destinationPreviewRequest.current) return;
             setDestinationPosition(null);
             setRouteCoordinates(null);
+            setPlaceChoices(error.choices || null);
             setNotice(error.error || error.message || "Unable to preview this destination.");
+        }
+    };
+
+    const choosePlace = (label, place) => {
+        destinationPreviewRequest.current += 1;
+        selectedPlaces.current[label] = place;
+        setPlaceChoices(null);
+        setNotice("");
+        if (label === "start") {
+            const origin = [place.latitude, place.longitude];
+            setAddress(place.label);
+            setStartPosition(origin);
+            if (destinationAddress.trim()) void previewDestination(destinationAddress, origin);
+        } else {
+            setDestinationAddress(place.label);
+            void previewDestination(place.label);
         }
     };
 
@@ -707,6 +737,7 @@ function App() {
         event.preventDefault();
         destinationPreviewRequest.current += 1;
         clearActiveHuntId();
+        setPlaceChoices(null);
         setBusy(true);
         setNotice("");
 
@@ -778,6 +809,7 @@ function App() {
             setPhase("hunt");
             saveActiveHunt(hunt.id, route?.coordinates, destination);
         } catch (error) {
+            setPlaceChoices(error.choices || null);
             setNotice(error.error || error.message || "Unable to start a hunt right now.");
         } finally {
             setBusy(false);
@@ -916,17 +948,23 @@ function App() {
                                 <label className="field-label" htmlFor="start-point">START ADDRESS</label>
                                 <div className="location-field">
                                     <span className="field-icon" aria-hidden="true">⌖</span>
-                                    <input
+                                    <AddressCombobox
                                         id="start-point"
+                                        matches={placeChoices?.label === "start" ? placeChoices.matches : null}
+                                        onSelect={place => choosePlace("start", place)}
                                         value={address}
                                         onChange={(event) => {
                                             needsInitialLocation.current = false;
                                             locationRequest.current += 1;
+                                            destinationPreviewRequest.current += 1;
+                                            selectedPlaces.current.start = null;
+                                            setPlaceChoices(null);
+                                            setNotice("");
                                             setAddress(event.target.value);
                                             setStartPosition(null);
+                                            setRouteCoordinates(null);
                                         }}
                                         placeholder="Address, neighborhood, or landmark"
-                                        autoComplete="street-address"
                                         required
                                     />
                                 </div>
@@ -939,23 +977,26 @@ function App() {
                                 </label>
                                 <div className="location-field">
                                     <span className="field-icon" aria-hidden="true">●</span>
-                                    <input
+                                    <AddressCombobox
                                         id="destination-point"
+                                        matches={placeChoices?.label === "destination" ? placeChoices.matches : null}
+                                        onSelect={place => choosePlace("destination", place)}
                                         value={destinationAddress}
                                         onChange={(event) => {
                                             destinationPreviewRequest.current += 1;
+                                            selectedPlaces.current.destination = null;
+                                            setPlaceChoices(null);
                                             setDestinationAddress(event.target.value);
                                             setDestinationPosition(null);
                                             setRouteCoordinates(null);
                                             setNotice("");
                                         }}
                                         onBlur={(event) => {
-                                            if (event.relatedTarget?.type !== "submit") {
+                                            if (event.relatedTarget?.type !== "submit" && !selectedPlaces.current.destination && !placeChoices) {
                                                 void previewDestination(event.currentTarget.value);
                                             }
                                         }}
                                         placeholder="Address or place name"
-                                        autoComplete="street-address"
                                     />
                                 </div>
 

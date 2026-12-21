@@ -17,6 +17,59 @@ def _confirm_at_hint(name, region, viewbox, latitude_hint=None, longitude_hint=N
 
 
 class PlaceGeneratorTests(unittest.TestCase):
+    @patch("app.services.place_generator.requests.get")
+    def test_fuzzy_venue_and_ambiguous_queries_require_selection(self, get):
+        other = {"lat": "12", "lon": "30", "name": "Blue River Arts and Dance",
+                 "display_name": "Blue River Arts and Dance, Other Town"}
+        for rows in ([other], [other, {"lat": "13", "lon": "31", "name": "Blue Dance"}]):
+            get.return_value.json.return_value = rows
+            result = geocode_address("Blue Dance, My Town")
+            self.assertEqual(get.call_args.kwargs["params"]["q"], "Blue Dance, My Town")
+            self.assertEqual(len(result["matches"]), len(rows))
+            self.assertEqual(result["matches"][0]["label"], other["display_name"])
+            self.assertNotIn("latitude", result)
+
+    @patch("app.services.place_generator.requests.get")
+    def test_pasted_coordinates_skip_geocoding(self, get):
+        self.assertEqual(geocode_address("-12.345, 123.45"), {"latitude": -12.345, "longitude": 123.45})
+        self.assertIsNone(geocode_address("91.1, 181.1"))
+        get.assert_not_called()
+
+    @patch.dict("os.environ", {"GROQ_API_KEY": ""})
+    @patch("app.services.place_generator.find_wikipedia_places", return_value=[])
+    @patch("app.services.place_generator.find_landmarks")
+    def test_short_and_long_destination_hunts_restore_ordered_stops(self, landmarks, _wiki):
+        from app import create_app
+
+        app = create_app({"SQLALCHEMY_DATABASE_URI": "sqlite:///:memory:", "TESTING": True})
+        client = app.test_client()
+        for end in (40.76, 41.75, 42.0):
+            with self.subTest(end=end):
+                hunt = client.post("/hunts", json={
+                    "start_latitude": 40.75, "start_longitude": -74.0,
+                    "distance": 1, "num_sites": 4, "game_type": "Hidden History",
+                }).get_json()
+                route = [(40.75, -74.0), (end, -74.0)]
+                landmarks.return_value = [
+                    {"name": f"Memorial {i}", "latitude": 40.75 + (end - 40.75) * i / 5,
+                     "longitude": -74.0, "distance": i * 200, "tags": {"historic": "memorial"}}
+                    for i in (4, 3, 2, 1)
+                ]
+                path = f"/hunts/{hunt['id']}"
+                result = client.post(path + "/generate_locations", json={"route_coordinates": route})
+                self.assertEqual(result.status_code, 201, result.get_json())
+                self.assertEqual(landmarks.call_args.kwargs["route_coordinates"], route)
+                stops = client.get(path + "/progress").get_json()["stops"]
+                self.assertEqual([stop["name"] for stop in stops], [f"Memorial {i}" for i in range(1, 5)])
+
+    def test_destination_route_still_rejects_invalid_coordinates_and_sizes(self):
+        from app.services.place_generator import _validate_route_coordinates
+
+        origin = (40.75, -74.0)
+        for route in ([origin], [origin] * 251, [origin, (91, 0)], [origin, (0, float("nan"))]):
+            with self.assertRaises(ValueError):
+                _validate_route_coordinates(route)
+
     def test_progressive_clues_mask_the_name_until_the_final_clue(self):
         place = {
             "name": "Pioneer Memorial",

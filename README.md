@@ -67,7 +67,9 @@ database; use the pooled Neon URL for serverless requests. There is no
 `OPENAI_API_KEY` or other API key requirement. `VITE_API_URL` is optional and
 should normally be left unset for same-origin deployment.
 
-Address search uses OpenStreetMap Nominatim; nearby places come from Overpass;
+The address fields send search text to Photon after a short typing pause.
+Selecting a suggestion uses its coordinates directly. Manually submitted
+addresses use OpenStreetMap Nominatim. Nearby places come from Overpass.
 Wikipedia's public API provides optional history. Hunt coordinates and generated
 stops are stored in the configured PostgreSQL database. The backend sets a
 descriptive User-Agent on its public API requests and falls back to OSM tags when
