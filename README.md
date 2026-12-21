@@ -5,6 +5,11 @@ OpenStreetMap, adds available Wikipedia history, and saves each hunt and its
 stops in PostgreSQL. The React + Vite client renders the walk with Leaflet.
 No AI services or API keys are used; DM Sans is loaded from Google Fonts.
 
+## App 
+
+**[View Live Demo](https://vercel.app)**
+
+
 ## Local development
 
 1. Install Node.js and Python dependencies:

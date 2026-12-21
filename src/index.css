@@ -247,14 +247,17 @@ select {
     color: var(--ink);
     border-radius: 5px;
 }
-.footprint { filter: drop-shadow(0 1px 1px #013756aa); }
+.footprint { filter: drop-shadow(0 1px 1px #00243780); }
+.footprint picture { filter: url(#upcoming-sole); }
 .footprint.passed picture { filter: url(#passed-sole); }
+.current-pin picture { filter: url(#scarlet-pin); }
 .map-art picture, .map-art img { display: block; width: 100%; height: 100%; }
 .map-art img { object-fit: contain; }
 .map-art:not(.footprint) img { filter: drop-shadow(0 2px 2px #14161A40); }
+.map-art.player-icon img { filter: drop-shadow(0 2px 3px #00243759); }
 .map-legend { position: absolute; z-index: 500; right: 14px; bottom: 36px; display: flex; gap: 14px; background: var(--paper); box-shadow: var(--shadow-float); padding: 10px 12px; color: var(--ink); font-size: 9px; border-radius: 12px; }
 .legend-dot { display: inline-block; height: 7px; width: 7px; border-radius: 50%; margin-right: 5px; background: var(--signal); }
-.legend-dot--active { background: #f9300b; }
+.legend-dot--active { background: #E62117; }
 .legend-dot--upcoming { background: #013756; }
 .legend-dot--found { background: #30cee2; }
 .waypoint-pin {

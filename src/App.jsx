@@ -164,8 +164,11 @@ function MapLocate({ position, tick }) {
     return null;
 }
 
-const FOOTPRINT_SIZE_PX = [14, 24];
-const FOOTPRINT_SPACING_PX = 30;
+const MOBILE_ICONS = "(max-width: 680px), (pointer: coarse)";
+const mobileIcons = window.matchMedia(MOBILE_ICONS);
+const MOBILE_STEP = { size: [14, 24], spacing: 30 };
+const DESKTOP_STEP = { size: [18.2, 31.2], spacing: 34.5 };
+const SCARLET = "#E62117";
 const FOOTPRINT_STRIDE_OFFSET_PX = 5;
 
 function mapIcon(asset, iconSize, iconAnchor, className = "", bearing = 0) {
@@ -173,7 +176,7 @@ function mapIcon(asset, iconSize, iconAnchor, className = "", bearing = 0) {
     return L.divIcon({
         className: `map-art ${className}`,
         html: `<picture style="transform:rotate(${bearing.toFixed(1)}deg)">`
-            + `<source media="(max-width: 680px), (pointer: coarse)" srcset="${root}/Mobile/${asset}.png">`
+            + `<source media="${MOBILE_ICONS}" srcset="${root}/Mobile/${asset}.png">`
             + `<img src="${root}/Desktop/${asset}.png" alt=""></picture>`,
         iconSize,
         iconAnchor,
@@ -183,24 +186,23 @@ function mapIcon(asset, iconSize, iconAnchor, className = "", bearing = 0) {
 function stopIcon(state, number) {
     const asset = number ? `${state}-${String(number).padStart(2, "0")}` : state;
     const [width, height] = state === "Current" ? [50, 67] : [38, 51];
-    return mapIcon(asset, [width, height], [width / 2, height]);
+    return mapIcon(asset, [width, height], [width / 2, height], state === "Current" ? "current-pin" : "");
 }
 
-function footprintIcon(bearing, isLeft, completed) {
+function footprintIcon(bearing, isLeft, completed, size) {
     return mapIcon(
         isLeft ? "Sole-L" : "Sole-R",
-        FOOTPRINT_SIZE_PX,
-        FOOTPRINT_SIZE_PX.map(size => size / 2),
+        size,
+        size.map(size => size / 2),
         completed ? "footprint passed" : "footprint",
         bearing
     );
 }
 
 // Places alternating left/right footprints along a path, pointing the way it runs.
-function footprintsAlong(path, metersPerPixel, bounds, completed) {
-    const spacing = FOOTPRINT_SPACING_PX * metersPerPixel;
+function footprintsAlong(path, metersPerPixel, bounds, completed, step, prints) {
+    const spacing = step.spacing * metersPerPixel;
     const offset = FOOTPRINT_STRIDE_OFFSET_PX * metersPerPixel;
-    const prints = [];
     let untilNext = spacing / 2;
 
     for (let index = 0; index < path.length - 1; index += 1) {
@@ -231,11 +233,17 @@ function footprintsAlong(path, metersPerPixel, bounds, completed) {
         }
         untilNext = travelled - length;
     }
-    return prints.filter(Boolean);
 }
 
 function FootprintTrail({ routeCoordinates, locations, visited }) {
     const map = useMap();
+    const [step, setStep] = useState(() => mobileIcons.matches ? MOBILE_STEP : DESKTOP_STEP);
+    useEffect(() => {
+        const resize = () => setStep(mobileIcons.matches ? MOBILE_STEP : DESKTOP_STEP);
+        mobileIcons.addEventListener("change", resize);
+        return () => mobileIcons.removeEventListener("change", resize);
+    }, []);
+
     const [view, setView] = useState(() => ({ zoom: map.getZoom(), bounds: map.getBounds().pad(0.3) }));
 
     useMapEvents({
@@ -295,24 +303,21 @@ function FootprintTrail({ routeCoordinates, locations, visited }) {
             }
         }
 
-        if (segments.length === 0) {
-            return footprintsAlong(routeCoordinates, metersPerPixel, view.bounds, false);
+        if (!segments.length) segments.push({ subPath: routeCoordinates, completed: false });
+
+        // Count offscreen steps too, so alternating feet stay consistent across stops and pans.
+        const prints = [];
+        for (const { subPath, completed } of segments) {
+            footprintsAlong(subPath, metersPerPixel, view.bounds, completed, step, prints);
         }
-
-        let allPrints = [];
-        segments.forEach(({ subPath, completed }) => {
-            const prints = footprintsAlong(subPath, metersPerPixel, view.bounds, completed);
-            allPrints.push(...prints);
-        });
-
-        return allPrints;
-    }, [routeCoordinates, locations, visited, view]);
+        return prints.filter(Boolean);
+    }, [routeCoordinates, locations, visited, view, step]);
 
     return segmentPrints.map(({ position, bearing, isLeft, completed }, index) => (
         <Marker
             key={`${index}-${position[0]}-${position[1]}`}
             position={position}
-            icon={footprintIcon(bearing, isLeft, completed)}
+            icon={footprintIcon(bearing, isLeft, completed, step.size)}
             zIndexOffset={-1000}
             interactive={false}
             keyboard={false}
@@ -816,15 +821,28 @@ function App() {
 
     return (
         <main className="app-shell" ref={shell}>
-            {/* Lift the painted turquoise midtones to #D3EBF0 while retaining the white tread and alpha. */}
+            {/* Shift painted midtones while leaving neutral whites and transparency intact. */}
             <svg width="0" height="0" aria-hidden="true" style={{ position: "absolute" }}>
                 <defs>
+                    {/* #16AFC6 to #003B5C and #00A6B8, using green minus red as the pigment amount. */}
+                    <filter id="upcoming-sole" colorInterpolationFilters="sRGB">
+                        <feColorMatrix values="1.144 -.144 0 0 0
+                                               .758  .242 0 0 0
+                                               .693 -.693 1 0 0
+                                               0     0    0 1 0" />
+                    </filter>
                     <filter id="passed-sole" colorInterpolationFilters="sRGB">
-                        <feComponentTransfer>
-                            <feFuncR type="linear" slope="0.32" intercept="0.8" />
-                            <feFuncG type="linear" slope="0.32" intercept="0.702" />
-                            <feFuncB type="linear" slope="0.32" intercept="0.693" />
-                        </feComponentTransfer>
+                        <feColorMatrix values="1.144 -.144 0 0 0
+                                               .059  .941 0 0 0
+                                               .092 -.092 1 0 0
+                                               0     0    0 1 0" />
+                    </filter>
+                    {/* RGB transform anchored at navy #003B5C, white and scarlet #E62117. */}
+                    <filter id="scarlet-pin" colorInterpolationFilters="sRGB">
+                        <feColorMatrix values=".8599 .3906 -.2505 0 0
+                                               -.1106 1.3084 -.1978 0 0
+                                               .0885 -.2467 1.1582 0 0
+                                               0 0 0 1 0" />
                     </filter>
                 </defs>
             </svg>
@@ -1107,7 +1125,7 @@ function App() {
                             </Marker>
                         )}
                         {playerPosition && (
-                            <Marker position={playerPosition} icon={mapIcon("Player", [44, 53], [23, 20])} zIndexOffset={1000}>
+                            <Marker position={playerPosition} icon={mapIcon("Player", [52.8, 63.6], [27.6, 24], "player-icon")} zIndexOffset={1000}>
                                 <Tooltip>You are here</Tooltip>
                             </Marker>
                         )}
@@ -1130,10 +1148,11 @@ function App() {
                                         center={zoneCenter}
                                         radius={120}
                                         pathOptions={{
-                                            color: index === activeIndex ? "#f9300b" : "#013756",
+                                            color: index === activeIndex ? SCARLET : "#013756",
+                                            opacity: index === activeIndex ? 0.85 : 1,
                                             weight: 2,
-                                            fillColor: "#D3EBF0",
-                                            fillOpacity: index === activeIndex ? 0.55 : 0.34,
+                                            fillColor: index === activeIndex ? SCARLET : "#D3EBF0",
+                                            fillOpacity: index === activeIndex ? 0.1 : 0.34,
                                             dashArray: index === activeIndex ? "8 7" : undefined,
                                         }}
                                     />
