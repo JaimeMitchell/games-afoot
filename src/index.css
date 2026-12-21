@@ -73,12 +73,8 @@ a { color: inherit; text-decoration: none; }
     display: flex;
     flex-direction: column;
     align-items: center;
-    position: absolute;
-    top: 14px;
-    inset-inline: 0;
-    width: fit-content;
-    margin-inline: auto;
-    z-index: 1000;
+    flex: none;
+    padding-bottom: 9px;
 }
 .wordmark {
     display: block;
@@ -149,7 +145,7 @@ a { color: inherit; text-decoration: none; }
     min-width: 0;
     min-height: 0;
     position: absolute;
-    top: calc(48px + (var(--panel-width) - 20px) * 412 / 2152);
+    top: 14px;
     left: 14px;
     bottom: 14px;
     z-index: 800;
@@ -504,16 +500,16 @@ details[open] .card-kicker::after { transform: rotate(225deg); }
         background: #eef7f9;
         --ink: #013756;
     }
-    .topbar { position: static; padding: 8px 0; }
+    .topbar { padding: 8px 0; }
     .wordmark { width: fit-content; padding: 8px 8px 3px; max-width: 100%; }
     .wordmark img { width: min(62cqw, 260px); }
-    .tagline { font-size: clamp(9px, 2.5cqw, 10px); text-shadow: none; }
+    .tagline { font-size: 0.9375rem; transform: translate(-5%, -3px); text-shadow: none; }
     .workspace {
         position: static;
         flex: 1;
         min-height: 0;
         display: grid;
-        grid-template: auto minmax(0, 1fr) / minmax(0, 1fr);
+        grid-template: auto auto minmax(0, 1fr) / minmax(0, 1fr);
         padding-bottom: 8px;
     }
     .side-panel { display: contents; }
@@ -544,7 +540,7 @@ details[open] .card-kicker::after { transform: rotate(225deg); }
     }
     .panel-toggle[aria-expanded=true]::after { transform: rotate(225deg); }
     .map-panel, .control-body {
-        grid-area: 2 / 1;
+        grid-area: 3 / 1;
         position: relative;
         min-height: 0;
         border-radius: 14px;

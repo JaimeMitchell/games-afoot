@@ -905,15 +905,14 @@ function App() {
                     </filter>
                 </defs>
             </svg>
-            <header className="topbar" inert={showHowToPlay ? "" : undefined}>
-                <a className="wordmark" href="/" aria-label="Games Afoot home">
-                    <img src="/GamesAfoot.svg" alt="Games Afoot" />
-                </a>
-                <span className="tagline">Made for Meandering</span>
-            </header>
-
             <section className="workspace" inert={showHowToPlay ? "" : undefined}>
                 <aside className="side-panel">
+                    <header className="topbar">
+                        <a className="wordmark" href="/" aria-label="Games Afoot home">
+                            <img src="/GamesAfoot.svg" alt="Games Afoot" />
+                        </a>
+                        <span className="tagline">Made for Meandering</span>
+                    </header>
                     <div className="topbar-actions">
                         <button
                             className="panel-toggle"
