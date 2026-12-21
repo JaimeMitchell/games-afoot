@@ -19,7 +19,7 @@ const API_TIMEOUT_MS = 15000;
 const GENERATE_TIMEOUT_MS = 75000;
 const WALKING_ROUTE_URL = "https://routing.openstreetmap.de/routed-foot/route/v1/driving";
 const CUSTOM_THEME = "__custom__";
-const DEFAULT_THEME = "LGBTQI Landmarks";
+const DEFAULT_THEME = "Hidden History";
 const ACTIVE_HUNT_KEY = "activeHuntId";
 
 function readActiveHuntId() {
@@ -168,12 +168,12 @@ const FOOTPRINT_SIZE_PX = [14, 24];
 const FOOTPRINT_SPACING_PX = 30;
 const FOOTPRINT_STRIDE_OFFSET_PX = 5;
 
-function mapIcon(asset, iconSize, iconAnchor, bearing = 0) {
+function mapIcon(asset, iconSize, iconAnchor) {
     const root = "/GamesAfoot-Map-Markers";
     return L.divIcon({
         className: "map-art",
-        html: `<picture style="transform:rotate(${bearing.toFixed(1)}deg)">`
-            + `<source media="(max-width: 680px), (pointer: coarse)" srcset="${root}/Ink/${asset}.svg">`
+        html: `<picture>`
+            + `<source media="(max-width: 680px), (pointer: coarse)" srcset="${root}/Mobile/${asset}.png">`
             + `<img src="${root}/Desktop/${asset}.png" alt=""></picture>`,
         iconSize,
         iconAnchor,
@@ -188,7 +188,12 @@ function stopIcon(state, number) {
 
 function footprintIcon(bearing, isLeft, completed) {
     const asset = `Sole-${isLeft ? "L" : "R"}${completed ? "-Passed" : ""}`;
-    return mapIcon(asset, FOOTPRINT_SIZE_PX, FOOTPRINT_SIZE_PX.map(size => size / 2), bearing);
+    return L.divIcon({
+        className: completed ? "footprint passed" : "footprint",
+        html: `<span style="--sole:url('/GamesAfoot-Map-Markers/Desktop/${asset}.png');--mobile-sole:url('/GamesAfoot-Map-Markers/Mobile/${asset}.png');transform:rotate(${bearing.toFixed(1)}deg)"></span>`,
+        iconSize: FOOTPRINT_SIZE_PX,
+        iconAnchor: FOOTPRINT_SIZE_PX.map(size => size / 2),
+    });
 }
 
 // Places alternating left/right footprints along a path, pointing the way it runs.
@@ -390,6 +395,9 @@ function offsetSearchZone(location, index) {
 }
 
 function App() {
+    const shell = useRef(null);
+    const closeHelp = useRef(null);
+    const [panelOpen, setPanelOpen] = useState(false);
     const [phase, setPhase] = useState("setup");
     const [address, setAddress] = useState(DEFAULT_ORIGIN_ADDRESS);
     const [destinationAddress, setDestinationAddress] = useState("");
@@ -400,8 +408,8 @@ function App() {
     const [hasLiveFix, setHasLiveFix] = useState(false);
     const [locateTick, setLocateTick] = useState(0);
     const [gameType, setGameType] = useState(DEFAULT_THEME);
-    const [themeChoice, setThemeChoice] = useState(CUSTOM_THEME);
-    const [customTheme, setCustomTheme] = useState(DEFAULT_THEME);
+    const [themeChoice, setThemeChoice] = useState(DEFAULT_THEME);
+    const [customTheme, setCustomTheme] = useState("LGBTQI Landmarks");
     const [distance, setDistance] = useState(1);
     const [stopCount, setStopCount] = useState(4);
     const [locations, setLocations] = useState([]);
@@ -543,11 +551,16 @@ function App() {
     useEffect(() => {
         if (!showHowToPlay) return undefined;
 
+        const trigger = document.activeElement;
+        closeHelp.current?.focus();
         const closeOnEscape = (event) => {
             if (event.key === "Escape") setShowHowToPlay(false);
         };
         window.addEventListener("keydown", closeOnEscape);
-        return () => window.removeEventListener("keydown", closeOnEscape);
+        return () => {
+            window.removeEventListener("keydown", closeOnEscape);
+            trigger?.focus();
+        };
     }, [showHowToPlay]);
 
     const locateMe = () => {
@@ -777,37 +790,70 @@ function App() {
         : null;
     const focusKey = phase === "hunt" ? `${huntId}-${activeIndex}` : "setup";
 
+    useEffect(() => {
+        setPanelOpen(isComplete);
+    }, [phase, isComplete]);
+
+    // Keep controls within the visible area during pinch zoom and keyboard use.
+    useEffect(() => {
+        const viewport = window.visualViewport;
+        if (!viewport) return;
+        const update = () => {
+            const style = shell.current.style;
+            style.setProperty("--view-width", `${viewport.width}px`);
+            style.setProperty("--view-height", `${viewport.height}px`);
+            style.setProperty("--view-left", `${viewport.offsetLeft}px`);
+            style.setProperty("--view-top", `${viewport.offsetTop}px`);
+        };
+        update();
+        viewport.addEventListener("resize", update);
+        viewport.addEventListener("scroll", update);
+        return () => {
+            viewport.removeEventListener("resize", update);
+            viewport.removeEventListener("scroll", update);
+        };
+    }, []);
+
     return (
-        <main className="app-shell">
-            <header className="topbar">
+        <main className="app-shell" ref={shell}>
+            <header className="topbar" inert={showHowToPlay ? "" : undefined}>
                 <a className="wordmark" href="/" aria-label="Games Afoot home">
                     <img src="/gamesafoot-logo.png" alt="Games Afoot" />
                 </a>
-                <div className="topbar-actions">
-                    <button
-                        className="unit-toggle"
-                        type="button"
-                        aria-label={`Switch to ${unit === "imperial" ? "metric" : "imperial"} units`}
-                        onClick={() => setUnit((current) => current === "imperial" ? "metric" : "imperial")}
-                    >
-                        <span className={unit === "imperial" ? "active" : ""}>MI</span>
-                        <i aria-hidden="true">/</i>
-                        <span className={unit === "metric" ? "active" : ""}>KM</span>
-                    </button>
-                    <button
-                        className="about-link"
-                        type="button"
-                        onClick={() => setShowHowToPlay(true)}
-                    >
-                        HOW TO PLAY <span aria-hidden="true">↗</span>
-                    </button>
-                </div>
             </header>
 
-            <section className={phase === "hunt" ? "workspace playing" : "workspace"}>
-                <aside className="side-panel" key={focusKey}>
+            <section className="workspace" inert={showHowToPlay ? "" : undefined}>
+                <aside className="side-panel">
+                    <div className="topbar-actions">
+                        <button
+                            className="panel-toggle"
+                            type="button"
+                            aria-expanded={panelOpen}
+                            aria-controls="hunt-controls"
+                            onClick={() => setPanelOpen(open => !open)}
+                        >
+                            {panelOpen ? "Map" : phase === "setup" ? "Setup" : isComplete ? "Score" : "Clues"}
+                        </button>
+                        <button
+                            className="unit-toggle"
+                            type="button"
+                            aria-label={`Switch to ${unit === "imperial" ? "metric" : "imperial"} units`}
+                            onClick={() => setUnit((current) => current === "imperial" ? "metric" : "imperial")}
+                        >
+                            <span className={unit === "imperial" ? "active" : ""}>MI</span>
+                            <i aria-hidden="true">/</i>
+                            <span className={unit === "metric" ? "active" : ""}>KM</span>
+                        </button>
+                        <button
+                            className="about-link"
+                            type="button"
+                            onClick={() => setShowHowToPlay(true)}
+                        >
+                            How to play
+                        </button>
+                    </div>
                     {phase === "setup" ? (
-                        <div className="setup-content">
+                        <div id="hunt-controls" key={focusKey} className={`setup-content control-body${panelOpen ? " expanded" : ""}`}>
                             <form className="setup-form" onSubmit={startHunt}>
                                 <label className="field-label" htmlFor="start-point">START ADDRESS</label>
                                 <div className="location-field">
@@ -859,7 +905,7 @@ function App() {
                                     value={themeChoice}
                                     onChange={(event) => setThemeChoice(event.target.value)}
                                 >
-                                    <option>Hidden history</option>
+                                    <option>{DEFAULT_THEME}</option>
                                     <option>Architecture &amp; design</option>
                                     <option>Art & culture</option>
                                     <option>Green spaces</option>
@@ -918,7 +964,7 @@ function App() {
                             </form>
                         </div>
                     ) : (
-                        <div className="hunt-content">
+                        <div id="hunt-controls" key={focusKey} className={`hunt-content control-body${panelOpen ? " expanded" : ""}`}>
                             <p className="eyebrow">HUNT {huntId}</p>
                             {isComplete ? (
                                 <>
@@ -1089,13 +1135,12 @@ function App() {
                             );
                         })}
                     </MapContainer>
+                    {notice && !panelOpen && <p className="map-notice notice" role="status">{notice}</p>}
                     <button className="locate-button" type="button" onClick={locateMe} aria-label="Locate me" title="Locate me">
-                        <svg className="locate-pin" viewBox="0 0 24 32" aria-hidden="true">
-                            <path
-                                fill="#C23D20"
-                                fillRule="evenodd"
-                                d="M12 0C5.4 0 0 5.4 0 12c0 9 12 20 12 20s12-11 12-20C24 5.4 18.6 0 12 0zm0 17a5 5 0 1 1 0-10 5 5 0 0 1 0 10z"
-                            />
+                        <svg width="24" height="24" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="2" aria-hidden="true">
+                            <circle cx="12" cy="12" r="7" />
+                            <circle cx="12" cy="12" r="2" fill="currentColor" />
+                            <path d="M12 1v4m0 14v4M1 12h4m14 0h4" />
                         </svg>
                     </button>
                     {phase === "hunt" && (
@@ -1122,6 +1167,7 @@ function App() {
                         aria-labelledby="how-to-title"
                     >
                         <button
+                            ref={closeHelp}
                             className="modal-close"
                             type="button"
                             aria-label="Close how to play"
