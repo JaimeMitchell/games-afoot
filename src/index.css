@@ -54,6 +54,7 @@ a { color: inherit; text-decoration: none; }
 :focus-visible { outline: 3px solid #044c72; outline-offset: 3px; }
 
 .app-shell {
+    --panel-width: 400px;
     position: relative;
     height: 100vh;
     min-height: 0;
@@ -69,12 +70,12 @@ a { color: inherit; text-decoration: none; }
 }
 .wordmark {
     display: block;
-    width: fit-content;
+    width: var(--panel-width);
     padding: 10px;
     background: white;
     border-radius: 12px;
 }
-.wordmark img { display: block; width: 300px; max-width: 100%; height: auto; }
+.wordmark img { display: block; width: 100%; max-width: 100%; height: auto; }
 
 .about-link, .eyebrow, .field-label, .gps-link, .range-ends,
 .card-kicker, .summary-tag, .map-legend, .score-card > span {
@@ -130,11 +131,11 @@ a { color: inherit; text-decoration: none; }
     min-width: 0;
     min-height: 0;
     position: absolute;
-    top: 104px;
+    top: calc(48px + (var(--panel-width) - 20px) * 412 / 2152);
     left: 14px;
     bottom: 14px;
     z-index: 800;
-    width: min(400px, calc(100% - 28px));
+    width: var(--panel-width);
     display: flex;
     flex-direction: column;
     border-radius: 12px;
@@ -247,19 +248,10 @@ select {
     border-radius: 5px;
 }
 .footprint { filter: drop-shadow(0 1px 1px #013756aa); }
-.footprint span {
-    display: block;
-    width: 100%;
-    height: 100%;
-    background: #30cee2;
-    mask: var(--sole) center / contain no-repeat;
-}
-.footprint.passed span { background: #D3EBF0; }
-@media (max-width: 680px), (pointer: coarse) {
-    .footprint span { mask-image: var(--mobile-sole); }
-}
+.footprint.passed picture { filter: url(#passed-sole); }
 .map-art picture, .map-art img { display: block; width: 100%; height: 100%; }
-.map-art img { object-fit: contain; filter: drop-shadow(0 2px 2px #14161A40); }
+.map-art img { object-fit: contain; }
+.map-art:not(.footprint) img { filter: drop-shadow(0 2px 2px #14161A40); }
 .map-legend { position: absolute; z-index: 500; right: 14px; bottom: 36px; display: flex; gap: 14px; background: var(--paper); box-shadow: var(--shadow-float); padding: 10px 12px; color: var(--ink); font-size: 9px; border-radius: 12px; }
 .legend-dot { display: inline-block; height: 7px; width: 7px; border-radius: 50%; margin-right: 5px; background: var(--signal); }
 .legend-dot--active { background: #f9300b; }
@@ -440,7 +432,7 @@ details[open] .card-kicker::after { transform: rotate(225deg); }
 .how-to-modal li::marker { color: var(--signal); font-weight: 700; }
 
 @media (min-width: 1500px) {
-    .side-panel { width: 440px; }
+    .app-shell { --panel-width: 440px; }
 }
 
 .field-label, .eyebrow, .gps-link, .range-ends, .summary-tag, .progress-heading small,
@@ -481,7 +473,7 @@ details[open] .card-kicker::after { transform: rotate(225deg); }
         --ink: #013756;
     }
     .topbar { position: static; padding: 8px 0; }
-    .wordmark { padding: 8px; max-width: 100%; }
+    .wordmark { width: fit-content; padding: 8px; max-width: 100%; }
     .wordmark img { width: min(62cqw, 260px); }
     .workspace {
         position: static;

@@ -168,11 +168,11 @@ const FOOTPRINT_SIZE_PX = [14, 24];
 const FOOTPRINT_SPACING_PX = 30;
 const FOOTPRINT_STRIDE_OFFSET_PX = 5;
 
-function mapIcon(asset, iconSize, iconAnchor) {
+function mapIcon(asset, iconSize, iconAnchor, className = "", bearing = 0) {
     const root = "/GamesAfoot-Map-Markers";
     return L.divIcon({
-        className: "map-art",
-        html: `<picture>`
+        className: `map-art ${className}`,
+        html: `<picture style="transform:rotate(${bearing.toFixed(1)}deg)">`
             + `<source media="(max-width: 680px), (pointer: coarse)" srcset="${root}/Mobile/${asset}.png">`
             + `<img src="${root}/Desktop/${asset}.png" alt=""></picture>`,
         iconSize,
@@ -187,13 +187,13 @@ function stopIcon(state, number) {
 }
 
 function footprintIcon(bearing, isLeft, completed) {
-    const asset = `Sole-${isLeft ? "L" : "R"}${completed ? "-Passed" : ""}`;
-    return L.divIcon({
-        className: completed ? "footprint passed" : "footprint",
-        html: `<span style="--sole:url('/GamesAfoot-Map-Markers/Desktop/${asset}.png');--mobile-sole:url('/GamesAfoot-Map-Markers/Mobile/${asset}.png');transform:rotate(${bearing.toFixed(1)}deg)"></span>`,
-        iconSize: FOOTPRINT_SIZE_PX,
-        iconAnchor: FOOTPRINT_SIZE_PX.map(size => size / 2),
-    });
+    return mapIcon(
+        isLeft ? "Sole-L" : "Sole-R",
+        FOOTPRINT_SIZE_PX,
+        FOOTPRINT_SIZE_PX.map(size => size / 2),
+        completed ? "footprint passed" : "footprint",
+        bearing
+    );
 }
 
 // Places alternating left/right footprints along a path, pointing the way it runs.
@@ -816,6 +816,18 @@ function App() {
 
     return (
         <main className="app-shell" ref={shell}>
+            {/* Lift the painted turquoise midtones to #D3EBF0 while retaining the white tread and alpha. */}
+            <svg width="0" height="0" aria-hidden="true" style={{ position: "absolute" }}>
+                <defs>
+                    <filter id="passed-sole" colorInterpolationFilters="sRGB">
+                        <feComponentTransfer>
+                            <feFuncR type="linear" slope="0.32" intercept="0.8" />
+                            <feFuncG type="linear" slope="0.32" intercept="0.702" />
+                            <feFuncB type="linear" slope="0.32" intercept="0.693" />
+                        </feComponentTransfer>
+                    </filter>
+                </defs>
+            </svg>
             <header className="topbar" inert={showHowToPlay ? "" : undefined}>
                 <a className="wordmark" href="/" aria-label="Games Afoot home">
                     <img src="/gamesafoot-logo.png" alt="Games Afoot" />
