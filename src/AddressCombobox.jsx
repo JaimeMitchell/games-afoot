@@ -1,15 +1,8 @@
 import { useEffect, useRef, useState } from "react";
 
-import { rankPlaces, searchQuery } from "./placeSearch.mjs";
+import { rankPlaces, suggestions } from "./placeSearch.mjs";
 
-function toPlace({ properties: p, geometry }) {
-    const [longitude, latitude] = geometry.coordinates;
-    const street = [p.housenumber, p.street].filter(Boolean).join(" ");
-    const parts = [p.name, street, p.district, p.city, p.state, p.postcode, p.country];
-    return { label: [...new Set(parts.filter(Boolean))].join(", "), latitude, longitude };
-}
-
-export default function AddressCombobox({ id, value, onChange, onSelect, matches, onBlur, distanceFrom, formatDistance, ...props }) {
+export default function AddressCombobox({ apiBase, id, value, onChange, onSelect, matches, onBlur = undefined, distanceFrom = undefined, formatDistance = undefined, ...props }) {
     const input = useRef(null);
     const distanceRef = useRef(distanceFrom);
     distanceRef.current = distanceFrom;
@@ -46,12 +39,8 @@ export default function AddressCombobox({ id, value, onChange, onSelect, matches
                 setStatus("Search timed out. Try a street address or coordinates.");
             }, 6000);
             try {
-                const params = new URLSearchParams({ q: searchQuery(search), limit: 12 });
-                const response = await fetch("https://photon.komoot.io/api/?" + params, { signal });
-                if (!response.ok) throw new Error();
-                const data = await response.json();
-                if (signal.aborted) return;
-                const places = data.features.map(toPlace).filter(p => p.label && Number.isFinite(p.latitude) && Number.isFinite(p.longitude));
+                const places = await suggestions(apiBase, search, signal);
+                if (!places) return;
                 const ranked = rankPlaces(search, places, distanceRef.current);
                 setOptions(ranked);
                 setStatus(ranked.length ? "" : "No close matches. Try a street address or coordinates.");
@@ -66,7 +55,7 @@ export default function AddressCombobox({ id, value, onChange, onSelect, matches
             clearTimeout(deadline);
             controller.abort();
         };
-    }, [search, value]);
+    }, [apiBase, search, value]);
 
     useEffect(() => {
         if (active >= 0) document.getElementById(listId + active)?.scrollIntoView({ block: "nearest" });

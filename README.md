@@ -3,7 +3,7 @@
 A privacy-conscious walking hunt: the Flask API finds named public places in
 OpenStreetMap, adds available Wikipedia history, and saves each hunt and its
 stops in PostgreSQL. The React + Vite client renders the walk with Leaflet.
-No AI services or API keys are used; DM Sans is loaded from Google Fonts.
+Groq clue writing is optional. DM Sans is loaded from Google Fonts.
 
 ## App
 
@@ -40,7 +40,7 @@ paths for local development.
 
 | Method | Path | Purpose |
 | --- | --- | --- |
-| `GET` | `/geocode?q={address}` | Resolve an address using OpenStreetMap Nominatim. |
+| `GET` | `/geocode?q={address}` | Resolve an address or append `&suggest=1` for autocomplete. |
 | `POST` | `/hunts` | Create a hunt. JSON: `start_latitude`, `start_longitude`, `distance` (miles), `num_sites`, and `game_type`. Returns the hunt record with its ID. |
 | `POST` | `/hunts/{id}/generate_locations` | Find real OSM places, add Wikipedia summaries/clues when available, and persist the stops. Optionally accepts `route_coordinates` as `[latitude, longitude]` pairs for Destination Mode. Existing stops are reused. |
 | `GET` | `/hunts/{id}/locations` | Return the saved hunt stops and clues. |
@@ -48,9 +48,7 @@ paths for local development.
 | `PUT` | `/hunts/{id}` | Update hunt setup fields. |
 | `DELETE` | `/hunts/{id}` | Delete a hunt. |
 
-The client uses geocoding, hunt creation, location generation, and location
-retrieval. Scores and visit progress remain in the browser because the current
-backend has no progress endpoint.
+The client restores saved hunts through `GET /hunts/{id}/progress`.
 
 The setup defaults to New York City, a one-mile walking radius, and the custom
 theme `LGBTQI Landmarks`. An optional destination uses a public OSRM-compatible
@@ -68,10 +66,30 @@ database; use the pooled Neon URL for serverless requests. There is no
 `OPENAI_API_KEY` or other API key requirement. `VITE_API_URL` is optional and
 should normally be left unset for same-origin deployment.
 
-The address fields send search text to Photon after a short typing pause.
-Selecting a suggestion uses its coordinates directly. Manually submitted
-addresses use OpenStreetMap Nominatim. Nearby places come from Overpass.
-Wikipedia's public API provides optional history. Hunt coordinates and generated
-stops are stored in the configured PostgreSQL database. The backend sets a
-descriptive User-Agent on its public API requests and falls back to OSM tags when
-Wikipedia has no matching article.
+## Search and generation
+
+Keep the default same-origin `/api` proxy. Flask sends suggestions to Photon
+after a typing pause and falls back to geotagged Wikipedia titles. Public
+Nominatim is for submitted addresses only. No new keys are required.
+Leaflet tiles and walking directions still load from their respective services.
+
+Provider limits apply per warm Python process. Photon requests are spaced
+at least 300 ms apart and Nominatim requests at least one second apart.
+Busy providers are skipped. Blocked or throttled lookups respect numeric
+Retry-After values or pause for 60 seconds. Multiple replicas need a shared
+limiter or a dedicated geocoder to enforce an app-wide quota.
+
+Generation shares in-flight lookups and caches successful nonempty source
+results for three minutes (128 entries). Map and Wikipedia keys include
+theme and search region. For relevant historical walks within its coverage,
+the [NYC LGBT Historic Sites Project](https://www.nyclgbtsites.org/) provides
+a live feed cached across routes. Historic stops can mark former venues.
+Only matching stops within the walking area are used. A hunt may be shorter
+when sources fail or there are too few qualifying sites.
+
+The Flask handler waits up to eight seconds for sources and another five
+for optional clue writing, leaving room for database work within the
+60-second function setting in `vercel.json`. Set server-only `GROQ_API_KEY`
+to enable writing from selected place facts. Otherwise the app builds
+puzzles from those facts and the place name. Wording can repeat. New hunts
+do not reuse a cache of completed clues. Resuming keeps saved clues stable.

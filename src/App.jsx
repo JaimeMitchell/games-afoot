@@ -16,7 +16,7 @@ const API_BASE = (import.meta.env.VITE_API_URL || "/api").replace(/\/$/, "");
 const DEFAULT_CENTER = [40.7128, -74.0060];
 const GPS_OPTIONS = { enableHighAccuracy: true, maximumAge: 0, timeout: 10000 };
 const API_TIMEOUT_MS = 15000;
-const GENERATE_TIMEOUT_MS = 75000;
+const GENERATE_TIMEOUT_MS = 45000;
 const WALKING_ROUTE_URL = "https://routing.openstreetmap.de/routed-foot/route/v1/driving";
 const CUSTOM_THEME = "__custom__";
 const DEFAULT_THEME = "Hidden History";
@@ -69,7 +69,10 @@ function clearActiveHuntId() {
 
 async function apiRequest(path, options = {}) {
     const controller = new AbortController();
-    const { timeoutMs = API_TIMEOUT_MS, ...fetchOptions } = options;
+    const { timeoutMs = API_TIMEOUT_MS, signal, ...fetchOptions } = options;
+    const abort = () => controller.abort();
+    if (signal?.aborted) abort();
+    signal?.addEventListener("abort", abort, { once: true });
     const timeoutId = setTimeout(() => controller.abort(), timeoutMs);
 
     try {
@@ -87,6 +90,9 @@ async function apiRequest(path, options = {}) {
             ? await response.json()
             : await response.text();
 
+        if (response.status === 504 || response.status === 503) {
+            throw new Error("The location service is busy. Your settings are still here. Please try again.");
+        }
         if (!response.ok) {
             const detail = body && typeof body === "object"
                 ? body.error || body.message
@@ -104,6 +110,7 @@ async function apiRequest(path, options = {}) {
         throw error;
     } finally {
         clearTimeout(timeoutId);
+        signal?.removeEventListener("abort", abort);
     }
 }
 
@@ -358,9 +365,12 @@ function MapRouteBounds({ routeCoordinates }) {
     return null;
 }
 
-async function findWalkingRoute(origin, destination) {
+async function findWalkingRoute(origin, destination, signal) {
     const controller = new AbortController();
     const timeoutId = setTimeout(() => controller.abort(), API_TIMEOUT_MS);
+    const abort = () => controller.abort();
+    if (signal?.aborted) abort();
+    signal?.addEventListener("abort", abort, { once: true });
     const coordinates = `${origin[1]},${origin[0]};${destination[1]},${destination[0]}`;
 
     try {
@@ -390,6 +400,7 @@ async function findWalkingRoute(origin, destination) {
         throw error;
     } finally {
         clearTimeout(timeoutId);
+        signal?.removeEventListener("abort", abort);
     }
 }
 
@@ -534,6 +545,12 @@ function App() {
     const [showHowToPlay, setShowHowToPlay] = useState(false);
     const [unit, setUnit] = useState("imperial");
     const destinationPreviewRequest = useRef(0);
+    const previewController = useRef(null);
+    const cancelPreview = () => {
+        destinationPreviewRequest.current += 1;
+        previewController.current?.abort();
+    };
+    useEffect(() => () => previewController.current?.abort(), []);
     const [placeChoices, setPlaceChoices] = useState(null);
     const selectedPlaces = useRef({});
 
@@ -684,7 +701,7 @@ function App() {
         window.addEventListener("keydown", closeOnEscape);
         return () => {
             window.removeEventListener("keydown", closeOnEscape);
-            trigger?.focus();
+            if (trigger instanceof HTMLElement) trigger.focus();
         };
     }, [showHowToPlay]);
 
@@ -746,7 +763,7 @@ function App() {
         locateMe(true);
     }, [restoring, phase]);
 
-    const resolveAddress = async () => {
+    const resolveAddress = async (signal) => {
         const query = address.trim();
         if (!query) {
             throw new Error("Enter a starting address or use your current location.");
@@ -756,18 +773,18 @@ function App() {
             throw new Error("Enter an address or use your current location.");
         }
 
-        return resolveGeocodedAddress(query, "start");
+        return resolveGeocodedAddress(query, "start", signal);
     };
 
-    const resolveGeocodedAddress = async (value, label) => {
+    const resolveGeocodedAddress = async (value, label, signal) => {
         const query = value.trim();
         if (!query) throw new Error(`Enter a ${label} address.`);
         const selected = selectedPlaces.current[label];
         if (selected?.label === query) return [selected.latitude, selected.longitude];
-        const result = await apiRequest(`/geocode?q=${encodeURIComponent(searchQuery(query))}`);
+        const result = await apiRequest(`/geocode?q=${encodeURIComponent(searchQuery(query))}`, { signal });
         if (result.matches) {
             const error = new Error(`Choose a suggestion in the ${label} field. If it’s missing, enter a street address or paste coordinates (latitude, longitude).`);
-            error.choices = { label, matches: result.matches };
+            Object.assign(error, { choices: { label, matches: result.matches } });
             throw error;
         }
         const position = [Number(result.latitude), Number(result.longitude)];
@@ -778,17 +795,20 @@ function App() {
     };
 
     const previewDestination = async (value, selectedOrigin) => {
-        const requestId = ++destinationPreviewRequest.current;
+        cancelPreview();
+        const requestId = destinationPreviewRequest.current;
+        previewController.current = new AbortController();
+        const { signal } = previewController.current;
         const query = value.trim();
         if (!query) return;
 
         setNotice("");
         try {
-            const origin = selectedOrigin ?? await resolveAddress();
+            const origin = selectedOrigin ?? await resolveAddress(signal);
             if (requestId !== destinationPreviewRequest.current) return;
-            const destination = await resolveGeocodedAddress(query, "destination");
+            const destination = await resolveGeocodedAddress(query, "destination", signal);
             if (requestId !== destinationPreviewRequest.current) return;
-            const route = await findWalkingRoute(origin, destination);
+            const route = await findWalkingRoute(origin, destination, signal);
             if (requestId !== destinationPreviewRequest.current) return;
             setStartPosition(origin);
             setDestinationPosition(destination);
@@ -803,7 +823,7 @@ function App() {
     };
 
     const choosePlace = (label, place) => {
-        destinationPreviewRequest.current += 1;
+        cancelPreview();
         selectedPlaces.current[label] = place;
         setPlaceChoices(null);
         setNotice("");
@@ -820,7 +840,7 @@ function App() {
 
     const startHunt = async (event) => {
         event.preventDefault();
-        destinationPreviewRequest.current += 1;
+        cancelPreview();
         clearActiveHuntId();
         setPlaceChoices(null);
         setBusy(true);
@@ -834,13 +854,17 @@ function App() {
                 throw new Error("Enter a theme for your hunt.");
             }
 
-            const position = await resolveAddress();
+            const [start, end] = await Promise.allSettled([
+                resolveAddress(),
+                destinationAddress.trim() ? resolveGeocodedAddress(destinationAddress, "destination") : null,
+            ]);
+            if (start.status === "rejected") throw start.reason;
+            if (end.status === "rejected") throw end.reason;
+            const position = start.value;
+            const destination = end.value;
             setStartPosition(position);
             setPlayerPosition(position);
             setHasLiveFix(false);
-            const destination = destinationAddress.trim()
-                ? await resolveGeocodedAddress(destinationAddress, "destination")
-                : null;
             const route = destination
                 ? await findWalkingRoute(position, destination)
                 : null;
@@ -927,7 +951,7 @@ function App() {
     };
 
     const resetHunt = () => {
-        destinationPreviewRequest.current += 1;
+        cancelPreview();
         setPhase("setup");
         setLocations([]);
         clearActiveHuntId();
@@ -985,7 +1009,7 @@ function App() {
                     </filter>
                 </defs>
             </svg>
-            <section className="workspace" inert={showHowToPlay ? "" : undefined}>
+            <section className="workspace" {...(showHowToPlay ? { inert: "" } : {})}>
                 <aside className="side-panel">
                     <header className="topbar">
                         <a className="wordmark" href="/" aria-label="Games Afoot home">
@@ -1028,6 +1052,8 @@ function App() {
                                 <div className="location-field">
                                     <span className="field-icon" aria-hidden="true">⌖</span>
                                     <AddressCombobox
+                                        apiBase={API_BASE}
+                                        disabled={busy}
                                         id="start-point"
                                         matches={placeChoices?.label === "start" ? placeChoices.matches : null}
                                         onSelect={place => choosePlace("start", place)}
@@ -1035,7 +1061,7 @@ function App() {
                                         onChange={(event) => {
                                             needsInitialLocation.current = false;
                                             locationRequest.current += 1;
-                                            destinationPreviewRequest.current += 1;
+                                            cancelPreview();
                                             selectedPlaces.current.start = null;
                                             setPlaceChoices(null);
                                             setNotice("");
@@ -1047,7 +1073,7 @@ function App() {
                                         required
                                     />
                                 </div>
-                                <button className="gps-link" type="button" onClick={() => locateMe()}>
+                                <button className="gps-link" disabled={busy} type="button" onClick={() => locateMe()}>
                                     <img src="/gamesafoot-icon.png" alt="" /> Use my current location
                                 </button>
 
@@ -1057,6 +1083,8 @@ function App() {
                                 <div className="location-field">
                                     <span className="field-icon" aria-hidden="true">●</span>
                                     <AddressCombobox
+                                        apiBase={API_BASE}
+                                        disabled={busy}
                                         id="destination-point"
                                         distanceFrom={startPosition && (place => distanceBetween(startPosition, [place.latitude, place.longitude]))}
                                         formatDistance={meters => formatDistance(meters, unit)}
@@ -1064,7 +1092,7 @@ function App() {
                                         onSelect={place => choosePlace("destination", place)}
                                         value={destinationAddress}
                                         onChange={(event) => {
-                                            destinationPreviewRequest.current += 1;
+                                            cancelPreview();
                                             selectedPlaces.current.destination = null;
                                             setPlaceChoices(null);
                                             setDestinationAddress(event.target.value);
@@ -1162,6 +1190,9 @@ function App() {
                                 </>
                             ) : activeLocation && (
                                 <>
+                                    {locations.length < stopCount && (
+                                        <p role="status">Found {locations.length} of {stopCount} requested stops. This shorter hunt is ready to play.</p>
+                                    )}
                                     <div className="hunt-summary">
                                         <span className="summary-tag">{gameType}</span>
                                         <span className="summary-tag">
@@ -1171,7 +1202,7 @@ function App() {
                                     <div
                                         className="step-progress"
                                         aria-label={`${visited.length + 1} of ${locations.length} stops`}
-                                        style={{ "--steps": locations.length }}
+                                        style={/** @type {React.CSSProperties & {"--steps": number}} */ ({ "--steps": locations.length })}
                                     >
                                         {locations.map((location, index) => (
                                             <span

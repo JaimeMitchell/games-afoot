@@ -30,3 +30,13 @@ export function rankPlaces(query, places, distanceFrom) {
     return ranked.sort((a, b) => b.hits - a.hits || (a.distance ?? 0) - (b.distance ?? 0))
         .slice(0, 5).map(item => item.place);
 }
+
+// An aborted response can still finish parsing after the next keystroke.
+export async function suggestions(base, query, signal) {
+    const params = new URLSearchParams({ q: searchQuery(query), suggest: "1" });
+    const response = await fetch(base + "/geocode?" + params, { signal });
+    if (!response.ok) throw new Error("Suggestions unavailable");
+    const data = await response.json();
+    if (signal.aborted) return null;
+    return data.matches;
+}

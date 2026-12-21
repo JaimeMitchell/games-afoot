@@ -26,3 +26,21 @@ test("street addresses still work with abbreviated street types", () => {
     const address = { label: "10 W Main Rd, London" };
     assert.deepEqual(rankPlaces("10 West Main Road London", [address]), [address]);
 });
+
+test("an obsolete response cannot overwrite newer suggestions even if JSON finishes late", async t => {
+    const { suggestions } = await import("../src/placeSearch.mjs");
+    let finish;
+    const delayed = new Promise(resolve => { finish = resolve; });
+    t.mock.method(globalThis, "fetch", async (url, {signal}) => {
+        assert.ok(url.startsWith("/api/geocode?"));
+        assert.ok(signal instanceof AbortSignal);
+        return {ok: true, json: () => url.includes("old") ? delayed : {matches: ["new"]}};
+    });
+    const controller = new AbortController();
+    const old = suggestions("/api", "old", controller.signal);
+    controller.abort();
+    const current = await suggestions("/api", "new", new AbortController().signal);
+    finish({matches: ["old"]});
+    assert.equal(await old, null);
+    assert.deepEqual(current, ["new"]);
+});

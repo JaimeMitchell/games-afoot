@@ -6,6 +6,7 @@ from ..models.location import Location
 from ..models.hunt import Hunt
 from ..models.progress import Progress
 from sqlalchemy.exc import SQLAlchemyError
+from ..services.providers import settled, suggestions, SEARCH
 from ..services.place_generator import (
     PlaceServiceError,
     _distance_meters,
@@ -27,10 +28,21 @@ def lookup_address():
     if len(address) > 250:
         return make_response(jsonify({"message": "Address is too long."}), 400)
 
-    try:
-        result = geocode_address(address)
-    except PlaceServiceError as error:
-        return make_response(jsonify({"message": str(error)}), 502)
+    if request.args.get("suggest") == "1":
+        rows = suggestions(address) if len(address) >= 3 else []
+        if rows is None:
+            return jsonify(message="Suggestions unavailable. Try entering an address."), 503
+        return jsonify(matches=rows)
+
+    key = ("address", address.casefold())
+    resolved = settled({key: lambda: geocode_address(address)}, 4, pool=SEARCH)
+    result = resolved.get(key)
+    if not result:
+        rows = suggestions(address)
+        if rows:
+            return jsonify(matches=rows)
+        if key not in resolved or rows is None:
+            return jsonify(message="Address search unavailable. Please retry."), 503
     if result is None:
         return make_response(jsonify({"message": "No match found. Enter a street address or paste coordinates (latitude, longitude)."}), 404)
     return jsonify(result)
