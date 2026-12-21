@@ -338,6 +338,12 @@ def generate_locations(hunt, route_coordinates=None):
         raise ValueError("Invalid hunt coordinates.")
     if not 0.1 <= distance_miles <= 20 or not 1 <= count <= 12:
         raise ValueError("Invalid hunt parameters.")
+    if route_coordinates is not None:
+        if not isinstance(route_coordinates, list) or len(route_coordinates) < 2:
+            raise ValueError("route is invalid.")
+        for pt in route_coordinates:
+            if not isinstance(pt, (list, tuple)) or len(pt) < 2:
+                raise ValueError("route is invalid.")
 
     places = generate_places(
         latitude,
