@@ -358,7 +358,6 @@ summary.card-kicker { cursor: pointer; align-items: center; font-size: 10px; }
 details[open] .card-kicker::after { transform: rotate(225deg); }
 .card-kicker span:last-child { margin-left: auto; color: var(--signal); }
 .locked-clue, .revealed-clue { display: flex; gap: 11px; align-items: flex-start; padding-top: 13px; }
-.clue-number { color: var(--signal); font: 700 9px var(--mono); padding-top: 3px; }
 .locked-clue p, .revealed-clue p { margin: 0; color: var(--ink); font-family: var(--sans), sans-serif; font-weight: 400; font-size: 12px; line-height: 1.55; }
 .locked-clue p { color: var(--muted-light); font-style: italic; }
 .lock-symbol { margin-left: auto; color: var(--muted-light); font-size: 17px; }
@@ -384,7 +383,7 @@ details[open] .card-kicker::after { transform: rotate(225deg); }
     from { opacity: 0; transform: translateY(5px); }
     to { opacity: 1; transform: translateY(0); }
 }
-.next-clue-note { margin: 11px 0 0 22px; color: var(--muted); font-family: var(--sans); font-size: 11px; }
+.next-clue-note { margin: 11px 0 0; color: var(--muted); font-family: var(--sans); font-size: 11px; }
 .arrival-card { display: flex; align-items: flex-start; gap: 12px; margin-top: 17px; padding: 12px; background: var(--soft); border-radius: 12px; }
 .arrival-card--ready { background: var(--map-wash); }
 .arrival-symbol { color: var(--signal); font-size: 19px; line-height: 1; }
@@ -464,7 +463,7 @@ details[open] .card-kicker::after { transform: rotate(225deg); }
 }
 
 .field-label, .eyebrow, .gps-link, .range-ends, .summary-tag, .progress-heading small,
-.distance-badge, .clue-number, .locked-clue p b, .revealed-clue p b, .next-clue-note,
+.distance-badge, .locked-clue p b, .revealed-clue p b, .next-clue-note,
 .arrival-card small, .score-card > span, summary.card-kicker {
     font-size: .875rem;
     letter-spacing: .02em;
@@ -551,9 +550,15 @@ details[open] .card-kicker::after { transform: rotate(225deg); }
     .map-notice {
         display: block;
         position: absolute;
-        inset: 8px 66px auto 8px;
+        /* Leave both control columns clear, including the landscape locate button. */
+        z-index: 501;
+        top: 50%;
+        left: 50%;
+        transform: translate(-50%, -50%);
+        width: min(28rem, calc(100% - 132px));
         margin: 0;
-        max-height: 30%;
+        max-height: 55%;
+        text-align: center;
         overflow: auto;
         overflow-wrap: anywhere;
     }

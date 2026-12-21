@@ -1,6 +1,5 @@
-import { Fragment, useEffect, useMemo, useRef, useState } from "react";
+import { useEffect, useMemo, useRef, useState } from "react";
 import {
-    Circle,
     MapContainer,
     Marker,
     TileLayer,
@@ -430,6 +429,71 @@ function offsetSearchZone(locations, index, routeCoordinates) {
     return [latitude, longitude];
 }
 
+function SearchZones({ locations, visited, activeIndex, routeCoordinates }) {
+    const map = useMap();
+    useEffect(() => {
+        const zones = locations.flatMap((_, index) => visited.includes(index) ? [] : [{
+            index,
+            center: offsetSearchZone(locations, index, routeCoordinates),
+        }]);
+        if (!zones.length) return;
+
+        const layers = L.layerGroup().addTo(map);
+        // Paint all translucent fills first so none can tint an earlier outline.
+        for (const { index, center } of zones) {
+            const current = index === activeIndex;
+            L.circle(center, {
+                radius: 120, stroke: false,
+                fillColor: current ? SCARLET : "#D3EBF0",
+                fillOpacity: current ? 0.1 : 0.34,
+            }).addTo(layers);
+        }
+
+        const outlines = zones.map(({ center, index }) => L.circle(center, {
+            radius: 120, fill: false, interactive: false,
+            color: index === activeIndex ? SCARLET : "#013756",
+            opacity: index === activeIndex ? 0.85 : 1,
+            weight: 2, dashArray: "8 7",
+        }).addTo(layers).getElement());
+
+        const defs = L.SVG.create("defs");
+        outlines[0].ownerSVGElement.prepend(defs);
+        const observer = new MutationObserver(syncMasks);
+        const copies = [];
+        for (const [order, outline] of outlines.entries()) {
+            if (!order) continue;
+            const mask = L.SVG.create("mask");
+            mask.id = `zone-mask-${L.stamp(outline)}`;
+            // White reveals this stroke. Solid black cuts out every earlier disk,
+            // including the gaps in its dashed border and a pixel of clearance.
+            for (const source of [outline, ...outlines.slice(0, order)]) {
+                const path = L.SVG.create("path");
+                const color = source === outline ? "white" : "black";
+                path.setAttribute("fill", color);
+                path.setAttribute("stroke", color);
+                path.setAttribute("stroke-width", "4");
+                mask.append(path);
+                copies.push({ source, path });
+            }
+            defs.append(mask);
+            outline.setAttribute("mask", `url(#${mask.id})`);
+        }
+
+        // Leaflet rewrites projected paths when the map pans or zooms.
+        function syncMasks() {
+            for (const { source, path } of copies) path.setAttribute("d", source.getAttribute("d"));
+        }
+        syncMasks();
+        for (const outline of outlines) observer.observe(outline, { attributeFilter: ["d"] });
+        return () => {
+            observer.disconnect();
+            defs.remove();
+            layers.remove();
+        };
+    }, [map, locations, visited, activeIndex, routeCoordinates]);
+    return null;
+}
+
 function App() {
     const shell = useRef(null);
     const closeHelp = useRef(null);
@@ -460,6 +524,13 @@ function App() {
     const [busy, setBusy] = useState(false);
     const [restoring, setRestoring] = useState(() => readActiveHuntId() !== null);
     const [notice, setNotice] = useState("");
+    const panelNotice = useRef(null);
+    useEffect(() => {
+        const message = panelNotice.current;
+        if (notice && message?.getClientRects().length) {
+            message.scrollIntoView({ block: "nearest" });
+        }
+    }, [notice, panelOpen, phase]);
     const [showHowToPlay, setShowHowToPlay] = useState(false);
     const [unit, setUnit] = useState("imperial");
     const destinationPreviewRequest = useRef(0);
@@ -1068,7 +1139,7 @@ function App() {
                                     </select>
                                 </div>
 
-                                {notice && <p className="notice" role="alert">{notice}</p>}
+                                {notice && <p ref={panelNotice} className="notice" role="alert">{notice}</p>}
                                 <button className="primary-button" type="submit" disabled={busy || restoring}>
                                     {restoring ? "Restoring hunt…" : busy ? "Creating hunt…" : "Start Hunt"} <span aria-hidden="true">→</span>
                                 </button>
@@ -1136,12 +1207,10 @@ function App() {
                                             const unlockDistances = [1200, 400, 120];
                                             return isUnlocked ? (
                                                 <div className="revealed-clue" key={`${activeLocation.id}-${index}`}>
-                                                    <span className="clue-number">{String(index + 1).padStart(2, "0")}</span>
                                                     <p><b>CLUE {index + 1}</b><br />{localizeClue(clue, unit)}</p>
                                                 </div>
                                             ) : (
                                                 <div className="locked-clue" key={`${activeLocation.id}-${index}`}>
-                                                    <span className="clue-number">{String(index + 1).padStart(2, "0")}</span>
                                                     <p>
                                                         <b>CLUE {index + 1}</b><br />
                                                         Unlock within {formatDistance(unlockDistances[index], unit)}.
@@ -1173,7 +1242,7 @@ function App() {
                                     )}
                                 </>
                             )}
-                            {notice && <p className="notice" role="status">{notice}</p>}
+                            {notice && <p ref={panelNotice} className="notice" role="status">{notice}</p>}
                             <button className="quiet-button" type="button" onClick={resetHunt}>End Hunt</button>
                         </div>
                     )}
@@ -1210,6 +1279,7 @@ function App() {
                                 <Tooltip>You are here</Tooltip>
                             </Marker>
                         )}
+                        <SearchZones locations={locations} visited={visited} activeIndex={activeIndex} routeCoordinates={routeCoordinates} />
                         {locations.map((location, index) => {
                             if (visited.includes(index)) {
                                 return (
@@ -1224,26 +1294,13 @@ function App() {
                             }
                             const zoneCenter = offsetSearchZone(locations, index, routeCoordinates);
                             return (
-                                <Fragment key={`zone-${location.id ?? index}`}>
-                                    <Circle
-                                        center={zoneCenter}
-                                        radius={120}
-                                        pathOptions={{
-                                            color: index === activeIndex ? SCARLET : "#013756",
-                                            opacity: index === activeIndex ? 0.85 : 1,
-                                            weight: 2,
-                                            fillColor: index === activeIndex ? SCARLET : "#D3EBF0",
-                                            fillOpacity: index === activeIndex ? 0.1 : 0.34,
-                                            dashArray: index === activeIndex ? "8 7" : undefined,
-                                        }}
-                                    />
-                                    <Marker
-                                        position={zoneCenter}
-                                        icon={stopIcon(index === activeIndex ? "Current" : "Upcoming", index + 1)}
-                                    >
-                                        <Tooltip direction="top">Search zone {index + 1}</Tooltip>
-                                    </Marker>
-                                </Fragment>
+                                <Marker
+                                    key={`zone-${location.id ?? index}`}
+                                    position={zoneCenter}
+                                    icon={stopIcon(index === activeIndex ? "Current" : "Upcoming", index + 1)}
+                                >
+                                    <Tooltip direction="top">Search zone {index + 1}</Tooltip>
+                                </Marker>
                             );
                         })}
                     </MapContainer>

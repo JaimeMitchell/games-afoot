@@ -48,6 +48,8 @@ CUSTOM_THEME_FILTERS = [
     '["tourism"="attraction"]',
     '["tourism"="artwork"]',
     '["lgbtq"]',
+    '["lgbt"]',
+    '["community_centre:for"~"lgbt|queer",i]',
     NOTABLE_FILTER,
     '["heritage"]',
     '["tourism"="gallery"]',
@@ -112,15 +114,8 @@ THEME_SEARCH_EXPANSIONS = {
     "dyke": ("dyke", "lesbian", "queer", "LGBTQ", "lesbian history"),
     "lesbian": ("lesbian", "dyke", "queer", "LGBTQ", "women's history"),
     "queer": ("queer", "LGBTQ", "gay", "lesbian", "LGBT history"),
-    "lgbt": ("LGBT", "LGBTQ", "queer", "gay", "lesbian"),
-    "lgbtq": ("LGBTQ", "queer", "gay", "lesbian", "LGBT history"),
-    "lgbtqi": (
-        "LGBTQI", "LGBTQ", "LGBTQIA", "queer history", "gay history",
-        "lesbian history",
-    ),
-    "lgbtqia": (
-        "LGBTQIA", "LGBTQI", "queer history", "gay history", "lesbian history",
-    ),
+    "lgbt": ("LGBT", "LGBTQ", "LGBTQI", "LGBTQIA", "queer", "gay", "lesbian",
+             "bisexual", "transgender", "intersex"),
     "jazz": ("jazz", "jazz club", "jazz history", "music venue"),
 }
 
@@ -288,6 +283,9 @@ def find_landmarks(
         filters=filters,
         route_coordinates=route_coordinates,
     )
+    if filters == CUSTOM_THEME_FILTERS:
+        # A generic bar next door must not displace a tagged venue before matching.
+        return landmarks
     return _spread_landmarks(landmarks, count)
 
 
@@ -369,7 +367,8 @@ def _overpass_places(
         if not name or not position:
             continue
 
-        fit = _place_fit(position, origin, radius_meters, route_coordinates) if route_coordinates else None
+        limit = ROUTE_CORRIDOR_METERS if filters == CUSTOM_THEME_FILTERS else MAX_STOP_OFFSET_METERS
+        fit = _place_fit(position, origin, radius_meters, route_coordinates, limit) if route_coordinates else None
         if route_coordinates and fit is None:
             continue
         route_distance, route_progress = fit[1:] if fit else (None, None)
@@ -385,6 +384,8 @@ def _overpass_places(
         }
 
     sort_key = "route_progress" if route_coordinates else "distance"
+    if filters == CUSTOM_THEME_FILTERS:
+        return sorted(found.values(), key=lambda place: place[sort_key])
     return _dedupe_nearby(
         sorted(found.values(), key=lambda place: place[sort_key])
     )
@@ -473,16 +474,19 @@ def find_wikipedia_places(latitude, longitude, radius_meters, count):
     return sorted(places, key=lambda place: place["distance"])
 
 
+def _canonical_theme(theme):
+    # Preserve the player's display label; normalize only provider searches.
+    return re.sub(r"\blgbt(?:q(?:ia?)?)?\b\+?", "LGBT", str(theme).strip(), flags=re.I)
+
+
 def _theme_search_terms(theme):
-    normalized = _normalized_title(theme)
-    words = set(normalized.split())
-    expanded = {theme.strip()}
+    theme = _canonical_theme(theme)
+    words = set(_normalized_title(theme).split())
+    expanded = {theme}
     for keyword, terms in THEME_SEARCH_EXPANSIONS.items():
-        if keyword in words or keyword in normalized:
+        if keyword in words:
             expanded.update(terms)
-    if not expanded:
-        expanded.add(theme.strip())
-    return " OR ".join(sorted(expanded, key=len, reverse=True))
+    return " OR ".join(sorted(expanded, key=lambda term: (-len(term), term)))
 
 
 def _theme_relevance_words(theme):
@@ -492,7 +496,7 @@ def _theme_relevance_words(theme):
         "art", "wall", "honor", "archive", "archives", "landmark", "landmarks", "places",
         "sites", "spots", "locations", "hunt", "tour", "walk",
     }
-    words = set(_normalized_title(theme).split())
+    words = set(_normalized_title(_canonical_theme(theme)).split())
     for keyword, terms in THEME_SEARCH_EXPANSIONS.items():
         if keyword in words:
             words.update(
@@ -519,18 +523,32 @@ def find_themed_wikipedia_places(
     """Search Wikipedia for theme-matching articles, with a slight radius expansion."""
     terms = _theme_search_terms(theme)
     search_radius = radius_meters * 1.5
+    # Look for local articles before applying the exact walking-path checks.
+    center = (latitude, longitude)
+    coverage = search_radius
+    if route_coordinates:
+        samples = _sample_route_coordinates(route_coordinates, max_points=3)
+        center = samples[len(samples) // 2] if len(samples) > 2 else tuple(
+            (a + b) / 2 for a, b in zip(samples[0], samples[-1])
+        )
+        coverage = max(_distance_meters(center, point) for point in route_coordinates) + ROUTE_CORRIDOR_METERS
+    km = max(1, math.ceil(coverage / 1000))
+    local_terms = f"({terms}) nearcoord:{km}km,{center[0]:.6f},{center[1]:.6f}"
+    article_options = {
+        "prop": "coordinates|extracts|description|categories",
+        "colimit": "max", "cllimit": "max", "clshow": "!hidden",
+        "exintro": "1", "explaintext": "1", "exlimit": "max", "exchars": 900,
+    }
     try:
         response = requests.get(
             WIKIPEDIA_API_URL,
             params={
                 "action": "query",
                 "generator": "search",
-                "gsrsearch": terms,
-                "gsrnamespace": "0|14",
-                "gsrlimit": 50,
-                "prop": "coordinates|extracts|description",
-                "colimit": "max",
-                "explaintext": "1",
+                "gsrsearch": local_terms,
+                "gsrnamespace": "0",
+                "gsrlimit": 150,
+                **article_options,
                 "format": "json",
             },
             headers={"User-Agent": USER_AGENT},
@@ -551,8 +569,9 @@ def find_themed_wikipedia_places(
         name = (page.get("title") or "").strip()
         description = (page.get("description") or "").strip()
         extract = (page.get("extract") or "").strip()
-        searchable = _normalized_title(f"{name} {description} {extract}")
-        if not name or not any(word in searchable for word in theme_words):
+        categories = [item["title"].split(":", 1)[-1] for item in page.get("categories", [])]
+        searchable = _normalized_title(" ".join([name, description, extract, *categories]))
+        if not name or not theme_words.intersection(searchable.split()):
             return
         if _is_non_landmark_page(name, description.casefold()):
             return
@@ -569,7 +588,7 @@ def find_themed_wikipedia_places(
         distance = _distance_meters(origin, position)
         route_distance = route_progress = None
         if route_coordinates:
-            fit = _place_fit(position, origin, radius_meters, route_coordinates)
+            fit = _place_fit(position, origin, radius_meters, route_coordinates, ROUTE_CORRIDOR_METERS)
             if fit is None:
                 return
             _, route_distance, route_progress = fit
@@ -586,6 +605,7 @@ def find_themed_wikipedia_places(
             "latitude": position[0],
             "longitude": position[1],
             "tags": {},
+            "categories": categories,
             "distance": distance,
             "route_distance": route_distance,
             "route_progress": route_progress,
@@ -607,9 +627,7 @@ def find_themed_wikipedia_places(
                     "gsrsearch": _theme_fallback_search_query(theme),
                     "gsrnamespace": "0",
                     "gsrlimit": 50,
-                    "prop": "coordinates|extracts|description",
-                    "colimit": "max",
-                    "explaintext": "1",
+                    **article_options,
                     "format": "json",
                 },
                 headers={"User-Agent": USER_AGENT},
@@ -629,13 +647,11 @@ def find_themed_wikipedia_places(
                 params={
                     "action": "query",
                     "generator": "geosearch",
-                    "ggscoord": f"{latitude}|{longitude}",
-                    "ggsradius": min(max(round(search_radius), 1000), 10000),
+                    "ggscoord": f"{center[0]}|{center[1]}",
+                    "ggsradius": min(max(round(coverage), 1000), 10000),
                     "ggslimit": 50,
                     "ggsnamespace": "0",
-                    "prop": "coordinates|extracts|description",
-                    "exintro": "1",
-                    "explaintext": "1",
+                    **article_options,
                     "format": "json",
                 },
                 headers={"User-Agent": USER_AGENT},
@@ -790,7 +806,7 @@ def _confirm_standing_in_osm(places):
     for element in payload.get("elements", []):
         tags = element.get("tags", {})
         position = _element_position(element)
-        if position is None or _is_defunct_element(tags):
+        if position is None or tags.get("access") in {"private", "no"} or _is_defunct_element(tags):
             continue
         names = [tags.get(key) for key in ("name", "official_name", "alt_name", "short_name")]
         elements.append((position, [name for name in names if name]))
@@ -947,6 +963,69 @@ def _tag_hint(tags):
     return details
 
 
+def _puzzle_clues(place):
+    """Use the actual name and map details without giving away the answer."""
+    tags = place.get("tags") or {}
+    name = re.sub(r"\s*\([^)]*\)$", "", place["name"]).strip()
+    words = re.findall(r"[^\W_]+", name)
+    letters = "".join(words)
+    kind = tags.get("amenity") or tags.get("tourism") or tags.get("historic")
+    riddles = {
+        "bar": "I share my name with a measure of music and a slab of chocolate. Here, you can order a round.",
+        "pub": "My full name means a public house. My shorter name is just three letters. Where am I?",
+        "nightclub": "My name promises two things — a time after sunset and a place to dance.",
+        "library": "What can you take home for free, then bring back so someone else can finish the story?",
+        "cinema": "The lights go down before the stars come out. Where would you buy a ticket?",
+        "theatre": "I have a house full of seats and a cast without a broken bone. What am I?",
+        "museum": "I collect things people travel to see. My labels tell stories, and my treasures stay put.",
+        "cafe": "Where might a shot wake you up and a little foam turn into a work of art?",
+    }
+    first = riddles.get(kind)
+    if kind in ("bar", "pub") and any(tags.get(k) in ("primary", "only") for k in ("lgbt", "lgbtq")):
+        first = "Look for an LGBTQ gathering spot where a round comes in glasses and a toast needs no bread."
+    if kind == "bar" and len(letters) % 2 and not tags.get("lgbtq") and not tags.get("lgbt"):
+        first = "You can raise a glass here, or raise the same three-letter word to make a challenge harder."
+    if not first:
+        units = "letters" if letters.isalpha() else "letters and digits"
+        first = f"Which nearby name has {len(letters)} {units} in all? Ignore spaces and punctuation."
+        if kind and kind != "yes":
+            first = f"Scout the block for a {kind.replace('_', ' ')}. " + first
+    if tags.get("start_date", "").isdigit() and len(tags["start_date"]) == 4:
+        first = f"Turn the clock back to {tags['start_date']}. Which nearby place traces its beginnings to that year?"
+    if len(words) > 1 and len(letters) > len(words):
+        initials = " · ".join(word[0].upper() for word in words)
+        second = f"Read the names around you one word at a time. Which name matches {initials}?"
+    elif len(letters) >= 4:
+        second = f"Read the signs from both ends. The name starts with {letters[0].upper()} and ends with {letters[-1].upper()}."
+    else:
+        second = f"Count the words in the name. You’re looking for {len(words)}."
+    return [first, second]
+
+
+def improve_clues(place, clues):
+    """Replace only weak hints, including those stored in older hunts."""
+    if not clues or len(clues) < 2:
+        return clues
+    result = list(clues)
+    placeholders = (
+        "Use the search zone on the map", "Sourced link to the theme:",
+        "Look for a distinctive landmark tucked", "Look for a distinctive public place",
+        "Look for a nearby street", "Look for on ", "Look for the street.",
+    )
+    for index in (0, 1):
+        text = (result[index] or "").strip()
+        category = re.fullmatch(
+            r"(?:An? |Look for an? )(bar|pub|cafe|museum|nightclub|library|theatre|"
+            r"cinema|public place|restaurant|park|gallery|historic landmark)"
+            r"(?:, mapped by the community as LGBTQ-focused)?[.]?", text, re.I,
+        )
+        if category and not place.get("tags"):
+            place = {**place, "tags": {"amenity": category[1].lower()}}
+        if category or text.startswith(placeholders) or (index == 1 and text == result[0]):
+            result[index] = _puzzle_clues(place)[index]
+    return result
+
+
 def build_clues(place, summary):
     name = place["name"]
     tags = place.get("tags", {})
@@ -1019,11 +1098,11 @@ def build_clues(place, summary):
     clue_three = (
         f"Find {name}{location}: this {historic} landmark{history} is your stop."
     )
-    return [
+    return improve_clues(place, [
         _mask_landmark_name(clue_one, name, aliases),
         _mask_landmark_name(clue_two, name, aliases),
         clue_three,
-    ]
+    ])
 
 
 def generate_landmark_details(place, summary=""):
@@ -1372,6 +1451,7 @@ def _groq_memory_places(
     theme,
     route_coordinates=None,
     minimum=None,
+    excluded_names=(),
 ):
     """Ask the AI to name themed places, then keep only those verifiably inside the play area."""
     start_area = reverse_geocode_neighborhood(latitude, longitude)
@@ -1406,7 +1486,8 @@ def _groq_memory_places(
     region = _relaxed_region(latitude, longitude, start_area)
 
     candidates = []
-    used_names = set()
+    used_names = set(excluded_names)
+    limit = MAX_STOP_OFFSET_METERS if str(theme).strip().casefold() in THEME_FILTERS else ROUTE_CORRIDOR_METERS
     nominatim_failures = 0
     nominatim_error = None
     for stop in stops:
@@ -1445,7 +1526,7 @@ def _groq_memory_places(
             continue
         clue_one, clue_two, clue_three, story = parsed
         if route_coordinates:
-            if _place_fit(position, (latitude, longitude), radius_meters, route_coordinates) is None:
+            if _place_fit(position, (latitude, longitude), radius_meters, route_coordinates, limit) is None:
                 continue
             corridor_distance, progress = _route_metrics(position, route_coordinates)
             miss, order = corridor_distance / ROUTE_CORRIDOR_METERS, progress
@@ -1488,12 +1569,12 @@ def _groq_memory_places(
     return selected
 
 
-def _place_fit(position, origin, radius_meters, route_coordinates):
+def _place_fit(position, origin, radius_meters, route_coordinates, limit=MAX_STOP_OFFSET_METERS):
     """Return (distance_from_start, route_distance, route_progress), or None when outside the play area."""
     distance = _distance_meters(origin, position)
     if route_coordinates:
         route_distance, route_progress = _route_metrics(position, route_coordinates)
-        if route_distance > MAX_STOP_OFFSET_METERS:
+        if route_distance > limit:
             return None
         # Projection clamps places behind the start or past the finish to an endpoint.
         if not 0 < route_progress < _route_length(route_coordinates):
@@ -1508,12 +1589,12 @@ def _place_fit(position, origin, radius_meters, route_coordinates):
     return distance, None, None
 
 
-def _forward_stops(places, route):
+def _forward_stops(places, route, limit=MAX_STOP_OFFSET_METERS):
     """Keep the longest sequence advancing along the path and closing on the finish."""
     candidates = []
     for place in places:
         point = (float(place["latitude"]), float(place["longitude"]))
-        fit = _place_fit(point, route[0], None, route)
+        fit = _place_fit(point, route[0], None, route, limit)
         if fit:
             candidates.append((fit[2], _distance_meters(point, route[-1]), place))
     candidates.sort(key=lambda item: item[:2])
@@ -1525,6 +1606,15 @@ def _forward_stops(places, route):
         )
         chains.append((progress, remaining, previous + [place]))
     return max((chain for _, _, chain in chains), key=len, default=[])
+
+
+def _themed_route(places, route, count):
+    """Only allow wider detours when the closer stops cannot fill the hunt."""
+    for limit in (MAX_STOP_OFFSET_METERS, 240, ROUTE_CORRIDOR_METERS):
+        stops = _forward_stops(places, route, limit)
+        if len(stops) >= count:
+            break
+    return stops
 
 
 def _gather_real_candidates(
@@ -1540,6 +1630,7 @@ def _gather_real_candidates(
 
     theme_key = str(theme).strip().casefold()
     filters = THEME_FILTERS.get(theme_key, CUSTOM_THEME_FILTERS)
+    limit = ROUTE_CORRIDOR_METERS if filters == CUSTOM_THEME_FILTERS else MAX_STOP_OFFSET_METERS
     wanted = max(count * 3, 12)
 
     def overpass():
@@ -1593,7 +1684,7 @@ def _gather_real_candidates(
             place for place in wiki_places
             if _place_fit(
                 (float(place["latitude"]), float(place["longitude"])),
-                (latitude, longitude), radius_meters, route_coordinates,
+                (latitude, longitude), radius_meters, route_coordinates, limit,
             ) is not None
         ][:30]
         results[index] = _confirm_standing_in_osm(in_area)
@@ -1607,7 +1698,7 @@ def _gather_real_candidates(
             continue
         fit = _place_fit(
             (float(place["latitude"]), float(place["longitude"])),
-            origin, radius_meters, route_coordinates,
+            origin, radius_meters, route_coordinates, limit,
         )
         if fit is None:
             continue
@@ -1619,6 +1710,9 @@ def _gather_real_candidates(
             "route_progress": fit[2],
         })
     # Overpass hits on a Wikipedia-described place add little; keep one entry per spot.
+    if theme_key not in THEME_FILTERS:
+        words = _theme_relevance_words(theme)
+        candidates.sort(key=lambda p: not (_theme_evidence(p, words) or p.get("themed")))
     candidates = _dedupe_nearby(candidates)
     order_key = "route_progress" if route_coordinates else "distance"
     candidates.sort(key=lambda place: place[order_key])
@@ -1652,6 +1746,8 @@ def _add_wikidata_descriptions(candidates):
             by_id.setdefault(wikidata_id, []).append(place)
     ids = list(by_id)
     if not ids:
+        if any((p.get("tags") or {}).get("wikipedia") for p in candidates):
+            _add_wikipedia_extracts(candidates)
         return
 
     def fetch(chunk):
@@ -1772,8 +1868,13 @@ def _theme_evidence(place, theme_words):
     if not theme_words:
         return None
     tags = place.get("tags") or {}
-    if tags.get("lgbtq") in ("primary", "only", "yes") and theme_words & QUEER_THEME_WORDS:
+    if theme_words & QUEER_THEME_WORDS and (
+        any(tags.get(key) in ("primary", "only", "yes") for key in ("lgbtq", "lgbt"))
+        or re.search(r"\b(?:lgbt\w*|queer)\b", tags.get("community_centre:for", ""), re.I)
+    ):
         return "mapped on OpenStreetMap as LGBTQ-focused"
+    if theme_words.intersection(_normalized_title(tags.get("description", "")).split()):
+        return "its map description mentions the theme"
     for category in place.get("categories") or []:
         if theme_words & set(_normalized_title(category).split()):
             return f"filed on Wikipedia under \u201c{category}\u201d"
@@ -1968,7 +2069,8 @@ def _groq_write_clues(places, theme=""):
         "including histories documented by the communities themselves. clue_2 describes "
         "something a visitor could see from the street. Both must be true; if you do not "
         "know a true story, describe the kind of place and why it fits the theme. Never "
-        "invent events, performers, dates or quotes. Do NOT name the place, its nicknames, "
+        "invent events, performers, dates or quotes. Avoid bare categories, map instructions and source labels. "
+        "Use wordplay about the name if street details are unknown. Do NOT name the place, its nicknames, "
         "its street, or any address, and give no distances. Use the known facts when "
         'present. Return only JSON shaped as {"clues":[{"id":0,"clue_1":"...",'
         '"clue_2":"..."}]}.\n\n' + blocks
@@ -2111,15 +2213,8 @@ def _finish_place(place, written=None, origin=None):
                 clue for clue in build_clues(place, place["summary"])[:2] if clue not in clues
             ][: 2 - len(clues)]
     else:
-        kind = _type_phrase(place)
-        lgbtq = (place.get("tags") or {}).get("lgbtq") in ("primary", "only", "yes")
-        clues = [
-            kind + (", mapped by the community as LGBTQ-focused" if lgbtq else "") + ".",
-            "Use the search zone on the map to narrow down where to look.",
-        ]
-    if place.get("theme_note") and not (len(ai_clues) == 2 and all(ai_clues)):
-        note = _sanitize_groq_clue(f"Sourced link to the theme: {place['theme_note']}", name)
-        clues = [clues[0], note]
+        clues = _puzzle_clues(place)
+    clues = improve_clues(place, clues)
     clues.append(_compass_clue(place, origin or (float(place["latitude"]), float(place["longitude"]))))
     story = ""
     if place.get("summary"):
@@ -2154,7 +2249,11 @@ def generate_groq_places(
     selected = []
     if candidates:
         neighborhood = reverse_geocode_neighborhood(latitude, longitude) or "the area around the starting point"
-        candidates_for_ai = _curation_order(candidates, route_mode)[:MAX_CURATION_CANDIDATES]
+        candidates_for_ai = _curation_order(candidates, route_mode)
+        if not preset_theme:
+            words = _theme_relevance_words(theme)
+            candidates_for_ai.sort(key=lambda p: not (_theme_evidence(p, words) or p.get("themed")))
+        candidates_for_ai = candidates_for_ai[:MAX_CURATION_CANDIDATES]
         _add_wikidata_descriptions(candidates_for_ai)
         try:
             chosen = _groq_curate(
@@ -2201,6 +2300,9 @@ def generate_groq_places(
                 ranked.append((place, None))
                 used.add(id(place))
         if route_mode:
+            if not preset_theme:
+                eligible = _themed_route([p for p, _ in ranked], route_coordinates, count)
+                ranked = [item for item in ranked if item[0] in eligible]
             selected = _spread_along_route(ranked, count, _route_length(route_coordinates))
         else:
             selected = ranked[:count]
@@ -2212,21 +2314,23 @@ def generate_groq_places(
         for place, _stop in selected
     ]
 
-    if len(stops) < minimum:
+    # Two stops are playable, but custom hunts should try to fill every requested slot.
+    if len(stops) < (minimum if preset_theme else count):
+        known = {_normalized_title(stop["name"]) for _place, stop in stops}
         try:
             extra = _groq_memory_places(
                 latitude, longitude, distance_miles, count - len(stops), theme,
-                route_coordinates=route_coordinates, minimum=0,
+                route_coordinates=route_coordinates, minimum=0, excluded_names=known,
             )
         except PlaceServiceError as error:
             LOGGER.warning("AI place suggestions could not add stops: %s", error)
             extra = []
-        known = {_normalized_title(stop["name"]) for _place, stop in stops}
+        limit = MAX_STOP_OFFSET_METERS if preset_theme else ROUTE_CORRIDOR_METERS
         for stop in extra:
             if _normalized_title(stop["name"]) in known:
                 continue
             position = (float(stop["latitude"]), float(stop["longitude"]))
-            fit = _place_fit(position, (latitude, longitude), radius_meters, route_coordinates)
+            fit = _place_fit(position, (latitude, longitude), radius_meters, route_coordinates, limit)
             if fit is None:
                 continue
             stops.append(({order_key: fit[2] if route_mode else fit[0]}, stop))
@@ -2253,6 +2357,7 @@ def _generate_places(
 ):
     if route_coordinates is not None:
         route_coordinates = _validate_route_coordinates(route_coordinates)
+    game_type = _canonical_theme(game_type)
     if os.environ.get("GROQ_API_KEY"):
         # Errors propagate so the real cause reaches the JSON error message.
         return generate_groq_places(
@@ -2285,11 +2390,32 @@ def _generate_places(
             latitude,
             longitude,
             radius_meters,
-            count,
+            max(12, count * 3),
             str(game_type),
             route_coordinates=route_coordinates,
         )
-        themed_places = _dedupe_nearby(themed_places)
+        words = _theme_relevance_words(game_type)
+        if route_coordinates:
+            # A historic article can point to a vanished venue. Reuse the route
+            # response first, and check unmatched names against the current map.
+            matched, unchecked = [], []
+            for place in themed_places:
+                if _looks_defunct(place):
+                    continue
+                point = (float(place["latitude"]), float(place["longitude"]))
+                nearby = any(
+                    _distance_meters(point, (float(p["latitude"]), float(p["longitude"]))) <= 150
+                    and _names_match(place["name"], p["name"])
+                    for p in osm_places
+                )
+                (matched if nearby else unchecked).append(place)
+            themed_places = matched + _confirm_standing_in_osm(unchecked)
+        _add_wikidata_descriptions(osm_places)
+        mapped = [
+            place for place in osm_places
+            if _theme_evidence(place, words) and not _looks_defunct(place)
+        ]
+        themed_places = _dedupe_nearby([*themed_places, *mapped])
         if themed_places:
             if osm_places:
                 osm_positions = [
@@ -2312,6 +2438,8 @@ def _generate_places(
                         ),
                     )
                 )
+            if route_coordinates:
+                themed_places = _spread_landmarks(_themed_route(themed_places, route_coordinates, count), count)
             return [
                 generate_landmark_details(place, place.get("summary", ""))
                 for place in themed_places[:count]
@@ -2387,7 +2515,11 @@ def generate_places(
     )
     if route_coordinates:
         # Apply the same final ordering to AI, custom themes and map fallbacks.
-        places = _forward_stops(places, _validate_route_coordinates(route_coordinates))
+        route = _validate_route_coordinates(route_coordinates)
+        if str(game_type).strip().casefold() in THEME_FILTERS:
+            places = _forward_stops(places, route)
+        else:
+            places = _themed_route(places, route, count)
         if not places:
             raise PlaceServiceError("No stops found ahead on this route. Try another theme or destination.")
     return _dedupe_nearby(places)

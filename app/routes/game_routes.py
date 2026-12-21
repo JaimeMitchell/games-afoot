@@ -10,6 +10,7 @@ from ..services.place_generator import (
     PlaceServiceError,
     _distance_meters,
     generate_places,
+    improve_clues,
     geocode_address,
 )
 
@@ -119,7 +120,8 @@ def _progress_payload(hunt):
         db.session.add(progress)
     return {
         "hunt": hunt.to_dict(),
-        "stops": [location.to_dict() for location in hunt.locations],
+        "stops": [{**location.to_dict(), "clues": improve_clues({"name": location.name}, location.clues)}
+                  for location in hunt.locations],
         "progress": progress.to_dict(),
     }
 
@@ -269,7 +271,7 @@ def get_hunt(char_id):
             "location lat": location.latitude,
             "location long": location.longitude,
             "location description": location.description,
-            "location clues": location.clues,
+            "location clues": improve_clues({"name": location.name}, location.clues),
             "location id": location.id
         })
 

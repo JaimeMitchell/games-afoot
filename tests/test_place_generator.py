@@ -17,6 +17,44 @@ def _confirm_at_hint(name, region, viewbox, latitude_hint=None, longitude_hint=N
 
 
 class PlaceGeneratorTests(unittest.TestCase):
+    @patch.dict("os.environ", {"GROQ_API_KEY": ""})
+    @patch("app.services.place_generator.find_themed_wikipedia_places", return_value=[])
+    @patch("app.services.place_generator._post_overpass")
+    def test_theme_aliases_keep_tagged_stops_and_only_widen_when_needed(self, post, wiki):
+        def node(name, lat, lon, **tags):
+            return {"lat": lat, "lon": lon, "tags": {"name": name, "amenity": "bar", **tags}}
+
+        post.return_value = {"elements": [
+            node("Generic", 10.002, 20),
+            node("First", 10.0021, 20, lgbtq="primary"),
+            node("Second", 10.005, 20.002, lgbt="yes"),
+            node("Third", 10.008, 20, description="Queer arts centre"),
+            node("Behind", 9.999, 20, lgbtq="yes"),
+            node("Far", 10.006, 20.005, lgbtq="yes"),
+            node("Unrelated", 10.004, 20, lgbtq="no"),
+        ]}
+        def names(theme, count):
+            stops = generate_places(10, 20, 1, count, theme, [[10, 20], [10.01, 20]])
+            return [stop["name"] for stop in stops]
+
+        for term in ("LGBT", "LGBTQ", "LGBTQI", "LGBTQIA+"):
+            self.assertEqual(names(term, 5), ["First", "Second", "Third"])
+            self.assertEqual(wiki.call_args.args[4], "LGBT")
+        self.assertEqual(names("LGBTQI", 2), ["First", "Third"])
+
+    @patch("app.services.place_generator.requests.get")
+    def test_theme_search_uses_local_categories_for_acronym_variants(self, get):
+        get.return_value.json.return_value = {"query": {"pages": {"1": {
+            "title": "Example Hall", "coordinates": [{"lat": 10.005, "lon": 20}],
+            "categories": [{"title": "Category:LGBT history"}],
+        }}}}
+        for theme in ("LGBT landmarks", "LGBTQI landmarks"):
+            places = find_themed_wikipedia_places(10, 20, 1609, 1, theme)
+            self.assertEqual([p["name"] for p in places], ["Example Hall"])
+        queries = [call.kwargs["params"]["gsrsearch"] for call in get.call_args_list]
+        self.assertEqual(queries[0], queries[1])
+        self.assertIn("nearcoord:", queries[0])
+
     @patch("app.services.place_generator.requests.get")
     def test_fuzzy_venue_and_ambiguous_queries_require_selection(self, get):
         other = {"lat": "12", "lon": "30", "name": "Blue River Arts and Dance",
@@ -994,6 +1032,24 @@ class PlaceGeneratorTests(unittest.TestCase):
 
         self.assertEqual([place["name"] for place, _stop in chosen], ["Good Place"])
 
+    @patch.dict("os.environ", {"GROQ_API_KEY": "test-key"})
+    @patch("app.services.place_generator._groq_memory_places")
+    @patch("app.services.place_generator._groq_write_clues", return_value={})
+    @patch("app.services.place_generator._groq_curate", return_value=[])
+    @patch("app.services.place_generator.reverse_geocode_neighborhood", return_value="Nearby")
+    @patch("app.services.place_generator._gather_real_candidates")
+    def test_two_sourced_stops_still_request_missing_slots(self, gather, area, curate, clues, extra):
+        gather.return_value = [
+            {"name": name, "latitude": lat, "longitude": 20, "distance": distance,
+             "tags": {"lgbtq": "primary", "amenity": "bar"}}
+            for name, lat, distance in [("One", 10.002, 222), ("Two", 10.004, 444)]
+        ]
+        extra.return_value = [{"name": "Three", "latitude": "10.006", "longitude": "20"}]
+        result = generate_places(10, 20, 1, 3, "LGBTQI")
+        self.assertEqual([p["name"] for p in result], ["One", "Two", "Three"])
+        self.assertEqual(extra.call_args.args[3:5], (1, "LGBT"))
+        self.assertEqual(extra.call_args.kwargs["excluded_names"], {"one", "two"})
+
     def test_custom_themes_are_not_filled_with_unrelated_places(self):
         candidates = [
             {**self._real_place(f"Bar {index}", 40.7335 + index * 0.001), "distance": 100 * index,
@@ -1012,6 +1068,20 @@ class PlaceGeneratorTests(unittest.TestCase):
             with self.assertRaisesRegex(PlaceServiceError, "Only 0 matching places"):
                 generate_places(40.7335, -73.9795, 1, 4, "LGBTQI Landmarks")
 
+    def test_saved_placeholders_are_repaired_without_mutating_the_hunt(self):
+        from app.services.place_generator import improve_clues
+
+        place = {"name": "Copper Bell"}
+        old = ["A bar.", "Use the search zone on the map to narrow down where to look.", "Head north."]
+        new = improve_clues(place, old)
+        self.assertEqual(old[0], "A bar.")
+        self.assertIn("order a round", new[0])
+        self.assertIn("C · B", new[1])
+        self.assertEqual(new[2], old[2])
+        self.assertEqual(improve_clues(place, new), new)
+        good = ["A bell rings at dusk.", "Look for a copper arch.", "Head north."]
+        self.assertEqual(improve_clues(place, good), good)
+
     def test_stops_without_sourced_facts_get_type_clues_and_a_computed_direction(self):
         from app.services.place_generator import _finish_place
 
@@ -1019,7 +1089,9 @@ class PlaceGeneratorTests(unittest.TestCase):
                  "tags": {"amenity": "bar", "addr:street": "Avenue A"}}
         stop = _finish_place(place, origin=(40.7300, -73.9795))
 
-        self.assertEqual(stop["clues"][0], "A bar.")
+        self.assertIn("raise a glass", stop["clues"][0])
+        self.assertIn("C · X", stop["clues"][1])
+        self.assertNotIn("Club X", " ".join(stop["clues"][:2]))
         self.assertIn("to the north, on Avenue A.", stop["clues"][2])
         self.assertEqual(stop["description"], "")
 
