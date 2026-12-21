@@ -12,7 +12,6 @@ import L from "leaflet";
 
 const API_BASE = (import.meta.env.VITE_API_URL || "/api").replace(/\/$/, "");
 const DEFAULT_CENTER = [40.7128, -74.0060];
-const DEFAULT_ORIGIN_ADDRESS = "New York City";
 const ARRIVAL_RADIUS_METERS = 15.24;
 const GPS_FALLBACK_RADIUS_METERS = 36.576;
 const API_TIMEOUT_MS = 15000;
@@ -404,9 +403,11 @@ function App() {
     const closeHelp = useRef(null);
     const [panelOpen, setPanelOpen] = useState(false);
     const [phase, setPhase] = useState("setup");
-    const [address, setAddress] = useState(DEFAULT_ORIGIN_ADDRESS);
+    const [address, setAddress] = useState("");
     const [destinationAddress, setDestinationAddress] = useState("");
-    const [startPosition, setStartPosition] = useState(DEFAULT_CENTER);
+    const [startPosition, setStartPosition] = useState(null);
+    const locationRequest = useRef(0);
+    const needsInitialLocation = useRef(true);
     const [destinationPosition, setDestinationPosition] = useState(null);
     const [routeCoordinates, setRouteCoordinates] = useState(null);
     const [playerPosition, setPlayerPosition] = useState(null);
@@ -534,7 +535,14 @@ function App() {
             if (watchId != null) navigator.geolocation.clearWatch(watchId);
             watchId = navigator.geolocation.watchPosition(
                 ({ coords }) => {
-                    setPlayerPosition([coords.latitude, coords.longitude]);
+                    const position = [coords.latitude, coords.longitude];
+                    setPlayerPosition(position);
+                    if (needsInitialLocation.current) {
+                        needsInitialLocation.current = false;
+                        setStartPosition(position);
+                        setAddress("Current location");
+                        setLocateTick((tick) => tick + 1);
+                    }
                     setHasLiveFix(true);
                 },
                 (error) => {
@@ -545,7 +553,7 @@ function App() {
                     }
                     setNotice(`Location unavailable: ${error.message}`);
                 },
-                { enableHighAccuracy: highAccuracy, maximumAge: 30000, timeout: 10000 }
+                { enableHighAccuracy: highAccuracy, maximumAge: needsInitialLocation.current ? 0 : 30000, timeout: 10000 }
             );
         };
         startWatch(true);
@@ -568,8 +576,9 @@ function App() {
         };
     }, [showHowToPlay]);
 
-    const locateMe = () => {
-        setNotice("");
+    const locateMe = (automatic = false) => {
+        const request = ++locationRequest.current;
+        if (!automatic) setNotice("");
         if (!navigator.geolocation) {
             setNotice("This browser does not support location services.");
             return;
@@ -585,6 +594,7 @@ function App() {
         const requestLocation = (highAccuracy) => {
             navigator.geolocation.getCurrentPosition(
                 ({ coords }) => {
+                    if (request !== locationRequest.current) return;
                     const position = [coords.latitude, coords.longitude];
                     setPlayerPosition(position);
                     setHasLiveFix(true);
@@ -595,6 +605,7 @@ function App() {
                     }
                 },
                 (error) => {
+                    if (request !== locationRequest.current) return;
                     if (!fellBack && error.code === 3) {
                         fellBack = true;
                         requestLocation(false);
@@ -603,20 +614,24 @@ function App() {
                     setNotice(`Could not get your location: ${error.message}`);
                 },
                 highAccuracy
-                    ? { enableHighAccuracy: true, maximumAge: 30000, timeout: 8000 }
-                    : { enableHighAccuracy: false, maximumAge: 300000, timeout: 25000 }
+                    ? { enableHighAccuracy: true, maximumAge: automatic ? 0 : 30000, timeout: 8000 }
+                    : { enableHighAccuracy: false, maximumAge: automatic ? 0 : 300000, timeout: 25000 }
             );
         };
         requestLocation(true);
     };
 
+    useEffect(() => {
+        // Restored hunts get their initial position from the live watch.
+        if (restoring || phase !== "setup" || !needsInitialLocation.current) return;
+        needsInitialLocation.current = false;
+        locateMe(true);
+    }, [restoring, phase]);
+
     const resolveAddress = async () => {
         const query = address.trim();
         if (!query) {
             throw new Error("Enter a starting address or use your current location.");
-        }
-        if (startPosition && (query === "Current location" || query === DEFAULT_ORIGIN_ADDRESS)) {
-            return startPosition;
         }
         if (query === "Current location") {
             if (startPosition) return startPosition;
@@ -824,19 +839,6 @@ function App() {
             {/* Shift painted midtones while leaving neutral whites and transparency intact. */}
             <svg width="0" height="0" aria-hidden="true" style={{ position: "absolute" }}>
                 <defs>
-                    {/* #16AFC6 to #003B5C and #00A6B8, using green minus red as the pigment amount. */}
-                    <filter id="upcoming-sole" colorInterpolationFilters="sRGB">
-                        <feColorMatrix values="1.144 -.144 0 0 0
-                                               .758  .242 0 0 0
-                                               .693 -.693 1 0 0
-                                               0     0    0 1 0" />
-                    </filter>
-                    <filter id="passed-sole" colorInterpolationFilters="sRGB">
-                        <feColorMatrix values="1.144 -.144 0 0 0
-                                               .059  .941 0 0 0
-                                               .092 -.092 1 0 0
-                                               0     0    0 1 0" />
-                    </filter>
                     {/* RGB transform anchored at navy #003B5C, white and scarlet #E62117. */}
                     <filter id="scarlet-pin" colorInterpolationFilters="sRGB">
                         <feColorMatrix values=".8599 .3906 -.2505 0 0
@@ -892,6 +894,8 @@ function App() {
                                         id="start-point"
                                         value={address}
                                         onChange={(event) => {
+                                            needsInitialLocation.current = false;
+                                            locationRequest.current += 1;
                                             setAddress(event.target.value);
                                             setStartPosition(null);
                                         }}
@@ -900,7 +904,7 @@ function App() {
                                         required
                                     />
                                 </div>
-                                <button className="gps-link" type="button" onClick={locateMe}>
+                                <button className="gps-link" type="button" onClick={() => locateMe()}>
                                     <img src="/gamesafoot-icon.png" alt="" /> Use my current location
                                 </button>
 
@@ -1167,7 +1171,7 @@ function App() {
                         })}
                     </MapContainer>
                     {notice && !panelOpen && <p className="map-notice notice" role="status">{notice}</p>}
-                    <button className="locate-button" type="button" onClick={locateMe} aria-label="Locate me" title="Locate me">
+                    <button className="locate-button" type="button" onClick={() => locateMe()} aria-label="Locate me" title="Locate me">
                         <svg width="24" height="24" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="2" aria-hidden="true">
                             <circle cx="12" cy="12" r="7" />
                             <circle cx="12" cy="12" r="2" fill="currentColor" />
