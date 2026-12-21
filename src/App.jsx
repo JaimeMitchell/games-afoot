@@ -875,8 +875,9 @@ function App() {
             </svg>
             <header className="topbar" inert={showHowToPlay ? "" : undefined}>
                 <a className="wordmark" href="/" aria-label="Games Afoot home">
-                    <img src="/gamesafoot-logo.png" alt="Games Afoot" />
+                    <img src="/GamesAfoot.svg" alt="Games Afoot" />
                 </a>
+                <span className="tagline">Made for Meandering</span>
             </header>
 
             <section className="workspace" inert={showHowToPlay ? "" : undefined}>
