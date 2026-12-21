@@ -3,7 +3,7 @@
 A privacy-conscious walking hunt: the Flask API finds named public places in
 OpenStreetMap, adds available Wikipedia history, and saves each hunt and its
 stops in PostgreSQL. The React + Vite client renders the walk with Leaflet.
-Groq clue writing is optional. DM Sans is loaded from Google Fonts.
+Configure Groq for clue writing. DM Sans is loaded from Google Fonts.
 
 ## App
 
@@ -48,10 +48,12 @@ paths for local development.
 | `PUT` | `/hunts/{id}` | Update hunt setup fields. |
 | `DELETE` | `/hunts/{id}` | Delete a hunt. |
 
-The client restores saved hunts through `GET /hunts/{id}/progress`.
+The client restores active hunts through `GET /hunts/{id}/progress`.
+End Hunt and the final discovery delete the hunt, progress and clue-bearing
+locations together. The final score stays on screen until the player leaves.
+If deletion fails, End Hunt retries it.
 
-The setup defaults to New York City, a one-mile walking radius, and the custom
-theme `LGBTQI Landmarks`. An optional destination uses a public OSRM-compatible
+The setup uses the player’s location or a supplied start address. An optional destination uses a public OSRM-compatible
 foot-routing service. Leaving the destination field previews the route and pins
 the exact geocoded address rather than the routing service's nearby snapped point;
 generated stops are limited to the walking route corridor.
@@ -62,8 +64,7 @@ extends to 75 feet.
 ## Deployment configuration
 
 Add `DATABASE_URL` in the Vercel project settings. It must point to a PostgreSQL
-database; use the pooled Neon URL for serverless requests. There is no
-`OPENAI_API_KEY` or other API key requirement. `VITE_API_URL` is optional and
+database; use the pooled Neon URL for serverless requests. Set `GROQ_API_KEY` on the server. No OpenAI key is needed. `VITE_API_URL` is optional and
 should normally be left unset for same-origin deployment.
 
 ## Search and generation
@@ -79,17 +80,21 @@ Busy providers are skipped. Blocked or throttled lookups respect numeric
 Retry-After values or pause for 60 seconds. Multiple replicas need a shared
 limiter or a dedicated geocoder to enforce an app-wide quota.
 
-Generation shares in-flight lookups and caches successful nonempty source
-results for three minutes (128 entries). Map and Wikipedia keys include
-theme and search region. For relevant historical walks within its coverage,
-the [NYC LGBT Historic Sites Project](https://www.nyclgbtsites.org/) provides
-a live feed cached across routes. Historic stops can mark former venues.
-Only matching stops within the walking area are used. A hunt may be shorter
-when sources fail or there are too few qualifying sites.
+Each new hunt queries live sources with the selected area and theme.
+Simultaneous identical source requests share work. Completed search results
+for hunts and generated clues are never cached across rounds. The address
+autocomplete cache is separate and expires after three minutes.
 
-The Flask handler waits up to eight seconds for sources and another five
-for optional clue writing, leaving room for database work within the
-60-second function setting in `vercel.json`. Set server-only `GROQ_API_KEY`
-to enable writing from selected place facts. Otherwise the app builds
-puzzles from those facts and the place name. Wording can repeat. New hunts
-do not reuse a cache of completed clues. Resuming keeps saved clues stable.
+For relevant history walks the [NYC LGBT Historic Sites Project](https://www.nyclgbtsites.org/)
+supplies regional records and selected site overviews. Historical addresses
+can mark former venues. Selected map records can also be enriched using
+their Wikidata and Wikipedia links.
+
+The server waits up to eight seconds for places, three more if all sources
+are empty, four for extra context and two ten-second clue attempts.
+The Vercel function limit in `vercel.json` is 60 seconds. Groq receives the
+theme and selected public place details. Missing or invalid clue sets are
+retried once. Without a usable writer response, a stop needs three distinct
+sentences from a live article or map description. Only stops with all three
+clues enter the round. If none qualify, the player can retry with the same
+settings. A shorter round shows the actual stop count.

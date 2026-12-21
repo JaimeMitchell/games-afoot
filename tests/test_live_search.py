@@ -38,8 +38,11 @@ class LiveSearchTests(unittest.TestCase):
         release = Event()
         wiki.side_effect = lambda *a, **kw: release.wait(4) and []
         osm.return_value = [
-            dict(name=name, latitude=lat, longitude=20, tags={"lgbtq": "primary"})
-            for name, lat in [("A Hall", 10.003), ("B Hall", 10.006)]
+            dict(name=name, latitude=lat, longitude=20, tags={"lgbtq": "primary"},
+                 summary=f"{name} is a theatre. Performers staged plays here in {year}. "
+                         f"The local guild gathered at this venue in {year+1}. "
+                         f"Residents restored its old stage in {year+2}.")
+            for name, lat, year in [("A Hall", 10.003, 1903), ("B Hall", 10.006, 1906)]
         ]
         hunt = self.client.post("/hunts", json=dict(start_latitude=10, start_longitude=20,
                                 num_sites=6, distance=1, game_type="LGBTQI Landmarks")).json
@@ -97,3 +100,73 @@ class LiveSearchTests(unittest.TestCase):
         self.assertEqual(providers.settled({key: task}, 1)[key], ["ok"])
         self.assertEqual(providers.settled({key: task}, 1)[key], ["ok"])
         self.assertEqual(task.call_count, 2)
+
+
+class DynamicRoundTests(unittest.TestCase):
+    def setUp(self):
+        self.place = dict(name="Example Playhouse", latitude=10.003, longitude=20,
+                          tags={"historic": "building", "start_date": "1932",
+                                "description": "Cooperative theatre founded by textile workers."})
+        self.hints = ["Textile workers founded a cooperative here in 1932.",
+                      "The people who worked at the looms also took to this stage.",
+                      "Which local theatre traces its roots to a workers’ cooperative?"]
+
+    @patch.dict("os.environ", {"GROQ_API_KEY": "test"})
+    @patch.object(g, "_groq_client")
+    @patch.object(g, "_groq_json")
+    def test_retry_rejects_word_games_and_duplicate_clues(self, request, client):
+        for bad in ["Count ten characters ignoring spaces and punctuation.", self.hints[1]]:
+            request.reset_mock()
+            request.side_effect = [
+                {"clues": [{"id": 0, "hints": [bad, *self.hints[1:]]}]},
+                {"clues": [{"id": 0, "hints": self.hints}]},
+            ]
+            stop = g._write_round([self.place], "Labor history")[0]
+            self.assertEqual(request.call_count, 2)
+            self.assertEqual([c.args[1] for c in request.call_args_list], list(g.GROQ_MODELS))
+            self.assertIn("textile workers", request.call_args.args[2])
+            self.assertIn("1932", stop["clues"][0])
+            self.assertEqual(len(set(stop["clues"])), 3)
+
+    @patch.dict("os.environ", {"GROQ_API_KEY": "test"})
+    @patch.object(g, "_groq_write_clues")
+    @patch.object(g, "find_wikipedia_places", return_value=[])
+    @patch.object(g, "find_landmarks")
+    def test_new_hunts_make_fresh_queries_and_do_not_reuse_clues(self, osm, wiki, writer):
+        osm.return_value = [self.place]
+        writer.side_effect = [
+            {self.place["name"]: self.hints},
+            {self.place["name"]: list(reversed(self.hints))},
+        ]
+        rounds = [g.generate_places(10, 20, 1, 1, "Hidden History") for _ in range(2)]
+        self.assertEqual(osm.call_count, 2)
+        self.assertEqual(wiki.call_count, 2)
+        self.assertNotEqual(rounds[0][0]["clues"], rounds[1][0]["clues"])
+
+    @patch.dict("os.environ", {"GROQ_API_KEY": "test"})
+    @patch.object(g, "_groq_write_clues")
+    def test_only_retry_missing_stops_and_keep_completed_sets(self, writer):
+        second = dict(self.place, name="Other Site")
+        writer.side_effect = [{self.place["name"]: self.hints}, {}]
+        stops = g._write_round([self.place, second], "Labor history")
+        self.assertEqual([p["name"] for p in stops], [self.place["name"]])
+        self.assertEqual(writer.call_args.args[0], [second])
+
+    @patch.dict("os.environ", {"GROQ_API_KEY": ""})
+    def test_no_invented_clues_from_sparse_tags(self):
+        with self.assertRaisesRegex(g.PlaceServiceError, "try again"):
+            g._write_round([self.place], "Hidden history")
+
+    @patch.object(heritage.requests, "get")
+    def test_overview_excludes_photo_captions(self, get):
+        get.return_value.text = ('<div class="overview-wrapper"><h2>Overview</h2>'
+                                 '<p>Community <b>arts</b> &amp; culture.</p><div>Photo credit</div></div>')
+        self.assertEqual(heritage.overview(heritage.URL.split("/wp-json")[0] + "/site/example/"),
+                         "Community arts & culture.")
+
+    def test_event_names_survive_but_unverified_signs_are_rejected(self):
+        place = dict(self.place, name="Example AIDS Memorial", summary="Dedicated on World AIDS Day.")
+        hints = ["This tribute was dedicated on World AIDS Day.", *self.hints[1:]]
+        self.assertIn("World AIDS Day", g._validated_clues(place, hints, set())[0])
+        hints[-1] = "Look for the brightly lit sign above the door."
+        self.assertFalse(g._validated_clues(place, hints, set()))

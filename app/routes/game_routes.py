@@ -11,7 +11,6 @@ from ..services.place_generator import (
     PlaceServiceError,
     _distance_meters,
     generate_places,
-    improve_clues,
     geocode_address,
 )
 
@@ -132,7 +131,7 @@ def _progress_payload(hunt):
         db.session.add(progress)
     return {
         "hunt": hunt.to_dict(),
-        "stops": [{**location.to_dict(), "clues": improve_clues({"name": location.name}, location.clues)}
+        "stops": [location.to_dict()
                   for location in hunt.locations],
         "progress": progress.to_dict(),
     }
@@ -283,7 +282,7 @@ def get_hunt(char_id):
             "location lat": location.latitude,
             "location long": location.longitude,
             "location description": location.description,
-            "location clues": improve_clues({"name": location.name}, location.clues),
+            "location clues": location.clues,
             "location id": location.id
         })
 
@@ -399,6 +398,7 @@ def update_hunt(char_id):
 
 
 @bp.delete("/<int:char_id>", strict_slashes=False)
+@api_bp.delete("/<int:char_id>", strict_slashes=False)
 def delete_hunt(char_id):
     hunt = validate_model(Hunt, char_id)
 
@@ -411,48 +411,6 @@ def delete_hunt(char_id):
     except SQLAlchemyError as e:
         db.session.rollback()
         return make_response(jsonify(f"Failed to delete hunt: {str(e)}"), 500)
-
-# # Locations I can't quite figure out why I'd want to update locations or how that would work in the game play. I think it's smarter to just delete and regenerate locations. Saves space and time.
-#
-# @bp.put("/locations/<int:location_id>", strict_slashes=False)
-# def update_location(location_id):
-#     location = validate_model(Location, location_id)
-
-#     request_body = request.get_json()
-
-#     try:
-#         location.name = request_body.get('name', location.name)
-#         location.start_latitude = request_body.get('start_latitude', location.start_latitude)
-#         location.start_longitude = request_body.get('start_longitude', location.start_longitude)
-#         location.description = request_body.get('description', location.description)
-#         location.clues = request_body.get('clues', location.clues)
-
-#         db.session.commit()
-
-#         return make_response(location.to_dict(), 200)
-
-#     except KeyError as e:
-#         abort(make_response({"message": f"missing required value: {e}"}, 400))
-
-#     except SQLAlchemyError as e:
-#         db.session.rollback()
-#         return make_response(jsonify(f"Failed to update location: {str(e)}"), 500)
-
-
-# @bp.delete("/locations/<int:location_id>", strict_slashes=False)
-# def delete_location(location_id):
-#     location = validate_model(Location, location_id)
-
-#     try:
-#         db.session.delete(location)
-#         db.session.commit()
-
-#         return make_response(jsonify(f"Location ID {location.id} deleted successfully"), 200)
-
-#     except SQLAlchemyError as e:
-#         db.session.rollback()
-#         return make_response(jsonify(f"Failed to delete location: {str(e)}"), 500)
-
 
 def validate_model(cls, id):
     try:

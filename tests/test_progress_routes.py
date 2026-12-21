@@ -72,5 +72,28 @@ class ProgressRouteTests(unittest.TestCase):
         self.assertTrue(updated.json["progress"]["is_complete"])
 
 
+    def test_end_hunt_removes_only_its_stops_clues_and_progress(self):
+        from app.models.hunt import Hunt
+        from app.models.location import Location
+        from app.models.progress import Progress
+
+        body = dict(start_latitude="10", start_longitude="20", distance="1",
+                    num_sites="2", game_type="Hidden history")
+        ids = [self.client.post("/api/hunts", json=body).json["id"] for _ in range(2)]
+        with self.app.app_context():
+            for hunt_id in ids:
+                db.session.add(Location(hunt_id=hunt_id, name="Example", latitude="10",
+                                        longitude="20", description="", clues=["A", "B", "C"]))
+            db.session.commit()
+        path = f"/api/hunts/{ids[0]}"
+        self.assertEqual(self.client.get(path + "/progress").json["stops"][0]["clues"], ["A", "B", "C"])
+        self.assertEqual(self.client.delete(path).status_code, 200)
+        self.assertEqual(self.client.get(path + "/progress").status_code, 404)
+        with self.app.app_context():
+            self.assertEqual([h.id for h in Hunt.query.all()], ids[1:])
+            for model in (Location, Progress):
+                self.assertEqual([row.hunt_id for row in model.query.all()], ids[1:])
+
+
 if __name__ == "__main__":
     unittest.main()

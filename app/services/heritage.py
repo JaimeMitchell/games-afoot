@@ -52,3 +52,16 @@ def fetch_sites():
         except (AttributeError, KeyError, ValueError, TypeError):
             continue
     return sites
+
+
+def overview(url):
+    """Read only the selected site's introductory paragraphs for the clue writer."""
+    if not url.startswith("https://www.nyclgbtsites.org/site/"):
+        return ""
+    reserve(URL)
+    response = requests.get(url, headers={"User-Agent": AGENT, "Accept": "text/html"},
+                            allow_redirects=False, timeout=(1, 2))
+    check_response(URL, response)
+    section = response.text.partition('overview-wrapper"')[2].partition("<div")[0]
+    paragraphs = re.findall(r"<p\b[^>]*>(.*?)</p>", section, re.I | re.S)
+    return html.unescape(re.sub(r"<[^>]+>", "", " ".join(paragraphs)))[:1200]

@@ -13,7 +13,6 @@ import { searchQuery } from "./placeSearch.mjs";
 import AddressCombobox from "./AddressCombobox";
 
 const API_BASE = (import.meta.env.VITE_API_URL || "/api").replace(/\/$/, "");
-const DEFAULT_CENTER = [40.7128, -74.0060];
 const GPS_OPTIONS = { enableHighAccuracy: true, maximumAge: 0, timeout: 10000 };
 const API_TIMEOUT_MS = 15000;
 const GENERATE_TIMEOUT_MS = 45000;
@@ -93,6 +92,7 @@ async function apiRequest(path, options = {}) {
         if (response.status === 504 || response.status === 503) {
             throw new Error("The location service is busy. Your settings are still here. Please try again.");
         }
+        if (response.status === 404 && options.method === "DELETE" && /^Hunt \d+ not found$/.test(body?.message)) return null;
         if (!response.ok) {
             const detail = body && typeof body === "object"
                 ? body.error || body.message
@@ -555,7 +555,7 @@ function App() {
     const selectedPlaces = useRef({});
 
     const activeLocation = locations[activeIndex];
-    const center = playerPosition || startPosition || DEFAULT_CENTER;
+    const center = playerPosition || startPosition;
     const activeDistance = activeLocation && playerPosition
         ? distanceBetween(playerPosition, [
             activeLocation.latitude,
@@ -573,6 +573,7 @@ function App() {
     const unlockedClues = Math.max(1, nearbyClues, savedClueLevel);
     const isComplete = phase === "hunt" && visited.length === locations.length;
 
+    const deleting = useRef(false);
     const saveProgress = async (id, changes) => {
         try {
             await apiRequest(`/hunts/${id}/progress`, {
@@ -581,7 +582,7 @@ function App() {
                 body: JSON.stringify(changes),
             });
         } catch {
-            setNotice("Progress could not be saved. It may not survive a refresh.");
+            if (!deleting.current && String(id) === readActiveHuntId()) setNotice("Progress could not be saved. It may not survive a refresh.");
         }
     };
 
@@ -647,10 +648,10 @@ function App() {
     }, []);
 
     useEffect(() => {
-        if (phase !== "hunt" || huntId == null || !hasLiveFix || nearbyClues <= savedClueLevel) return;
+        if (isComplete || deleting.current || phase !== "hunt" || huntId == null || !hasLiveFix || nearbyClues <= savedClueLevel) return;
         setSavedClueLevel(nearbyClues);
         void saveProgress(huntId, { unlocked_clue_level: nearbyClues });
-    }, [phase, huntId, hasLiveFix, nearbyClues, savedClueLevel]);
+    }, [phase, huntId, hasLiveFix, nearbyClues, savedClueLevel, isComplete]);
 
     useEffect(() => {
         if (phase !== "hunt" || !navigator.geolocation) return undefined;
@@ -926,7 +927,7 @@ function App() {
     };
 
     const completeStop = (confirmDrift = false) => {
-        if (!activeLocation || !(confirmDrift ? isInGpsFallback : isNear)) return;
+        if (deleting.current || !activeLocation || !(confirmDrift ? isInGpsFallback : isNear)) return;
         if (visited.includes(activeIndex)) return;
 
         const nextVisited = [...visited, activeIndex];
@@ -939,18 +940,41 @@ function App() {
             setActiveIndex(activeIndex + 1);
         }
 
-        if (finished) clearActiveHuntId();
+        if (finished) {
+            void deleteActiveHunt();
+            return;
+        }
         if (huntId != null) {
             void saveProgress(huntId, {
                 discovered_stop_id: activeLocation.id,
                 score: nextScore,
                 unlocked_clue_level: 1,
-                ...(finished ? { is_complete: true } : {}),
             });
         }
     };
 
-    const resetHunt = () => {
+    const deleteActiveHunt = async () => {
+        if (deleting.current) return false;
+        if (huntId == null) return true;
+        deleting.current = true;
+        setBusy(true);
+        try {
+            await apiRequest(`/hunts/${huntId}`, { method: "DELETE", keepalive: true });
+            clearActiveHuntId();
+            setHuntId(null);
+            setNotice("");
+            return true;
+        } catch {
+            setNotice("Couldn't delete this hunt. Check your connection and tap End Hunt to retry.");
+            return false;
+        } finally {
+            deleting.current = false;
+            setBusy(false);
+        }
+    };
+
+    const resetHunt = async () => {
+        if (!await deleteActiveHunt()) return;
         cancelPreview();
         setPhase("setup");
         setLocations([]);
@@ -1175,7 +1199,7 @@ function App() {
                         </div>
                     ) : (
                         <div id="hunt-controls" key={focusKey} className={`hunt-content control-body${panelOpen ? " expanded" : ""}`}>
-                            <p className="eyebrow">HUNT {huntId}</p>
+                            {huntId != null && <p className="eyebrow">HUNT {huntId}</p>}
                             {isComplete ? (
                                 <>
                                     <h1>Hunt complete</h1>
@@ -1184,7 +1208,7 @@ function App() {
                                         <strong>{score}</strong>
                                         <small>{visited.length} stops found</small>
                                     </div>
-                                    <button className="primary-button" type="button" onClick={resetHunt}>
+                                    <button className="primary-button" type="button" disabled={busy} onClick={resetHunt}>
                                         New Hunt <span aria-hidden="true">→</span>
                                     </button>
                                 </>
@@ -1274,13 +1298,13 @@ function App() {
                                 </>
                             )}
                             {notice && <p ref={panelNotice} className="notice" role="status">{notice}</p>}
-                            <button className="quiet-button" type="button" onClick={resetHunt}>End Hunt</button>
+                            <button className="quiet-button" type="button" disabled={busy} onClick={resetHunt}>End Hunt</button>
                         </div>
                     )}
                 </aside>
 
                 <section className="map-panel" aria-label="Hunt map">
-                    <MapContainer center={center} zoom={14} scrollWheelZoom>
+                    <MapContainer center={center ?? [0, 0]} zoom={center ? 14 : 1} scrollWheelZoom>
                         <TileLayer
                             attribution='&copy; <a href="https://www.openstreetmap.org/copyright">OpenStreetMap</a>'
                             url="https://{s}.tile.openstreetmap.org/{z}/{x}/{y}.png"
