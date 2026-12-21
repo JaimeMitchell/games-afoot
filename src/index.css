@@ -43,7 +43,6 @@
 
 body {
     margin: 0;
-    min-width: 320px;
     min-height: 100vh;
     background: var(--paper);
 }
@@ -86,9 +85,9 @@ a { color: inherit; text-decoration: none; }
 
 .wordmark img {
     display: block;
-    width: 168px;
+    width: 230px;
     height: auto;
-    mix-blend-mode: darken;
+    border-radius: 12px;
 }
 
 .about-link, .eyebrow, .field-label, .gps-link, .range-ends,
@@ -111,11 +110,15 @@ a { color: inherit; text-decoration: none; }
     padding: 0;
     border: 0;
     background: transparent;
-    font: 700 9px var(--sans), sans-serif;
+    white-space: nowrap;
+    min-height: 44px;
+    font: 700 11px var(--sans), sans-serif;
 }
 .about-link span { color: var(--signal); margin-left: 5px; }
 .topbar-actions {
-    justify-self: end;
+    padding: 4px 12px 4px 4px;
+    background: var(--paper);
+    border-radius: 12px;
     display: flex;
     align-items: center;
     gap: 16px;
@@ -263,40 +266,13 @@ select {
     border-radius: 9999px;
 }
 .locate-pin { display: block; width: 22px; height: 29px; }
-.footprint-icon-wrap { background: transparent; border: 0; }
-.footprint { display: block; width: 100%; height: 100%; }
+.map-art picture, .map-art img { display: block; width: 100%; height: 100%; }
+.map-art img { object-fit: contain; filter: drop-shadow(0 2px 2px #14161A40); }
 .map-legend { position: absolute; z-index: 500; right: 14px; bottom: 36px; display: flex; gap: 14px; background: var(--paper); box-shadow: var(--shadow-float); padding: 10px 12px; color: var(--ink); font-size: 9px; border-radius: 12px; }
 .legend-dot { display: inline-block; height: 7px; width: 7px; border-radius: 50%; margin-right: 5px; background: var(--signal); }
-.legend-dot--found { background: var(--map-wash); border: 1px solid var(--line-strong); }
-.waypoint-icon-wrap { background: transparent; border: 0; }
-.search-zone-marker { background: transparent; border: 0; }
-.destination-icon-wrap { background: transparent; border: 0; }
-.destination-pin {
-    display: block;
-    width: 30px;
-    height: 30px;
-    border: 3px solid var(--paper);
-    border-radius: 50% 50% 50% 5px;
-    transform: rotate(-45deg);
-    background: var(--signal);
-    box-shadow: 0 2px 8px #14161A44;
-}
-.search-zone-pin {
-    display: grid;
-    place-items: center;
-    width: 28px;
-    height: 28px;
-    border: 2px solid var(--paper);
-    border-radius: 50%;
-    background: var(--ink);
-    box-shadow: 0 2px 8px #14161A44;
-    color: var(--paper);
-    font: 700 10px var(--mono);
-}
-.search-zone-pin--active {
-    background: var(--signal);
-    animation: pulse 1.6s infinite;
-}
+.legend-dot--active { background: #f9300b; }
+.legend-dot--upcoming { background: #013756; }
+.legend-dot--found { background: #30cee2; }
 .waypoint-pin {
     display: flex;
     width: 34px;
@@ -365,7 +341,10 @@ select {
 }
 .clue-card { border-radius: 12px; border: 1px solid var(--line-strong); background: var(--paper); padding: 15px 15px 13px; }
 .card-kicker { display: flex; justify-content: space-between; gap: 4px; color: var(--muted); font-size: 7px; padding-bottom: 11px; border-bottom: 1px solid var(--line); }
-.card-kicker span:last-child { color: var(--signal); }
+summary.card-kicker { cursor: pointer; align-items: center; font-size: 10px; }
+.card-kicker::after { content: ""; width: 7px; height: 7px; border: solid currentColor; border-width: 0 2px 2px 0; transform: rotate(45deg); }
+details[open] .card-kicker::after { transform: rotate(225deg); }
+.card-kicker span:last-child { margin-left: auto; color: var(--signal); }
 .locked-clue, .revealed-clue { display: flex; gap: 11px; align-items: flex-start; padding-top: 13px; }
 .clue-number { color: var(--signal); font: 700 9px var(--mono); padding-top: 3px; }
 .locked-clue p, .revealed-clue p { margin: 0; color: var(--ink); font-family: var(--sans), sans-serif; font-weight: 400; font-size: 12px; line-height: 1.55; }
@@ -410,13 +389,6 @@ select {
     font: 700 9px var(--mono);
     letter-spacing: .06em;
     border-radius: 9999px;
-}
-.leaflet-interactive.player-pulse,
-.player-pulse {
-    animation: playerPulse 1.8s ease-in-out infinite;
-}
-@keyframes playerPulse {
-    50% { filter: drop-shadow(0 0 8px #2563FF); }
 }
 .quiet-button { display: block; padding: 0; margin: 17px auto 0; border: 0; background: transparent; color: var(--muted); font: 700 8px var(--mono); letter-spacing: .1em; }
 .score-card { display: flex; flex-direction: column; align-items: flex-start; gap: 5px; margin: 30px 0 10px; padding: 17px; background: var(--map-wash); border-radius: 12px; }
@@ -473,44 +445,72 @@ select {
     .setup-content, .hunt-content { padding: 28px 22px; }
 }
 
-@media (max-width: 680px) {
+@media (max-width: 680px), (max-width: 960px) and (pointer: coarse) {
+    body { min-height: 100dvh; }
     .app-shell {
+        display: flex;
+        flex-direction: column;
+        height: 100dvh;
+        min-height: 0;
+        --ink: #013756;
+        --signal: #04547a;
+        --map-wash: #daf6f8;
+        --muted-light: #626d78;
+    }
+    .topbar {
+        position: static;
         height: auto;
-        min-height: 100dvh;
-        overflow: visible;
+        gap: 6px;
+        padding: calc(6px + env(safe-area-inset-top)) max(10px, env(safe-area-inset-right)) 6px max(10px, env(safe-area-inset-left));
     }
-    .topbar { top: 10px; left: 10px; right: 10px; height: 50px; padding: 0 14px; }
-    .wordmark img { width: 132px; }
-    .topbar-actions { gap: 8px; }
-    .about-link { font-size: 9px; }
-    .unit-toggle { height: 32px; padding: 0 7px; font-size: 10px; }
-    .workspace { position: relative; inset: auto; display: flex; flex-direction: column; }
-    .map-panel {
-        position: relative;
-        inset: auto;
-        flex: 0 0 52vh;
-        height: 52vh;
-        min-height: 340px;
-        max-height: 520px;
-    }
-    .map-panel .leaflet-container { min-height: 340px; }
+    .wordmark { min-width: 0; }
+    .wordmark img { width: min(44vw, 230px); max-width: 100%; border-radius: 8px; }
+    .topbar-actions { gap: 8px; padding: 0; }
+    .about-link { font-size: 10px; letter-spacing: .04em; }
+    .about-link span { margin-left: 0; }
+    .unit-toggle { height: 44px; padding: 0 6px; gap: 3px; }
+    .workspace { position: static; flex: 1; min-height: 0; display: flex; flex-direction: column; }
+    .map-panel { position: relative; order: -1; flex: 0 0 32%; }
+    .playing .map-panel { flex-basis: 66%; }
     .side-panel {
         position: relative;
         inset: auto;
         width: 100%;
-        margin-top: -20px;
-        overflow: visible;
-        border-radius: 12px 12px 0 0;
+        flex: 1;
+        overflow-wrap: anywhere;
+        border-radius: 0;
+        box-shadow: none;
+        padding-bottom: env(safe-area-inset-bottom);
     }
-    .setup-content, .hunt-content { padding: 22px 18px 26px; }
-    .setup-content h1, .hunt-content h1 { font-size: 36px; }
-    .setup-form > .field-label:first-child { margin-top: 18px; }
-    .stop-row select { width: 118px; }
-    .locate-button { right: 10px; bottom: 56px; width: 44px; height: 44px; }
-    .locate-pin { width: 20px; height: 26px; }
-    .leaflet-top.leaflet-left .leaflet-control { margin-right: 10px; margin-top: 70px; }
-    .map-legend { right: 10px; bottom: 34px; gap: 9px; padding: 8px; }
-    .hunt-summary { flex-wrap: wrap; margin-bottom: 20px; }
+    .setup-content, .hunt-content { padding: 12px max(14px, env(safe-area-inset-right)) 16px max(14px, env(safe-area-inset-left)); }
+    .setup-content h1, .hunt-content h1 { font-size: 23px; }
+    .setup-form > .field-label:first-child { margin-top: 0; }
+    .field-label, .range-row, .primary-button { margin-top: 12px; }
+    .gps-link, .quiet-button, .gps-confirm-button { min-height: 44px; padding: 0; font-size: 12px; }
+    .location-field input, .custom-theme-field input, select, .stop-row select { font-size: 16px; }
+    .range-input { height: 44px; margin: 0; }
+    .stop-row select { width: 118px; height: 44px; }
+    .locate-button { right: 10px; bottom: 28px; width: 44px; height: 44px; }
+    .leaflet-top.leaflet-left .leaflet-control { margin: 8px 10px 0 0; }
+    .map-legend { left: 8px; right: auto; bottom: 28px; gap: 8px; padding: 8px; letter-spacing: .03em; pointer-events: none; }
+    .hunt-content > .eyebrow { float: right; margin: 6px 0 0 6px; }
+    .hunt-summary { flex-wrap: wrap; margin-bottom: 8px; }
+    .step-progress { clear: both; margin: 0 0 6px; }
+    .step-progress span.active { background: #f9300b; }
+    .step-progress span.complete, .distance-dot--near { background: #30cee2; }
+    .progress-track { margin: 4px 0 8px; }
+    .distance-readout { margin: 5px 0 8px; }
+    .clue-card { padding: 0 12px; }
+    .clue-card[open] { padding-bottom: 12px; }
+    .card-kicker { min-height: 44px; padding: 0; letter-spacing: .04em; }
+    .locked-clue br, .revealed-clue br { display: none; }
+    .locked-clue p, .revealed-clue p { font-size: 14px; }
+    .how-to-modal { max-height: calc(100dvh - 48px); overflow-y: auto; }
+}
+
+@media (max-height: 540px) and (pointer: coarse) {
+    .workspace:not(.playing) .map-panel { flex-basis: 40%; }
+    .locate-button { left: 10px; top: 8px; }
 }
 
 @media (prefers-reduced-motion: reduce) {

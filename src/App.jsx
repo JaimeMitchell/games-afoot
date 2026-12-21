@@ -1,7 +1,6 @@
 import { Fragment, useEffect, useMemo, useRef, useState } from "react";
 import {
     Circle,
-    CircleMarker,
     MapContainer,
     Marker,
     TileLayer,
@@ -130,6 +129,13 @@ function MapRecenter({ position, routeCoordinates, focusPoints, focusKey }) {
     latestFocus.current = focusPoints;
 
     useEffect(() => {
+        const observer = new ResizeObserver(() => map.invalidateSize());
+        observer.observe(map.getContainer());
+        return () => observer.disconnect();
+    }, [map]);
+
+    useEffect(() => {
+        map.invalidateSize();
         if (routeCoordinates?.length > 1) return;
         if (latestFocus.current?.length > 1) {
             map.fitBounds(latestFocus.current, { padding: [70, 70], maxZoom: 17 });
@@ -158,26 +164,35 @@ function MapLocate({ position, tick }) {
     return null;
 }
 
-const FOOTPRINT_SIZE_PX = [12, 27];
+const FOOTPRINT_SIZE_PX = [14, 24];
 const FOOTPRINT_SPACING_PX = 30;
 const FOOTPRINT_STRIDE_OFFSET_PX = 5;
 
-function footprintIcon(bearing, isLeft, color) {
+function mapIcon(asset, iconSize, iconAnchor, bearing = 0) {
+    const root = "/GamesAfoot-Map-Markers";
     return L.divIcon({
-        className: "footprint-icon-wrap",
-        html: `<span class="footprint" style="transform:rotate(${bearing.toFixed(1)}deg)">`
-            + `<svg viewBox="0 0 14 32" width="${FOOTPRINT_SIZE_PX[0]}" height="${FOOTPRINT_SIZE_PX[1]}"`
-            + ` aria-hidden="true"${isLeft ? ' style="transform:scaleX(-1)"' : ""}>`
-            + `<path fill="${color}" d="M7 0C3.2 0 1 3.6 1 8c0 3.4 1 6 2 8.4.6 1.6 1 3 1 4.6h6c0-1.6.4-3 1-4.6 1-2.4 2-5 2-8.4C13 3.6 10.8 0 7 0z"/>`
-            + `<path fill="${color}" d="M4 24h6c.8 0 1.2 1 1 2.4C10.7 29.6 9.2 32 7 32s-3.7-2.4-4-5.6C2.8 25 3.2 24 4 24z"/>`
-            + "</svg></span>",
-        iconSize: FOOTPRINT_SIZE_PX,
-        iconAnchor: [FOOTPRINT_SIZE_PX[0] / 2, FOOTPRINT_SIZE_PX[1] / 2],
+        className: "map-art",
+        html: `<picture style="transform:rotate(${bearing.toFixed(1)}deg)">`
+            + `<source media="(max-width: 680px), (pointer: coarse)" srcset="${root}/Ink/${asset}.svg">`
+            + `<img src="${root}/Desktop/${asset}.png" alt=""></picture>`,
+        iconSize,
+        iconAnchor,
     });
 }
 
+function stopIcon(state, number) {
+    const asset = number ? `${state}-${String(number).padStart(2, "0")}` : state;
+    const [width, height] = state === "Current" ? [50, 67] : [38, 51];
+    return mapIcon(asset, [width, height], [width / 2, height]);
+}
+
+function footprintIcon(bearing, isLeft, completed) {
+    const asset = `Sole-${isLeft ? "L" : "R"}${completed ? "-Passed" : ""}`;
+    return mapIcon(asset, FOOTPRINT_SIZE_PX, FOOTPRINT_SIZE_PX.map(size => size / 2), bearing);
+}
+
 // Places alternating left/right footprints along a path, pointing the way it runs.
-function footprintsAlong(path, metersPerPixel, bounds, color) {
+function footprintsAlong(path, metersPerPixel, bounds, completed) {
     const spacing = FOOTPRINT_SPACING_PX * metersPerPixel;
     const offset = FOOTPRINT_STRIDE_OFFSET_PX * metersPerPixel;
     const prints = [];
@@ -203,7 +218,7 @@ function footprintsAlong(path, metersPerPixel, bounds, color) {
             const longitude = lon1 + (lon2 - lon1) * fraction
                 + (Math.sin(sideRadians) * offset * side) / (111320 * Math.max(lonScale, 0.01));
             if (bounds.contains([latitude, longitude])) {
-                prints.push({ position: [latitude, longitude], bearing, isLeft, color });
+                prints.push({ position: [latitude, longitude], bearing, isLeft, completed });
             } else {
                 prints.push(null);
             }
@@ -214,7 +229,7 @@ function footprintsAlong(path, metersPerPixel, bounds, color) {
     return prints.filter(Boolean);
 }
 
-function FootprintTrail({ routeCoordinates, locations, visited, activeIndex, playerPosition }) {
+function FootprintTrail({ routeCoordinates, locations, visited }) {
     const map = useMap();
     const [view, setView] = useState(() => ({ zoom: map.getZoom(), bounds: map.getBounds().pad(0.3) }));
 
@@ -271,32 +286,29 @@ function FootprintTrail({ routeCoordinates, locations, visited, activeIndex, pla
             currentIndex = bestEndIdx;
 
             if (subPath.length >= 2) {
-                const isCompleted = i < visited.length || visited.includes(i);
-                // Upcoming route segments: Deep Navy (#004777)
-                // Completed segments: Vibrant Red-Orange (#FF2E00)
-                const color = isCompleted ? "#FF2E00" : "#004777";
-                segments.push({ subPath, color });
+                segments.push({ subPath, completed: i < visited.length || visited.includes(i) });
             }
         }
 
         if (segments.length === 0) {
-            return footprintsAlong(routeCoordinates, metersPerPixel, view.bounds, "#004777");
+            return footprintsAlong(routeCoordinates, metersPerPixel, view.bounds, false);
         }
 
         let allPrints = [];
-        segments.forEach(({ subPath, color }) => {
-            const prints = footprintsAlong(subPath, metersPerPixel, view.bounds, color);
+        segments.forEach(({ subPath, completed }) => {
+            const prints = footprintsAlong(subPath, metersPerPixel, view.bounds, completed);
             allPrints.push(...prints);
         });
 
         return allPrints;
-    }, [routeCoordinates, locations, visited, activeIndex, view]);
+    }, [routeCoordinates, locations, visited, view]);
 
-    return segmentPrints.map(({ position, bearing, isLeft, color }, index) => (
+    return segmentPrints.map(({ position, bearing, isLeft, completed }, index) => (
         <Marker
             key={`${index}-${position[0]}-${position[1]}`}
             position={position}
-            icon={footprintIcon(bearing, isLeft, color)}
+            icon={footprintIcon(bearing, isLeft, completed)}
+            zIndexOffset={-1000}
             interactive={false}
             keyboard={false}
         />
@@ -313,42 +325,6 @@ function MapRouteBounds({ routeCoordinates }) {
     }, [map, routeCoordinates]);
 
     return null;
-}
-
-function lensPinIcon(number, status) {
-    // Standalone blue magnifying glass from public/brand/lenses/clear.svg
-    // viewBox="0 0 64 64"
-    return L.divIcon({
-        className: "lens-pin-icon-wrap",
-        html: `<div class="lens-pin lens-pin--${status}" style="width:38px;height:38px;display:grid;place-items:center;position:relative;">`
-            + `<svg xmlns="http://www.w3.org/2000/svg" width="38" height="38" viewBox="0 0 64 64" style="filter:drop-shadow(0 3px 6px rgba(20,22,26,0.35))">`
-            + `<path d="M19 38L6 52" stroke="#044c72" stroke-width="8" stroke-linecap="round"/>`
-            + `<circle cx="23" cy="25" r="14" stroke="#044c72" stroke-width="6.2" fill="#30cee2"/>`
-            + `<path d="M13 25Q14 16 24 15Q17 18 16 25Z" fill="white"/>`
-            + `</svg>`
-            + `<span class="lens-pin-number" style="position:absolute;font:700 13px var(--mono);color:#044c72;top:15px;left:15px;transform:translate(-50%,-50%);">${number}</span>`
-            + `</div>`,
-        iconSize: [38, 38],
-        iconAnchor: [19, 19],
-    });
-}
-
-function destinationIcon() {
-    return L.divIcon({
-        className: "destination-icon-wrap",
-        html: '<span class="destination-pin" aria-hidden="true"></span>',
-        iconSize: [36, 44],
-        iconAnchor: [18, 40],
-    });
-}
-
-function searchZoneIcon(number, active) {
-    return L.divIcon({
-        className: "search-zone-marker",
-        html: `<span class="search-zone-pin${active ? " search-zone-pin--active" : ""}">${number}</span>`,
-        iconSize: [28, 28],
-        iconAnchor: [14, 14],
-    });
 }
 
 async function findWalkingRoute(origin, destination) {
@@ -801,51 +777,37 @@ function App() {
         : null;
     const focusKey = phase === "hunt" ? `${huntId}-${activeIndex}` : "setup";
 
-    const markers = useMemo(() => locations.map((location, index) => {
-        const meters = playerPosition
-            ? distanceBetween(playerPosition, [location.latitude, location.longitude])
-            : Number.POSITIVE_INFINITY;
-        const status = visited.includes(index)
-            ? "found"
-            : index === activeIndex
-                ? meters <= 120
-                    ? "near"
-                    : "active"
-                : "waiting";
-        return { location, index, status };
-    }), [activeIndex, locations, playerPosition, visited]);
-
     return (
         <main className="app-shell">
             <header className="topbar">
                 <a className="wordmark" href="/" aria-label="Games Afoot home">
-                    <img src="/gamesafoot-logo.png" alt="Games Afoot" style={{ width: "230px" }} />
+                    <img src="/gamesafoot-logo.png" alt="Games Afoot" />
                 </a>
+                <div className="topbar-actions">
+                    <button
+                        className="unit-toggle"
+                        type="button"
+                        aria-label={`Switch to ${unit === "imperial" ? "metric" : "imperial"} units`}
+                        onClick={() => setUnit((current) => current === "imperial" ? "metric" : "imperial")}
+                    >
+                        <span className={unit === "imperial" ? "active" : ""}>MI</span>
+                        <i aria-hidden="true">/</i>
+                        <span className={unit === "metric" ? "active" : ""}>KM</span>
+                    </button>
+                    <button
+                        className="about-link"
+                        type="button"
+                        onClick={() => setShowHowToPlay(true)}
+                    >
+                        HOW TO PLAY <span aria-hidden="true">↗</span>
+                    </button>
+                </div>
             </header>
 
-            <section className="workspace">
-                <aside className="side-panel">
+            <section className={phase === "hunt" ? "workspace playing" : "workspace"}>
+                <aside className="side-panel" key={focusKey}>
                     {phase === "setup" ? (
                         <div className="setup-content">
-                            <div className="game-controls-header" style={{ display: "flex", justifyContent: "space-between", alignItems: "center", marginBottom: "20px" }}>
-                                <button
-                                    className="unit-toggle"
-                                    type="button"
-                                    aria-label={`Switch to ${unit === "imperial" ? "metric" : "imperial"} units`}
-                                    onClick={() => setUnit((current) => current === "imperial" ? "metric" : "imperial")}
-                                >
-                                    <span className={unit === "imperial" ? "active" : ""}>MI</span>
-                                    <i aria-hidden="true">/</i>
-                                    <span className={unit === "metric" ? "active" : ""}>KM</span>
-                                </button>
-                                <button
-                                    className="about-link"
-                                    type="button"
-                                    onClick={() => setShowHowToPlay(true)}
-                                >
-                                    HOW TO PLAY <span aria-hidden="true">↗</span>
-                                </button>
-                            </div>
                             <form className="setup-form" onSubmit={startHunt}>
                                 <label className="field-label" htmlFor="start-point">START ADDRESS</label>
                                 <div className="location-field">
@@ -957,25 +919,6 @@ function App() {
                         </div>
                     ) : (
                         <div className="hunt-content">
-                            <div className="game-controls-header" style={{ display: "flex", justifyContent: "space-between", alignItems: "center", marginBottom: "20px" }}>
-                                <button
-                                    className="unit-toggle"
-                                    type="button"
-                                    aria-label={`Switch to ${unit === "imperial" ? "metric" : "imperial"} units`}
-                                    onClick={() => setUnit((current) => current === "imperial" ? "metric" : "imperial")}
-                                >
-                                    <span className={unit === "imperial" ? "active" : ""}>MI</span>
-                                    <i aria-hidden="true">/</i>
-                                    <span className={unit === "metric" ? "active" : ""}>KM</span>
-                                </button>
-                                <button
-                                    className="about-link"
-                                    type="button"
-                                    onClick={() => setShowHowToPlay(true)}
-                                >
-                                    HOW TO PLAY <span aria-hidden="true">↗</span>
-                                </button>
-                            </div>
                             <p className="eyebrow">HUNT {huntId}</p>
                             {isComplete ? (
                                 <>
@@ -1028,8 +971,8 @@ function App() {
                                         </strong>
                                     </p>
 
-                                    <section className="clue-card" aria-live="polite">
-                                        <div className="card-kicker"><span>YOUR CLUES</span><span>{Math.min(unlockedClues, activeLocation.clues.length)} / {activeLocation.clues.length || 3} REVEALED</span></div>
+                                    <details className="clue-card" open aria-live="polite">
+                                        <summary className="card-kicker"><span>YOUR CLUES</span><span>{Math.min(unlockedClues, activeLocation.clues.length)} / {activeLocation.clues.length || 3} REVEALED</span></summary>
                                         {Array.from({ length: 3 }, (_, index) => {
                                             const clue = activeLocation.clues[index];
                                             const isUnlocked = index < unlockedClues && Boolean(clue);
@@ -1053,7 +996,7 @@ function App() {
                                         {unlockedClues > 0 && unlockedClues < activeLocation.clues.length && (
                                             <p className="next-clue-note">Get closer to uncover the next hint.</p>
                                         )}
-                                    </section>
+                                    </details>
 
                                     <div className={`arrival-card ${isNear ? "arrival-card--ready" : ""}`}>
                                         <span className="arrival-symbol">{isNear ? "✳" : "↗"}</span>
@@ -1098,37 +1041,25 @@ function App() {
                                 routeCoordinates={routeCoordinates}
                                 locations={locations}
                                 visited={visited}
-                                activeIndex={activeIndex}
-                                playerPosition={playerPosition}
                             />
                         )}
                         {destinationPosition && (
-                            <Marker position={destinationPosition} icon={destinationIcon()}>
+                            <Marker position={destinationPosition} icon={stopIcon(locations.length > visited.length ? "Upcoming" : "Current")}>
                                 <Tooltip>Destination</Tooltip>
                             </Marker>
                         )}
                         {playerPosition && (
-                            <CircleMarker
-                                center={playerPosition}
-                                radius={9}
-                                pathOptions={{
-                                    className: "player-pulse",
-                                    color: "#FBFAF6",
-                                    weight: 3,
-                                    fillColor: "#2563FF",
-                                    fillOpacity: 1,
-                                }}
-                            >
+                            <Marker position={playerPosition} icon={mapIcon("Player", [44, 53], [23, 20])} zIndexOffset={1000}>
                                 <Tooltip>You are here</Tooltip>
-                            </CircleMarker>
+                            </Marker>
                         )}
-                        {markers.map(({ location, index, status }) => {
+                        {locations.map((location, index) => {
                             if (visited.includes(index)) {
                                 return (
                                     <Marker
                                         key={location.id ?? `${location.latitude}-${location.longitude}`}
                                         position={[location.latitude, location.longitude]}
-                                        icon={lensPinIcon(index + 1, status)}
+                                        icon={stopIcon("Found", index + 1)}
                                     >
                                         <Tooltip>{location.name}</Tooltip>
                                     </Marker>
@@ -1141,7 +1072,7 @@ function App() {
                                         center={zoneCenter}
                                         radius={120}
                                         pathOptions={{
-                                            color: index === activeIndex ? "#2563FF" : "#14161A",
+                                            color: index === activeIndex ? "#f9300b" : "#013756",
                                             weight: 2,
                                             fillColor: "#D3EBF0",
                                             fillOpacity: index === activeIndex ? 0.55 : 0.34,
@@ -1150,7 +1081,7 @@ function App() {
                                     />
                                     <Marker
                                         position={zoneCenter}
-                                        icon={lensPinIcon(index + 1, index === activeIndex ? "near" : status)}
+                                        icon={stopIcon(index === activeIndex ? "Current" : "Upcoming", index + 1)}
                                     >
                                         <Tooltip direction="top">Search zone {index + 1}</Tooltip>
                                     </Marker>
@@ -1169,7 +1100,8 @@ function App() {
                     </button>
                     {phase === "hunt" && (
                         <div className="map-legend">
-                            <span><i className="legend-dot legend-dot--active" /> SEARCH ZONE</span>
+                            <span><i className="legend-dot legend-dot--active" /> CURRENT</span>
+                            <span><i className="legend-dot legend-dot--upcoming" /> UPCOMING</span>
                             <span><i className="legend-dot legend-dot--found" /> FOUND</span>
                         </div>
                     )}
