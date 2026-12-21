@@ -250,6 +250,11 @@ select {
 .footprint { filter: drop-shadow(0 1px 1px #00243780); }
 .footprint picture { filter: url(#upcoming-sole); }
 .footprint.passed picture { filter: url(#passed-sole); }
+/* Keep mobile footprints visible without SVG filters on rotated markers. */
+@media (max-width: 680px), (pointer: coarse) {
+    .footprint picture { filter: brightness(.7) contrast(2.5); }
+    .footprint.passed picture { filter: none; }
+}
 .current-pin picture { filter: url(#scarlet-pin); }
 .map-art picture, .map-art img { display: block; width: 100%; height: 100%; }
 .map-art img { object-fit: contain; }

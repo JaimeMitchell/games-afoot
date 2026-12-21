@@ -166,7 +166,7 @@ function MapLocate({ position, tick }) {
 
 const MOBILE_ICONS = "(max-width: 680px), (pointer: coarse)";
 const mobileIcons = window.matchMedia(MOBILE_ICONS);
-const MOBILE_STEP = { size: [14, 24], spacing: 30 };
+const MOBILE_STEP = { size: [18.2, 31.2], spacing: 30 };
 const DESKTOP_STEP = { size: [18.2, 31.2], spacing: 34.5 };
 const SCARLET = "#E62117";
 const FOOTPRINT_STRIDE_OFFSET_PX = 5;
