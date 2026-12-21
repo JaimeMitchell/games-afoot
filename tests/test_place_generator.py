@@ -62,6 +62,32 @@ class PlaceGeneratorTests(unittest.TestCase):
                 stops = client.get(path + "/progress").get_json()["stops"]
                 self.assertEqual([stop["name"] for stop in stops], [f"Memorial {i}" for i in range(1, 5)])
 
+    def test_route_rejects_stops_behind_start_beyond_finish_and_far_to_the_side(self):
+        from app.services.place_generator import _forward_stops
+
+        route = [(40, -74), (40.01, -74)]
+        places = [
+            {"latitude": lat, "longitude": lon}
+            for lat, lon in [(40.0103, -74), (40.008, -74), (40.005, -73.997),
+                             (39.9997, -74), (40.002, -74), (40, -74)]
+        ]
+        self.assertEqual(_forward_stops(places, route), [places[4], places[1]])
+        self.assertEqual(_forward_stops(places, route[::-1]), [places[1], places[4]])
+
+    def test_route_progress_alone_cannot_send_players_away_from_the_finish(self):
+        from app.services.place_generator import _forward_stops
+
+        route = [(0, 0), (0.01, 0)]
+        places = [{"latitude": lat, "longitude": lon} for lat, lon in
+                  [(0.009, 0), (0.0091, 0.001), (0.0098, 0)]]
+        self.assertEqual(_forward_stops(places, route), [places[0], places[2]])
+
+    @patch("app.services.place_generator._generate_places")
+    def test_all_sources_reject_a_route_with_only_backward_stops(self, generate):
+        generate.return_value = [{"latitude": 0, "longitude": -0.0005}]
+        with self.assertRaisesRegex(PlaceServiceError, "No stops found ahead"):
+            generate_places(0, 0, 1, 4, "Custom", route_coordinates=[[0, 0], [0, 0.01]])
+
     def test_destination_route_still_rejects_invalid_coordinates_and_sizes(self):
         from app.services.place_generator import _validate_route_coordinates
 

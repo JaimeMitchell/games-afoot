@@ -9,12 +9,13 @@ import {
     useMapEvents,
 } from "react-leaflet";
 import L from "leaflet";
+import { stopProximity } from "./proximity.mjs";
+import { searchQuery } from "./placeSearch.mjs";
 import AddressCombobox from "./AddressCombobox";
 
 const API_BASE = (import.meta.env.VITE_API_URL || "/api").replace(/\/$/, "");
 const DEFAULT_CENTER = [40.7128, -74.0060];
-const ARRIVAL_RADIUS_METERS = 15.24;
-const GPS_FALLBACK_RADIUS_METERS = 36.576;
+const GPS_OPTIONS = { enableHighAccuracy: true, maximumAge: 0, timeout: 10000 };
 const API_TIMEOUT_MS = 15000;
 const GENERATE_TIMEOUT_MS = 75000;
 const WALKING_ROUTE_URL = "https://routing.openstreetmap.de/routed-foot/route/v1/driving";
@@ -279,7 +280,7 @@ function FootprintTrail({ routeCoordinates, locations, visited }) {
 
         const stopPoints = [routeCoordinates[0]];
         locations.forEach((loc, idx) => {
-            const pt = visited.includes(idx) ? [loc.latitude, loc.longitude] : offsetSearchZone(loc, idx);
+            const pt = visited.includes(idx) ? [loc.latitude, loc.longitude] : offsetSearchZone(locations, idx, routeCoordinates);
             stopPoints.push(pt);
         });
         stopPoints.push(routeCoordinates[routeCoordinates.length - 1]);
@@ -410,7 +411,16 @@ function formatDistance(meters, unit) {
     return `${(meters / 1000).toFixed(1)} km`;
 }
 
-function offsetSearchZone(location, index) {
+function offsetSearchZone(locations, index, routeCoordinates) {
+    const location = locations[index];
+    // Keep the hidden marker between the last stop and the next discovery.
+    if (routeCoordinates?.length) {
+        const previous = index ? [locations[index - 1].latitude, locations[index - 1].longitude] : routeCoordinates[0];
+        const point = [location.latitude, location.longitude];
+        const fraction = Math.min(0.25, 45 / distanceBetween(point, previous));
+        const longitudeDelta = ((previous[1] - point[1] + 540) % 360) - 180;
+        return [point[0] + (previous[0] - point[0]) * fraction, point[1] + longitudeDelta * fraction];
+    }
     const angle = (index * 137.508 + 32) * (Math.PI / 180);
     const eastMeters = Math.cos(angle) * 45;
     const northMeters = Math.sin(angle) * 45;
@@ -433,6 +443,7 @@ function App() {
     const [destinationPosition, setDestinationPosition] = useState(null);
     const [routeCoordinates, setRouteCoordinates] = useState(null);
     const [playerPosition, setPlayerPosition] = useState(null);
+    const [accuracy, setAccuracy] = useState(null);
     const [hasLiveFix, setHasLiveFix] = useState(false);
     const [locateTick, setLocateTick] = useState(0);
     const [gameType, setGameType] = useState(DEFAULT_THEME);
@@ -463,8 +474,7 @@ function App() {
             activeLocation.longitude,
         ])
         : Number.POSITIVE_INFINITY;
-    const isNear = activeDistance <= ARRIVAL_RADIUS_METERS;
-    const isInGpsFallback = activeDistance <= GPS_FALLBACK_RADIUS_METERS && !isNear;
+    const { isNear, isInGpsFallback } = stopProximity(activeDistance, accuracy, hasLiveFix);
     const nearbyClues = activeDistance <= 120
         ? 3
         : activeDistance <= 400
@@ -559,32 +569,35 @@ function App() {
 
         let watchId;
         let fellBack = false;
-        const startWatch = (highAccuracy) => {
+        const startWatch = (timeout) => {
             if (watchId != null) navigator.geolocation.clearWatch(watchId);
             watchId = navigator.geolocation.watchPosition(
                 ({ coords }) => {
                     const position = [coords.latitude, coords.longitude];
                     setPlayerPosition(position);
+                    setNotice(previous => previous.startsWith("Location unavailable:") ? "" : previous);
                     if (needsInitialLocation.current) {
                         needsInitialLocation.current = false;
                         setStartPosition(position);
                         setAddress("Current location");
                         setLocateTick((tick) => tick + 1);
                     }
+                    setAccuracy(coords.accuracy);
                     setHasLiveFix(true);
                 },
                 (error) => {
+                    setHasLiveFix(false);
                     if (!fellBack && error.code === 3) {
                         fellBack = true;
-                        startWatch(false);
+                        startWatch(25000);
                         return;
                     }
                     setNotice(`Location unavailable: ${error.message}`);
                 },
-                { enableHighAccuracy: highAccuracy, maximumAge: needsInitialLocation.current ? 0 : 30000, timeout: 10000 }
+                { ...GPS_OPTIONS, timeout }
             );
         };
-        startWatch(true);
+        startWatch(GPS_OPTIONS.timeout);
 
         return () => navigator.geolocation.clearWatch(watchId);
     }, [phase]);
@@ -626,6 +639,7 @@ function App() {
                     if (request !== locationRequest.current) return;
                     const position = [coords.latitude, coords.longitude];
                     setPlayerPosition(position);
+                    setAccuracy(coords.accuracy);
                     setHasLiveFix(true);
                     setLocateTick((tick) => tick + 1);
                     if (phase !== "hunt") {
@@ -647,8 +661,8 @@ function App() {
                     setNotice(`Could not get your location: ${error.message}`);
                 },
                 highAccuracy
-                    ? { enableHighAccuracy: true, maximumAge: automatic ? 0 : 30000, timeout: 8000 }
-                    : { enableHighAccuracy: false, maximumAge: automatic ? 0 : 300000, timeout: 25000 }
+                    ? GPS_OPTIONS
+                    : { ...GPS_OPTIONS, enableHighAccuracy: phase === "hunt", timeout: 25000 }
             );
         };
         requestLocation(true);
@@ -679,7 +693,7 @@ function App() {
         if (!query) throw new Error(`Enter a ${label} address.`);
         const selected = selectedPlaces.current[label];
         if (selected?.label === query) return [selected.latitude, selected.longitude];
-        const result = await apiRequest(`/geocode?q=${encodeURIComponent(query)}`);
+        const result = await apiRequest(`/geocode?q=${encodeURIComponent(searchQuery(query))}`);
         if (result.matches) {
             const error = new Error(`Choose a suggestion in the ${label} field. If it’s missing, enter a street address or paste coordinates (latitude, longitude).`);
             error.choices = { label, matches: result.matches };
@@ -816,8 +830,8 @@ function App() {
         }
     };
 
-    const completeStop = (allowGpsFallback = false) => {
-        if (!activeLocation || (!isNear && !allowGpsFallback)) return;
+    const completeStop = (confirmDrift = false) => {
+        if (!activeLocation || !(confirmDrift ? isInGpsFallback : isNear)) return;
         if (visited.includes(activeIndex)) return;
 
         const nextVisited = [...visited, activeIndex];
@@ -841,11 +855,6 @@ function App() {
         }
     };
 
-    const confirmGpsStop = () => {
-        if (!activeLocation || !isInGpsFallback) return;
-        completeStop(true);
-    };
-
     const resetHunt = () => {
         destinationPreviewRequest.current += 1;
         setPhase("setup");
@@ -863,7 +872,7 @@ function App() {
 
     // Frame the player and the current stop so the map stays close to the action.
     const focusPoints = phase === "hunt" && activeLocation && (playerPosition || startPosition)
-        ? [playerPosition || startPosition, offsetSearchZone(activeLocation, activeIndex)]
+        ? [playerPosition || startPosition, offsetSearchZone(locations, activeIndex, routeCoordinates)]
         : null;
     const focusKey = phase === "hunt" ? `${huntId}-${activeIndex}` : "setup";
 
@@ -978,6 +987,8 @@ function App() {
                                     <span className="field-icon" aria-hidden="true">●</span>
                                     <AddressCombobox
                                         id="destination-point"
+                                        distanceFrom={startPosition && (place => distanceBetween(startPosition, [place.latitude, place.longitude]))}
+                                        formatDistance={meters => formatDistance(meters, unit)}
                                         matches={placeChoices?.label === "destination" ? placeChoices.matches : null}
                                         onSelect={place => choosePlace("destination", place)}
                                         value={destinationAddress}
@@ -1146,17 +1157,17 @@ function App() {
 
                                     <div className={`arrival-card ${isNear ? "arrival-card--ready" : ""}`}>
                                         <span className="arrival-symbol">{isNear ? "✳" : "↗"}</span>
-                                        <p>{isNear ? "Within 50 feet." : "Approach the search zone."}<small>{isNear ? activeLocation.description : "The exact location appears when found."}</small></p>
+                                        <p>{isNear ? "Within 25 feet." : "Approach the search zone."}<small>{isNear ? activeLocation.description : "The exact location appears when found."}</small></p>
                                     </div>
-                                    <button className="primary-button" type="button" onClick={completeStop} disabled={!isNear}>
+                                    <button className="primary-button" type="button" onClick={() => completeStop()} disabled={!isNear}>
                                         {isNear
                                             ? "Mark this discovery"
                                             : unit === "imperial"
-                                                ? "Get within 50 ft"
-                                                : "Get within 15 m"} <span aria-hidden="true">→</span>
+                                                ? "Get within 25 ft"
+                                                : "Get within 7.62 m"} <span aria-hidden="true">→</span>
                                     </button>
                                     {isInGpsFallback && (
-                                        <button className="gps-confirm-button" type="button" onClick={confirmGpsStop}>
+                                        <button className="gps-confirm-button" type="button" onClick={() => completeStop(true)}>
                                             GPS drifting? Confirm I'm here
                                         </button>
                                     )}
@@ -1211,7 +1222,7 @@ function App() {
                                     </Marker>
                                 );
                             }
-                            const zoneCenter = offsetSearchZone(location, index);
+                            const zoneCenter = offsetSearchZone(locations, index, routeCoordinates);
                             return (
                                 <Fragment key={`zone-${location.id ?? index}`}>
                                     <Circle
@@ -1281,7 +1292,7 @@ function App() {
                             <li>Enter a starting address or use your current location.</li>
                             <li>Optionally add a destination to play along a walking route.</li>
                             <li>Choose a theme, distance, and number of stops. Clues unlock as you approach.</li>
-                            <li>Get within 50 feet to find a stop. If GPS drifts, confirm within 120 feet.</li>
+                            <li>Get within 25 feet to find a stop. If GPS drifts, confirm within 50 feet.</li>
                         </ol>
                     </section>
                 </div>

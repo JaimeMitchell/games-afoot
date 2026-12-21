@@ -57,8 +57,9 @@ theme `LGBTQI Landmarks`. An optional destination uses a public OSRM-compatible
 foot-routing service. Leaving the destination field previews the route and pins
 the exact geocoded address rather than the routing service's nearby snapped point;
 generated stops are limited to the walking route corridor.
-The map uses a 50-foot arrival radius with a 120-foot GPS-drift confirmation
-range.
+Players can mark a stop within 25 feet and manually confirm within 50 feet.
+When reported location accuracy is worse than 12.19 meters, manual confirmation
+extends to 75 feet.
 
 ## Deployment configuration
 

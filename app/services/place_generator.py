@@ -22,8 +22,8 @@ OVERPASS_FALLBACK_URLS = (
 WIKIPEDIA_API_URL = "https://en.wikipedia.org/w/api.php"
 WIKIDATA_API_URL = "https://www.wikidata.org/w/api.php"
 ROUTE_CORRIDOR_METERS = 400
-# A stop beyond either end of the route must hug that end, not sit on the far side of it.
-ROUTE_END_OVERSHOOT_METERS = 100
+# Search broadly around the simplified path, then check against the full route.
+MAX_STOP_OFFSET_METERS = 120
 MIN_STOP_SEPARATION_METERS = 50
 NYC_COUNTY_BOROUGHS = {
     "New York County": "Manhattan",
@@ -369,13 +369,10 @@ def _overpass_places(
         if not name or not position:
             continue
 
-        route_distance, route_progress = (
-            _route_metrics(position, route_coordinates)
-            if route_coordinates
-            else (None, None)
-        )
-        if route_coordinates and route_distance > ROUTE_CORRIDOR_METERS:
+        fit = _place_fit(position, origin, radius_meters, route_coordinates) if route_coordinates else None
+        if route_coordinates and fit is None:
             continue
+        route_distance, route_progress = fit[1:] if fit else (None, None)
         key = (name.casefold(), round(position[0], 5), round(position[1], 5))
         found[key] = {
             "name": name,
@@ -570,14 +567,12 @@ def find_themed_wikipedia_places(
         except (KeyError, TypeError, ValueError):
             return
         distance = _distance_meters(origin, position)
-        route_distance, route_progress = (
-            _route_metrics(position, route_coordinates)
-            if route_coordinates
-            else (None, None)
-        )
+        route_distance = route_progress = None
         if route_coordinates:
-            if route_distance > ROUTE_CORRIDOR_METERS:
+            fit = _place_fit(position, origin, radius_meters, route_coordinates)
+            if fit is None:
                 return
+            _, route_distance, route_progress = fit
         elif distance > search_radius:
             return
         if any(
@@ -1498,18 +1493,38 @@ def _place_fit(position, origin, radius_meters, route_coordinates):
     distance = _distance_meters(origin, position)
     if route_coordinates:
         route_distance, route_progress = _route_metrics(position, route_coordinates)
-        if route_distance > ROUTE_CORRIDOR_METERS:
+        if route_distance > MAX_STOP_OFFSET_METERS:
             return None
-        at_an_end = (
-            route_progress <= 2
-            or route_progress >= _route_length(route_coordinates) - 2
-        )
-        if at_an_end and route_distance > ROUTE_END_OVERSHOOT_METERS:
+        # Projection clamps places behind the start or past the finish to an endpoint.
+        if not 0 < route_progress < _route_length(route_coordinates):
+            return None
+        start, finish = route_coordinates[0], route_coordinates[-1]
+        span = _distance_meters(start, finish)
+        if _distance_meters(position, finish) >= span or _distance_meters(position, start) >= span:
             return None
         return distance, route_distance, route_progress
     if distance > radius_meters:
         return None
     return distance, None, None
+
+
+def _forward_stops(places, route):
+    """Keep the longest sequence advancing along the path and closing on the finish."""
+    candidates = []
+    for place in places:
+        point = (float(place["latitude"]), float(place["longitude"]))
+        fit = _place_fit(point, route[0], None, route)
+        if fit:
+            candidates.append((fit[2], _distance_meters(point, route[-1]), place))
+    candidates.sort(key=lambda item: item[:2])
+    chains = []
+    for progress, remaining, place in candidates:
+        previous = max(
+            (chain for along, left, chain in chains if along < progress and left > remaining),
+            key=len, default=[],
+        )
+        chains.append((progress, remaining, previous + [place]))
+    return max((chain for _, _, chain in chains), key=len, default=[])
 
 
 def _gather_real_candidates(
@@ -2326,7 +2341,7 @@ def _generate_places(
 
     names = {_normalized_title(place["name"]) for place in landmarks}
     for place in wikipedia_places:
-        if len(landmarks) >= count:
+        if not route_coordinates and len(landmarks) >= count:
             break
         normalized_name = _normalized_title(place["name"])
         if normalized_name and normalized_name not in names:
@@ -2335,20 +2350,7 @@ def _generate_places(
 
     landmarks = _dedupe_nearby(landmarks)
     if route_coordinates:
-        landmarks = [
-            place
-            for place in landmarks
-            if _route_metrics(
-                (float(place["latitude"]), float(place["longitude"])),
-                route_coordinates,
-            )[0] <= ROUTE_CORRIDOR_METERS
-        ]
-        landmarks.sort(
-            key=lambda place: _route_metrics(
-                (float(place["latitude"]), float(place["longitude"])),
-                route_coordinates,
-            )[1]
-        )
+        landmarks = _spread_landmarks(_forward_stops(landmarks, route_coordinates), count)
     else:
         landmarks.sort(key=lambda place: place["distance"])
     if not landmarks:
@@ -2383,6 +2385,11 @@ def generate_places(
         game_type,
         route_coordinates=route_coordinates,
     )
+    if route_coordinates:
+        # Apply the same final ordering to AI, custom themes and map fallbacks.
+        places = _forward_stops(places, _validate_route_coordinates(route_coordinates))
+        if not places:
+            raise PlaceServiceError("No stops found ahead on this route. Try another theme or destination.")
     return _dedupe_nearby(places)
 
 

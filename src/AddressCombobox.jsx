@@ -1,5 +1,7 @@
 import { useEffect, useRef, useState } from "react";
 
+import { rankPlaces, searchQuery } from "./placeSearch.mjs";
+
 function toPlace({ properties: p, geometry }) {
     const [longitude, latitude] = geometry.coordinates;
     const street = [p.housenumber, p.street].filter(Boolean).join(" ");
@@ -7,8 +9,10 @@ function toPlace({ properties: p, geometry }) {
     return { label: [...new Set(parts.filter(Boolean))].join(", "), latitude, longitude };
 }
 
-export default function AddressCombobox({ id, value, onChange, onSelect, matches, onBlur, ...props }) {
+export default function AddressCombobox({ id, value, onChange, onSelect, matches, onBlur, distanceFrom, formatDistance, ...props }) {
     const input = useRef(null);
+    const distanceRef = useRef(distanceFrom);
+    distanceRef.current = distanceFrom;
     const [search, setSearch] = useState("");
     const [options, setOptions] = useState([]);
     const [active, setActive] = useState(-1);
@@ -34,23 +38,32 @@ export default function AddressCombobox({ id, value, onChange, onSelect, matches
         if (search.length < 3 || search !== value.trim() || /^[\d+.,\s-]+$/.test(search)) return;
         const controller = new AbortController();
         const { signal } = controller;
+        let deadline;
         const timer = setTimeout(async () => {
             setStatus("Searching…");
+            deadline = setTimeout(() => {
+                controller.abort();
+                setStatus("Search timed out. Try a street address or coordinates.");
+            }, 6000);
             try {
-                const params = new URLSearchParams({ q: search, limit: 5 });
+                const params = new URLSearchParams({ q: searchQuery(search), limit: 12 });
                 const response = await fetch("https://photon.komoot.io/api/?" + params, { signal });
                 if (!response.ok) throw new Error();
                 const data = await response.json();
                 if (signal.aborted) return;
                 const places = data.features.map(toPlace).filter(p => p.label && Number.isFinite(p.latitude) && Number.isFinite(p.longitude));
-                setOptions(places);
-                setStatus(places.length ? "" : "No suggestions. Try a street address or coordinates.");
+                const ranked = rankPlaces(search, places, distanceRef.current);
+                setOptions(ranked);
+                setStatus(ranked.length ? "" : "No close matches. Try a street address or coordinates.");
             } catch {
                 if (!signal.aborted) setStatus("Suggestions unavailable. You can still enter an address.");
+            } finally {
+                clearTimeout(deadline);
             }
-        }, 400);
+        }, 300);
         return () => {
             clearTimeout(timer);
+            clearTimeout(deadline);
             controller.abort();
         };
     }, [search, value]);
@@ -101,6 +114,9 @@ export default function AddressCombobox({ id, value, onChange, onSelect, matches
                     <li id={listId + index} key={index} role="option" aria-selected={index === active}
                         onMouseDown={event => event.preventDefault()} onClick={() => select(place)}>
                         {place.label}
+                        {distanceFrom && <small style={{display: "block", color: "var(--signal)"}}>
+                            {formatDistance(distanceFrom(place))} from start
+                        </small>}
                     </li>
                 ))}
             </ul>}
