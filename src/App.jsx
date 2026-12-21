@@ -333,17 +333,28 @@ function lensPinIcon(number, status) {
     });
 }
 
-function playerBootIcon() {
-    // Custom boot/shoe SVG marker in #004777 Deep Navy with a crisp white outline
-    const size = [26, 26];
+function destinationIcon() {
+    // Crisp Vibrant Red-Orange (#FF2E00) target/flag pin with a white border
+    const size = [36, 44];
     return L.divIcon({
-        className: "player-boot-icon-wrap",
-        html: `<div class="player-boot player-pulse" style="width:${size[0]}px;height:${size[1]}px;display:grid;place-items:center;">`
-            + `<svg viewBox="0 0 14 32" width="16" height="28" style="filter:drop-shadow(0 2px 5px rgba(20,22,26,0.35))">`
-            + `<path fill="#FFFFFF" d="M7 -1C3 -1 0 2.6 0 7c0 3.5 1 5.8 2 8.2.6 1.5 1 2.8 1 4.4h8c0-1.6.4-2.9 1-4.4 1-2.4 2-4.7 2-8.2 0-4.4-3-8-7-8z"/>`
-            + `<path fill="#004777" d="M7 0C3.2 0 1 3.6 1 8c0 3.4 1 6 2 8.4.6 1.6 1 3 1 4.6h6c0-1.6.4-3 1-4.6 1-2.4 2-5 2-8.4C13 3.6 10.8 0 7 0z"/>`
-            + `<path fill="#004777" d="M4 24h6c.8 0 1.2 1 1 2.4C10.7 29.6 9.2 32 7 32s-3.7-2.4-4-5.6C2.8 25 3.2 24 4 24z"/>`
-            + `<path fill="#FFFFFF" d="M4 23h6c1 0 1.5 1.2 1.2 2.8C11 29 9.5 31 7 31s-4-2-4.2-5.2C2.5 24.2 3 23 4 23z"/>`
+        className: "destination-icon-wrap",
+        html: `<div class="destination-pin" style="display:flex;align-items:center;justify-content:center;width:34px;height:34px;border:3px solid #FFFFFF;border-radius:50% 50% 50% 5px;transform:rotate(-45deg);background:#FF2E00;box-shadow:0 2px 8px rgba(20,22,26,0.44);">`
+            + `<span style="display:inline-block;transform:rotate(45deg);color:#FFFFFF;font:700 12px var(--mono);">★</span>`
+            + `</div>`,
+        iconSize: size,
+        iconAnchor: [18, 40],
+    });
+}
+
+function playerPersonIcon() {
+    // Clean Person / walker silhouette SVG (L.divIcon inside a Deep Navy #004777 circle with a crisp white outline)
+    const size = [32, 32];
+    return L.divIcon({
+        className: "player-person-icon-wrap",
+        html: `<div class="player-person player-pulse" style="width:${size[0]}px;height:${size[1]}px;display:grid;place-items:center;background:#004777;border:3px solid #FFFFFF;border-radius:50%;box-shadow:0 3px 8px rgba(20,22,26,0.35);">`
+            + `<svg xmlns="http://www.w3.org/2000/svg" width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="#FFFFFF" stroke-width="2.5" stroke-linecap="round" stroke-linejoin="round">`
+            + `<circle cx="12" cy="5" r="3" fill="#FFFFFF"/>`
+            + `<path d="M12 8v8m-4-3l4 3 4-3m-8 3l-2 5m10-5l2 5"/>`
             + `</svg></div>`,
         iconSize: size,
         iconAnchor: [size[0] / 2, size[1] / 2],
@@ -1116,7 +1127,7 @@ function App() {
                             </Marker>
                         )}
                         {playerPosition && (
-                            <Marker position={playerPosition} icon={playerBootIcon()}>
+                            <Marker position={playerPosition} icon={playerPersonIcon()}>
                                 <Tooltip>You are here</Tooltip>
                             </Marker>
                         )}
