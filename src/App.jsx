@@ -333,12 +333,20 @@ function lensPinIcon(number, status) {
     });
 }
 
-function destinationIcon() {
+function playerBootIcon() {
+    // Custom boot/shoe SVG marker in #004777 Deep Navy with a crisp white outline
+    const size = [26, 26];
     return L.divIcon({
-        className: "destination-icon-wrap",
-        html: '<span class="destination-pin" aria-hidden="true"></span>',
-        iconSize: [36, 44],
-        iconAnchor: [18, 40],
+        className: "player-boot-icon-wrap",
+        html: `<div class="player-boot player-pulse" style="width:${size[0]}px;height:${size[1]}px;display:grid;place-items:center;">`
+            + `<svg viewBox="0 0 14 32" width="16" height="28" style="filter:drop-shadow(0 2px 5px rgba(20,22,26,0.35))">`
+            + `<path fill="#FFFFFF" d="M7 -1C3 -1 0 2.6 0 7c0 3.5 1 5.8 2 8.2.6 1.5 1 2.8 1 4.4h8c0-1.6.4-2.9 1-4.4 1-2.4 2-4.7 2-8.2 0-4.4-3-8-7-8z"/>`
+            + `<path fill="#004777" d="M7 0C3.2 0 1 3.6 1 8c0 3.4 1 6 2 8.4.6 1.6 1 3 1 4.6h6c0-1.6.4-3 1-4.6 1-2.4 2-5 2-8.4C13 3.6 10.8 0 7 0z"/>`
+            + `<path fill="#004777" d="M4 24h6c.8 0 1.2 1 1 2.4C10.7 29.6 9.2 32 7 32s-3.7-2.4-4-5.6C2.8 25 3.2 24 4 24z"/>`
+            + `<path fill="#FFFFFF" d="M4 23h6c1 0 1.5 1.2 1.2 2.8C11 29 9.5 31 7 31s-4-2-4.2-5.2C2.5 24.2 3 23 4 23z"/>`
+            + `</svg></div>`,
+        iconSize: size,
+        iconAnchor: [size[0] / 2, size[1] / 2],
     });
 }
 
@@ -1108,19 +1116,9 @@ function App() {
                             </Marker>
                         )}
                         {playerPosition && (
-                            <CircleMarker
-                                center={playerPosition}
-                                radius={9}
-                                pathOptions={{
-                                    className: "player-pulse",
-                                    color: "#FBFAF6",
-                                    weight: 3,
-                                    fillColor: "#2563FF",
-                                    fillOpacity: 1,
-                                }}
-                            >
+                            <Marker position={playerPosition} icon={playerBootIcon()}>
                                 <Tooltip>You are here</Tooltip>
-                            </CircleMarker>
+                            </Marker>
                         )}
                         {markers.map(({ location, index, status }) => {
                             if (visited.includes(index)) {
