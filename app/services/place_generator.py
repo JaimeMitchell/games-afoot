@@ -1,3 +1,11 @@
+import re as _re
+def _normalize_query(q: str) -> str:
+    q = _re.sub(r"\bST\.\s*([A-Z])", r"St. \1", q, flags=_re.IGNORECASE)
+    q = _re.sub(r"\bST\b\.?", "Street", q, flags=_re.IGNORECASE)
+    if "new york" not in q.lower() and "ny" not in q.lower():
+        q = f"{q.strip()}, New York, NY"
+    return q
+
 import os
 import json
 import logging
@@ -35,7 +43,7 @@ def _nominatim_verify(name, region, viewbox=None, latitude_hint=None, longitude_
         url = "https://nominatim.openstreetmap.org/search"
         headers = {"User-Agent": "GamesAfoot/1.0"}
         query = f"{name}, {region}"
-        params = {"q": query, "format": "json", "limit": 1}
+        params = {"q": _normalize_query(query), "format": "json", "limit": 1}
         resp = requests.get(url, params=params, headers=headers, timeout=10)
         if resp.status_code == 200:
             results = resp.json()
