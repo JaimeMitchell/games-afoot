@@ -20,6 +20,7 @@ const WALKING_ROUTE_URL = "https://routing.openstreetmap.de/routed-foot/route/v1
 const CUSTOM_THEME = "__custom__";
 const DEFAULT_THEME = "Hidden History";
 const ACTIVE_HUNT_KEY = "activeHuntId";
+const ACTIVE_ROUTE_KEY = "activeHuntRoute";
 
 function readActiveHuntId() {
     try {
@@ -29,9 +30,28 @@ function readActiveHuntId() {
     }
 }
 
-function saveActiveHuntId(huntId) {
+function readActiveRoute(huntId) {
+    try {
+        const route = JSON.parse(window.localStorage.getItem(ACTIVE_ROUTE_KEY));
+        const validPoint = (point) => Array.isArray(point) && point.length === 2
+            && point.every(Number.isFinite) && Math.abs(point[0]) <= 90 && Math.abs(point[1]) <= 180;
+        if (route?.huntId === huntId && validPoint(route.destination)
+            && Array.isArray(route.coordinates) && route.coordinates.length > 1
+            && route.coordinates.every(validPoint)) return route;
+    } catch {
+        // A missing or unreadable route must not block restoring the stops.
+    }
+    return null;
+}
+
+function saveActiveHunt(huntId, coordinates, destination) {
     try {
         window.localStorage.setItem(ACTIVE_HUNT_KEY, String(huntId));
+        if (coordinates) {
+            window.localStorage.setItem(ACTIVE_ROUTE_KEY, JSON.stringify({ huntId, coordinates, destination }));
+        } else {
+            window.localStorage.removeItem(ACTIVE_ROUTE_KEY);
+        }
     } catch {
         // Storage can be unavailable (private mode); the hunt just won't survive a refresh.
     }
@@ -40,6 +60,7 @@ function saveActiveHuntId(huntId) {
 function clearActiveHuntId() {
     try {
         window.localStorage.removeItem(ACTIVE_HUNT_KEY);
+        window.localStorage.removeItem(ACTIVE_ROUTE_KEY);
     } catch {
         // Nothing to clear if storage is unavailable.
     }
@@ -455,6 +476,7 @@ function App() {
         try {
             await apiRequest(`/hunts/${id}/progress`, {
                 method: "PATCH",
+                keepalive: true,
                 body: JSON.stringify(changes),
             });
         } catch {
@@ -489,8 +511,11 @@ function App() {
                 }
                 const restoredStart = [Number(hunt.start_latitude), Number(hunt.start_longitude)];
                 const hasStart = restoredStart.every(Number.isFinite);
+                const route = readActiveRoute(hunt.id);
 
                 setHuntId(hunt.id);
+                setRouteCoordinates(route?.coordinates ?? null);
+                setDestinationPosition(route?.destination ?? null);
                 setLocations(stops);
                 setVisited(restoredVisited);
                 setActiveIndex(Math.min(Math.max(progress.current_stop_index, 0), stops.length - 1));
@@ -751,7 +776,7 @@ function App() {
             setRouteCoordinates(route?.coordinates || null);
             setDestinationPosition(destination);
             setPhase("hunt");
-            saveActiveHuntId(hunt.id);
+            saveActiveHunt(hunt.id, route?.coordinates, destination);
         } catch (error) {
             setNotice(error.error || error.message || "Unable to start a hunt right now.");
         } finally {
