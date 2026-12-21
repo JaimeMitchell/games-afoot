@@ -1,3 +1,26 @@
+function getMarkerUrl(name) {
+    const isMobile = typeof window !== "undefined" && window.innerWidth < 768;
+    const subfolder = isMobile ? "Ink" : "Mobile";
+    const extension = isMobile ? "svg" : "png";
+    return `/GamesAfoot-Map-Markers/${subfolder}/${name}.${extension}`;
+}
+
+function useResponsiveMarkerUrl(name) {
+    const [url, setUrl] = useState(() => getMarkerUrl(name));
+    useEffect(() => {
+        const handleResize = () => {
+            setUrl(getMarkerUrl(name));
+        };
+        window.addEventListener("resize", handleResize);
+        return () => window.removeEventListener("resize", handleResize);
+    }, [name]);
+    return url;
+}
+
+function ResponsiveMarkerImage({ name, alt = "", width = 36, height = 36, style }) {
+    const src = useResponsiveMarkerUrl(name);
+    return <img src={src} alt={alt} width={width} height={height} style={{ display: "block", objectFit: "contain", ...style }} />;
+}
 import { Fragment, useEffect, useMemo, useRef, useState } from "react";
 import {
     Circle,
@@ -315,21 +338,19 @@ function MapRouteBounds({ routeCoordinates }) {
     return null;
 }
 
-function lensPinIcon(number, status) {
-    // Standalone blue magnifying glass from public/brand/lenses/clear.svg
-    // viewBox="0 0 64 64"
+function stopMarkerIcon(number, status) {
+    const paddedNum = String(Math.max(1, Math.min(10, number))).padStart(2, "0");
+    const prefix = status === "found" ? "Found" : status === "near" || status === "active" ? "Current" : "Upcoming";
+    const assetName = `${prefix}-${paddedNum}`;
+
+    const size = [36, 44];
     return L.divIcon({
-        className: "lens-pin-icon-wrap",
-        html: `<div class="lens-pin lens-pin--${status}" style="width:38px;height:38px;display:grid;place-items:center;position:relative;">`
-            + `<svg xmlns="http://www.w3.org/2000/svg" width="38" height="38" viewBox="0 0 64 64" style="filter:drop-shadow(0 3px 6px rgba(20,22,26,0.35))">`
-            + `<path d="M19 38L6 52" stroke="#044c72" stroke-width="8" stroke-linecap="round"/>`
-            + `<circle cx="23" cy="25" r="14" stroke="#044c72" stroke-width="6.2" fill="#30cee2"/>`
-            + `<path d="M13 25Q14 16 24 15Q17 18 16 25Z" fill="white"/>`
-            + `</svg>`
-            + `<span class="lens-pin-number" style="position:absolute;font:700 13px var(--mono);color:#044c72;top:15px;left:15px;transform:translate(-50%,-50%);">${number}</span>`
+        className: "custom-stop-icon-wrap",
+        html: `<div class="stop-pin stop-pin--${status}" style="width:${size[0]}px;height:${size[1]}px;display:grid;place-items:center;position:relative;">`
+            + `<img src="${getMarkerUrl(assetName)}" alt="Stop ${number}" width="${size[0]}" height="${size[1]}" style="display:block;object-fit:contain;filter:drop-shadow(0 3px 6px rgba(20,22,26,0.35));" onerror="this.onerror=null;this.src='${getMarkerUrl(prefix)}';"/>`
             + `</div>`,
-        iconSize: [38, 38],
-        iconAnchor: [19, 19],
+        iconSize: size,
+        iconAnchor: [size[0] / 2, size[1]],
     });
 }
 
