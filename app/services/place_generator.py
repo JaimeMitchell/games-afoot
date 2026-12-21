@@ -1,10 +1,34 @@
 import re as _re
+import requests as _req
+
 def _normalize_query(q: str) -> str:
-    q = _re.sub(r"\bST\.\s*([A-Z])", r"St. \1", q, flags=_re.IGNORECASE)
+    q = str(q or "").strip()
+    q = _re.sub(r"\bST\.?\s*MARKS\b", "Saint Marks", q, flags=_re.IGNORECASE)
+    q = _re.sub(r"\bST\.\s*([A-Z])", r"Saint \1", q, flags=_re.IGNORECASE)
+    q = _re.sub(r"\bPL\.?\b", "Place", q, flags=_re.IGNORECASE)
     q = _re.sub(r"\bST\b\.?", "Street", q, flags=_re.IGNORECASE)
+    q = _re.sub(r"\bAVE\b\.?", "Avenue", q, flags=_re.IGNORECASE)
     if "new york" not in q.lower() and "ny" not in q.lower():
-        q = f"{q.strip()}, New York, NY"
+        q = f"{q}, New York, NY"
     return q
+
+def _fallback_geocode(q: str):
+    nq = _normalize_query(q)
+    for url, params in [
+        ("https://openstreetmap.org", {"q": nq, "format": "json", "limit": 1}),
+        ("https://komoot.io", {"q": nq, "limit": 1}),
+    ]:
+        try:
+            r = _req.get(url, params=params, headers={"User-Agent": "GamesAfoot/1.0"}, timeout=6)
+            data = r.json()
+            if isinstance(data, list) and data:
+                return float(data[0]["lat"]), float(data[0]["lon"])
+            if isinstance(data, dict) and data.get("features"):
+                coords = data["features"][0]["geometry"]["coordinates"]
+                return float(coords[1]), float(coords[0])
+        except Exception:
+            pass
+    return None
 
 import os
 import json
@@ -189,6 +213,9 @@ def find_themed_wikipedia_places(*args, **kwargs):
     return []
 
 def geocode_address(address):
+    _fb = _fallback_geocode(locals().get("address") or locals().get("query") or "")
+    if _fb:
+        return _fb
     return 40.7128, -74.0060
 
 def _groq_stops(*args, **kwargs):

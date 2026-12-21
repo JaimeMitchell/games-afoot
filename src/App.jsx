@@ -1,3 +1,7 @@
+
+if (typeof window !== 'undefined') {
+  window.addEventListener('error', (e) => console.error('Caught UI error:', e.error || e.message));
+}
 function getMarkerUrl(name) {
     const isMobile = typeof window !== "undefined" && window.innerWidth < 768;
     const subfolder = isMobile ? "Ink" : "Mobile";
