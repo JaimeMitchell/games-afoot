@@ -22,6 +22,17 @@ const DEFAULT_THEME = "Hidden History";
 const ACTIVE_HUNT_KEY = "activeHuntId";
 const ACTIVE_ROUTE_KEY = "activeHuntRoute";
 
+function bearingLabel([lat, lon], stop) {
+    const radians = Math.PI / 180;
+    const phi = lat * radians;
+    const target = stop.latitude * radians;
+    const delta = (stop.longitude - lon) * radians;
+    const east = Math.sin(delta) * Math.cos(target);
+    const north = Math.cos(phi) * Math.sin(target) - Math.sin(phi) * Math.cos(target) * Math.cos(delta);
+    const index = Math.round(Math.atan2(east, north) * 4 / Math.PI);
+    return ["north", "northeast", "east", "southeast", "south", "southwest", "west", "northwest"][(index + 8) % 8];
+}
+
 function readActiveHuntId() {
     try {
         return window.localStorage.getItem(ACTIVE_HUNT_KEY);
@@ -365,7 +376,7 @@ function MapRouteBounds({ routeCoordinates }) {
     return null;
 }
 
-async function findWalkingRoute(origin, destination, signal) {
+async function findWalkingRoute(origin, destination, variant, signal) {
     const controller = new AbortController();
     const timeoutId = setTimeout(() => controller.abort(), API_TIMEOUT_MS);
     const abort = () => controller.abort();
@@ -375,13 +386,14 @@ async function findWalkingRoute(origin, destination, signal) {
 
     try {
         const response = await fetch(
-            `${WALKING_ROUTE_URL}/${coordinates}?overview=full&geometries=geojson&steps=false`,
-            { signal: controller.signal }
+            `${WALKING_ROUTE_URL}/${coordinates}?overview=full&geometries=geojson&steps=false&alternatives=true`,
+            { signal: controller.signal, cache: "no-store" }
         );
         if (!response.ok) throw new Error(`Walking route request failed (${response.status}).`);
 
         const result = await response.json();
-        const route = result.routes?.[0];
+        const paths = (result.routes || []).filter(path => path.geometry?.coordinates?.length > 1);
+        const route = paths[variant % paths.length];
         if (result.code !== "Ok" || !Array.isArray(route?.geometry?.coordinates)) {
             throw new Error("No walking route was found between those addresses.");
         }
@@ -571,8 +583,13 @@ function App() {
                 ? 1
                 : 0;
     const unlockedClues = Math.max(1, nearbyClues, savedClueLevel);
+    const totalHints = activeLocation?.clues.filter(Boolean).length ?? 0;
+    const visibleHints = activeLocation?.clues.slice(0, unlockedClues).filter(Boolean).length ?? 0;
     const isComplete = phase === "hunt" && visited.length === locations.length;
 
+    // Keep only the last public names in memory to vary the next selection.
+    const previousNames = useRef([]);
+    const [routeVariant, setRouteVariant] = useState(() => Math.floor(Math.random() * 65536));
     const deleting = useRef(false);
     const saveProgress = async (id, changes) => {
         try {
@@ -598,7 +615,7 @@ function App() {
 
                 const { hunt, progress } = payload;
                 const stops = normalizeLocations(payload.stops);
-                if (progress.is_complete === true || !stops.length) {
+                if (!stops.length) {
                     clearActiveHuntId();
                     return;
                 }
@@ -607,10 +624,6 @@ function App() {
                 const restoredVisited = stops
                     .map((stop, index) => (completedIds.has(stop.id) ? index : -1))
                     .filter((index) => index >= 0);
-                if (restoredVisited.length === stops.length) {
-                    clearActiveHuntId();
-                    return;
-                }
                 const restoredStart = [Number(hunt.start_latitude), Number(hunt.start_longitude)];
                 const hasStart = restoredStart.every(Number.isFinite);
                 const route = readActiveRoute(hunt.id);
@@ -618,6 +631,7 @@ function App() {
                 setHuntId(hunt.id);
                 setRouteCoordinates(route?.coordinates ?? null);
                 setDestinationPosition(route?.destination ?? null);
+                previousNames.current = stops.map(stop => stop.name);
                 setLocations(stops);
                 setVisited(restoredVisited);
                 setActiveIndex(Math.min(Math.max(progress.current_stop_index, 0), stops.length - 1));
@@ -809,7 +823,7 @@ function App() {
             if (requestId !== destinationPreviewRequest.current) return;
             const destination = await resolveGeocodedAddress(query, "destination", signal);
             if (requestId !== destinationPreviewRequest.current) return;
-            const route = await findWalkingRoute(origin, destination, signal);
+            const route = await findWalkingRoute(origin, destination, routeVariant, signal);
             if (requestId !== destinationPreviewRequest.current) return;
             setStartPosition(origin);
             setDestinationPosition(destination);
@@ -839,8 +853,40 @@ function App() {
         }
     };
 
-    const startHunt = async (event) => {
-        event.preventDefault();
+    const [offer, setOffer] = useState(null);
+    const playRound = ({ hunt, stops, selectedTheme, route, destination }) => {
+        setOffer(null);
+        setNotice("");
+        setLocations(stops);
+        setGameType(selectedTheme);
+        setActiveIndex(0);
+        setVisited([]);
+        setScore(0);
+        setSavedClueLevel(1);
+        setRouteCoordinates(route?.coordinates || null);
+        setDestinationPosition(destination);
+        setPhase("hunt");
+        saveActiveHunt(hunt.id, route?.coordinates, destination);
+    };
+
+    const retryOffer = async (expand) => {
+        setBusy(true);
+        try {
+            await apiRequest(`/hunts/${offer.hunt.id}`, { method: "DELETE" });
+        } catch {
+            setNotice("Couldn't clear the proposed hunt. Please try again.");
+            setBusy(false);
+            return;
+        }
+        const miles = expand ? Math.min(8, Number(distance) + 1) : Number(distance);
+        setDistance(miles);
+        setHuntId(null);
+        setOffer(null);
+        await startHunt(null, miles, expand || offer.expanded);
+    };
+
+    const startHunt = async (event, miles = distance, expanded = false) => {
+        event?.preventDefault();
         cancelPreview();
         clearActiveHuntId();
         setPlaceChoices(null);
@@ -867,7 +913,7 @@ function App() {
             setPlayerPosition(position);
             setHasLiveFix(false);
             const route = destination
-                ? await findWalkingRoute(position, destination)
+                ? await findWalkingRoute(position, destination, routeVariant)
                 : null;
             setDestinationPosition(destination);
             setRouteCoordinates(route?.coordinates || null);
@@ -877,47 +923,40 @@ function App() {
                 body: JSON.stringify({
                     start_latitude: String(position[0]),
                     start_longitude: String(position[1]),
-                    distance: String(distance),
+                    distance: String(miles),
                     num_sites: String(stopCount),
                     game_type: selectedTheme,
                 }),
             });
             if (!hunt?.id) throw new Error("The server did not return a hunt ID.");
 
+            setRouteVariant(value => value + 1);
             setHuntId(hunt.id);
             try {
-                await apiRequest(`/hunts/${hunt.id}/generate_locations`, {
+                const generation = await apiRequest(`/hunts/${hunt.id}/generate_locations`, {
                     method: "POST",
                     timeoutMs: GENERATE_TIMEOUT_MS,
-                    ...(route
-                        ? {
-                            body: JSON.stringify({
-                                route_coordinates: thinRouteCoordinates(route.coordinates),
-                            }),
-                        }
-                        : {}),
+                    body: JSON.stringify({
+                        expanded,
+                        previous_names: previousNames.current,
+                        route_coordinates: route ? thinRouteCoordinates(route.coordinates) : undefined,
+                    }),
                 });
+                const stops = normalizeLocations(await apiRequest(`/hunts/${hunt.id}/locations`));
+                if (!stops.length) throw new Error("No valid stops were returned for this hunt.");
+                previousNames.current = stops.map(stop => stop.name);
+                const round = { hunt, stops, selectedTheme, route, destination, expanded };
+                if (generation?.status === "short" || stops.length < Number(stopCount)) {
+                    setOffer(round);
+                    setPanelOpen(true);
+                } else {
+                    playRound(round);
+                }
             } catch (error) {
                 setHuntId(null);
                 apiRequest(`/hunts/${hunt.id}`, { method: "DELETE" }).catch(() => {});
                 throw error;
             }
-            const result = await apiRequest(`/hunts/${hunt.id}/locations`);
-            const stops = normalizeLocations(result);
-            if (!stops.length) {
-                throw new Error("No valid stops were returned for this hunt.");
-            }
-
-            setLocations(stops);
-            setGameType(selectedTheme);
-            setActiveIndex(0);
-            setVisited([]);
-            setScore(0);
-            setSavedClueLevel(1);
-            setRouteCoordinates(route?.coordinates || null);
-            setDestinationPosition(destination);
-            setPhase("hunt");
-            saveActiveHunt(hunt.id, route?.coordinates, destination);
         } catch (error) {
             setPlaceChoices(error.choices || null);
             setNotice(error.error || error.message || "Unable to start a hunt right now.");
@@ -940,14 +979,11 @@ function App() {
             setActiveIndex(activeIndex + 1);
         }
 
-        if (finished) {
-            void deleteActiveHunt();
-            return;
-        }
         if (huntId != null) {
             void saveProgress(huntId, {
                 discovered_stop_id: activeLocation.id,
                 score: nextScore,
+                is_complete: finished,
                 unlocked_clue_level: 1,
             });
         }
@@ -1071,6 +1107,23 @@ function App() {
                     </div>
                     {phase === "setup" ? (
                         <div id="hunt-controls" key={focusKey} className={`setup-content control-body${panelOpen ? " expanded" : ""}`}>
+                            {offer ? (
+                                <section className="setup-form" aria-live="polite">
+                                    <h2>We found {offer.stops.length} great {offer.stops.length === 1 ? "stop" : "stops"} for your theme.</h2>
+                                    <p>You requested {stopCount} stops. Choose how to continue.</p>
+                                    {notice && <p role="alert" className="notice">{notice}</p>}
+                                    <button type="button" className="primary-button" disabled={busy}
+                                        onClick={() => playRound(offer)}>
+                                        Start with {offer.stops.length} {offer.stops.length === 1 ? "stop" : "stops"}
+                                    </button>
+                                    <button type="button" className="quiet-button" disabled={busy || Number(distance) >= 8}
+                                        onClick={() => retryOffer(true)}>
+                                        {Number(distance) >= 8 ? "Maximum walking distance reached" : "Expand walking distance"}
+                                    </button>
+                                    <button type="button" className="quiet-button" disabled={busy}
+                                        onClick={() => retryOffer(false)}>Search again</button>
+                                </section>
+                            ) : (
                             <form className="setup-form" onSubmit={startHunt}>
                                 <label className="field-label" htmlFor="start-point">START ADDRESS</label>
                                 <div className="location-field">
@@ -1144,6 +1197,10 @@ function App() {
                                     <option>Art & culture</option>
                                     <option>Green spaces</option>
                                     <option>Local favorites</option>
+                                    <option>LGBTQI Landmarks</option>
+                                    <option>Women's History</option>
+                                    <option>Black History</option>
+                                    <option>Riots &amp; Protests</option>
                                     <option value={CUSTOM_THEME}>Custom theme</option>
                                 </select>
                                 {themeChoice === CUSTOM_THEME && (
@@ -1196,6 +1253,7 @@ function App() {
                                     {restoring ? "Restoring hunt…" : busy ? "Creating hunt…" : "Start Hunt"} <span aria-hidden="true">→</span>
                                 </button>
                             </form>
+                            )}
                         </div>
                     ) : (
                         <div id="hunt-controls" key={focusKey} className={`hunt-content control-body${panelOpen ? " expanded" : ""}`}>
@@ -1250,31 +1308,33 @@ function App() {
                                     <p className="distance-readout">
                                         <span className={`distance-dot ${isNear ? "distance-dot--near" : ""}`} />
                                         <strong className="distance-badge">
-                                            {playerPosition ? `${formatDistance(activeDistance, unit)} from you` : "Waiting for your location"}
+                                            {playerPosition ? `${formatDistance(activeDistance, unit)} ${activeDistance > Math.max(15, accuracy || 0) ? bearingLabel(playerPosition, activeLocation) + " " : ""}from you` : "Waiting for your location"}
                                         </strong>
                                     </p>
 
                                     <details className="clue-card" open aria-live="polite">
-                                        <summary className="card-kicker"><span>YOUR CLUES</span><span>{Math.min(unlockedClues, activeLocation.clues.length)} / {activeLocation.clues.length || 3} REVEALED</span></summary>
-                                        {Array.from({ length: 3 }, (_, index) => {
-                                            const clue = activeLocation.clues[index];
-                                            const isUnlocked = index < unlockedClues && Boolean(clue);
+                                        <summary className="card-kicker"><span>YOUR CLUES</span><span>{visibleHints} / {totalHints} REVEALED</span></summary>
+                                        {!totalHints && <p role="status">This saved stop has no usable clues. You can still follow the map to reach it.</p>}
+                                        {activeLocation.clues.map((clue, index) => {
+                                            if (!clue) return null;
+                                            const isUnlocked = index < unlockedClues;
+                                            const clueNumber = activeLocation.clues.slice(0, index + 1).filter(Boolean).length;
                                             const unlockDistances = [1200, 400, 120];
                                             return isUnlocked ? (
                                                 <div className="revealed-clue" key={`${activeLocation.id}-${index}`}>
-                                                    <p><b>CLUE {index + 1}</b><br />{localizeClue(clue, unit)}</p>
+                                                    <p><b>CLUE {clueNumber}</b><br />{localizeClue(clue, unit)}</p>
                                                 </div>
                                             ) : (
                                                 <div className="locked-clue" key={`${activeLocation.id}-${index}`}>
                                                     <p>
-                                                        <b>CLUE {index + 1}</b><br />
+                                                        <b>CLUE {clueNumber}</b><br />
                                                         Unlock within {formatDistance(unlockDistances[index], unit)}.
                                                     </p>
                                                     <span className="lock-symbol" aria-hidden="true">⌑</span>
                                                 </div>
                                             );
                                         })}
-                                        {unlockedClues > 0 && unlockedClues < activeLocation.clues.length && (
+                                        {visibleHints < totalHints && (
                                             <p className="next-clue-note">Get closer to uncover the next hint.</p>
                                         )}
                                     </details>

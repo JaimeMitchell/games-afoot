@@ -86,6 +86,10 @@ class ProgressRouteTests(unittest.TestCase):
                                         longitude="20", description="", clues=["A", "B", "C"]))
             db.session.commit()
         path = f"/api/hunts/{ids[0]}"
+        stranger = self.app.test_client()
+        self.assertEqual(stranger.get("/hunts").status_code, 405)
+        self.assertEqual(stranger.get(path + "/progress").status_code, 404)
+        self.assertEqual(stranger.delete(path).status_code, 404)
         self.assertEqual(self.client.get(path + "/progress").json["stops"][0]["clues"], ["A", "B", "C"])
         self.assertEqual(self.client.delete(path).status_code, 200)
         self.assertEqual(self.client.get(path + "/progress").status_code, 404)

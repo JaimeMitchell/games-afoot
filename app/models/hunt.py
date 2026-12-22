@@ -4,6 +4,7 @@ from .location import Location
 
 class Hunt(db.Model):
     id: Mapped[int] = mapped_column(primary_key=True, autoincrement=True)
+    owner_digest: Mapped[str | None] = mapped_column(db.String(64), nullable=True)
     start_latitude: Mapped[str]
     start_longitude: Mapped[str]
     distance: Mapped[str]

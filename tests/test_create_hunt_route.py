@@ -51,7 +51,8 @@ class CreateHuntRouteTests(unittest.TestCase):
             )
 
         self.assertEqual(response.status_code, 500)
-        self.assertEqual(response.json, {"error": "schema unavailable"})
+        self.assertIn("error", response.json)
+        self.assertNotIn("schema unavailable", response.json["error"])
         rollback.assert_called_once_with()
 
     def test_destination_route_is_used_to_generate_and_save_hunt_stops(self):

@@ -2,6 +2,11 @@
 from concurrent.futures import ThreadPoolExecutor, wait
 from collections import OrderedDict
 from threading import Lock
+from contextvars import ContextVar
+from flask import has_app_context
+from sqlalchemy import text
+from sqlalchemy.exc import SQLAlchemyError
+from ..db import db
 from time import monotonic
 import logging
 import requests
@@ -14,6 +19,41 @@ _lock = Lock()
 _cache = OrderedDict()
 _pending = {}
 _resume = {}
+_search_engine = ContextVar("search_engine", default=None)
+
+
+def _search_job(engine, task):
+    # Pass only the thread-safe engine. Never copy request or session state.
+    token = _search_engine.set(engine)
+    try:
+        return task()
+    finally:
+        _search_engine.reset(token)
+
+
+def _shared_window(provider, seconds, *, extend=False):
+    engine = _search_engine.get()
+    if engine is None or engine.dialect.name != "postgresql":
+        return
+    # PostgreSQL serializes competing reservations for the same provider.
+    # No address, query, or player data is stored.
+    stmt = text("""
+        INSERT INTO provider_window(provider, resume_at)
+        VALUES (:provider, clock_timestamp() + :seconds * interval '1 second')
+        ON CONFLICT (provider) DO UPDATE SET resume_at = EXCLUDED.resume_at
+        WHERE provider_window.resume_at <= clock_timestamp()
+           OR (:extend AND provider_window.resume_at < EXCLUDED.resume_at)
+        RETURNING provider
+    """)
+    try:
+        with engine.begin() as conn:
+            conn.exec_driver_sql("SET LOCAL statement_timeout = '750ms'")
+            reserved = conn.execute(stmt, dict(provider=provider, seconds=seconds,
+                                               extend=extend)).scalar()
+    except SQLAlchemyError as exc:
+        raise requests.RequestException("Provider reservation unavailable") from exc
+    if not reserved and not extend:
+        raise requests.RequestException("Provider cooling down")
 
 
 def _finish(key, ttl, future):
@@ -37,7 +77,10 @@ def settled(tasks, seconds, ttl=180, pool=POOL):
             if key not in _pending:
                 if len(_pending) >= 32:
                     continue
-                _pending[key] = pool.submit(task)
+                if pool is SEARCH and has_app_context():
+                    _pending[key] = pool.submit(_search_job, db.engine, task)
+                else:
+                    _pending[key] = pool.submit(task)
                 added.append(key)
             jobs[key] = _pending[key]
     for key in added:
@@ -59,20 +102,30 @@ def reserve(url, interval=0):
         _resume[url] = monotonic() + interval
 
 
-def check_response(url, response):
+def cooldown(url, response):
+    retry = getattr(response, "headers", {}).get("Retry-After", "")
+    delay = max(1, int(retry)) if retry.isdecimal() and len(retry) <= 8 else 60
+    with _lock:
+        _resume[url] = monotonic() + delay
+    return delay
+
+
+def check_response(url, response, *, shared=False):
     if response.status_code in (403, 429):
-        retry = response.headers.get("Retry-After", "")
-        with _lock:
-            _resume[url] = monotonic() + (int(retry) if retry.isdecimal() else 60)
+        delay = cooldown(url, response)
+        if shared:
+            _shared_window(url, delay, extend=True)
     response.raise_for_status()
 
 
 def lookup(url, params, interval=0):
     reserve(url, interval)
+    if interval:
+        _shared_window(url, interval)
     response = requests.get(url, params=params, timeout=(1, 2), headers={
         "User-Agent": AGENT, "Accept": "application/json", "Accept-Language": "en",
     })
-    check_response(url, response)
+    check_response(url, response, shared=bool(interval))
     return response.json()
 
 

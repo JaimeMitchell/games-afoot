@@ -1,0 +1,67 @@
+"""Read a geographic slice of the release catalog, without a runtime import."""
+from contextlib import closing
+import json
+import logging
+import math
+from pathlib import Path
+import sqlite3
+import zlib
+
+from flask import current_app, has_app_context
+from sqlalchemy import select, or_
+from sqlalchemy.exc import SQLAlchemyError
+from ..models.source import CatalogPlace as Place, db
+
+BUNDLE = Path(__file__).resolve().parents[1] / "data/places.sqlite3"
+LIMIT = 5000
+
+
+def _open():
+    return sqlite3.connect(BUNDLE.as_uri() + "?mode=ro&immutable=1", uri=True)
+
+
+def bundle_ready():
+    try:
+        with closing(_open()) as conn:
+            return (conn.execute("PRAGMA user_version").fetchone() == (1,)
+                    and conn.execute("SELECT 1 FROM places LIMIT 1").fetchone() == (1,))
+    except sqlite3.Error:
+        return False
+
+
+def _bundled(low, high, ranges):
+    sql = "SELECT body FROM places WHERE lat BETWEEN ? AND ?"
+    params = [low, high]
+    if ranges:
+        sql += " AND (" + " OR ".join("lon BETWEEN ? AND ?" for _ in ranges) + ")"
+        for left, right in ranges:
+            params.extend([left, right])
+    with closing(_open()) as conn:
+        return [json.loads(zlib.decompress(body)) for body, in
+                conn.execute(sql + " LIMIT ?", [*params, LIMIT])]
+
+
+def nearby(origin, radius, route, limit):
+    if not has_app_context():
+        return []
+    points = route or [origin]
+    pad = (limit if route else radius) / 110000
+    low, high = min(p[0] for p in points)-pad, max(p[0] for p in points)+pad
+    dx = pad / max(.00001, math.cos(math.radians(max(abs(low), abs(high)))))
+    offsets = [(p[1]-origin[1]+180) % 360-180 for p in points]
+    left, right = origin[1]+min(offsets)-dx, origin[1]+max(offsets)+dx
+    ranges = [] if right-left >= 360 else [(left+i, right+i) for i in (-360, 0, 360)]
+    if current_app.config["USE_BUNDLED_CATALOG"]:
+        try:
+            return _bundled(low, high, ranges)
+        except (sqlite3.Error, zlib.error, ValueError):
+            logging.getLogger(__name__).exception("Release catalog unavailable")
+    query = select(Place.data).where(Place.playable, Place.latitude.between(low, high))
+    if ranges:
+        query = query.where(or_(*(Place.longitude.between(a, b) for a, b in ranges)))
+    try:
+        with db.engine.connect() as conn:
+            return conn.scalars(query.limit(LIMIT)).all()
+    except SQLAlchemyError:
+        logging.getLogger(__name__).warning("Place catalog unavailable")
+        return []

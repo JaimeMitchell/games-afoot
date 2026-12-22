@@ -17,6 +17,7 @@ class PlaceGeneratorTests(unittest.TestCase):
         from app.services import providers
         providers._cache.clear()
         providers._resume.clear()
+        self.enterContext(patch("app.services.parks.fetch_sites", return_value=[]))
         feed = patch("app.services.heritage.fetch_sites", return_value=[])
         rounds = patch("app.services.place_generator._write_round", side_effect=lambda places, theme: places)
         self.rounds = rounds
@@ -48,7 +49,8 @@ class PlaceGeneratorTests(unittest.TestCase):
         for term in ("LGBT", "LGBTQ", "LGBTQI", "LGBTQIA+"):
             self.assertEqual(names(term, 5), ["First", "Second", "Third"])
             self.assertEqual(wiki.call_args.args[4], "LGBT")
-        self.assertEqual(names("LGBTQI", 2), ["First", "Third"])
+        with patch("app.services.place_generator.secrets.randbelow", return_value=0):
+            self.assertEqual(names("LGBTQI", 2), ["First", "Third"])
 
     @patch("app.services.place_generator.requests.get")
     def test_theme_search_uses_local_categories_for_acronym_variants(self, get):
@@ -765,7 +767,8 @@ class PlaceGeneratorTests(unittest.TestCase):
         landmarks.return_value = [
             self._real_place(f"Real {i}", 40.7335 + i * 0.001) for i in reversed(range(5))
         ]
-        result = generate_places(40.7335, -73.9795, 1, 3, "Hidden history")
+        with patch("app.services.place_generator.secrets.randbelow", return_value=0):
+            result = generate_places(40.7335, -73.9795, 1, 3, "Hidden history")
         self.assertEqual([p["name"] for p in result], ["Real 0", "Real 1", "Real 2"])
         self.assertEqual([p["name"] for p in self.round_mock.call_args.args[0]], [p["name"] for p in result])
 
@@ -776,12 +779,13 @@ class PlaceGeneratorTests(unittest.TestCase):
         self.assertTrue(_names_match("The Pyramid Club", "Pyramid Club"))
         self.assertFalse(_names_match("Chico Mendez Mural Garden", "Apartment 5"))
 
-    def test_past_tense_wikipedia_leads_are_treated_as_vanished(self):
-        from app.services.place_generator import _looks_defunct
+    def test_past_tense_is_not_a_reason_to_discard_history(self):
+        from app.services.place_generator import _relevant
 
-        self.assertTrue(_looks_defunct({"summary": "Club 57 was a nightclub in New York City."}))
-        self.assertTrue(_looks_defunct({"summary": "The garden was demolished in 1997."}))
-        self.assertFalse(_looks_defunct({"summary": "Tompkins Square Park is a public park in Manhattan."}))
+        for lead in ("This was a nightclub.", "The garden was demolished in 1997."):
+            site = {"name": "Former meeting site", "summary": lead + " Women organized protests here."}
+            self.assertTrue(_relevant(site, "women's history"))
+            self.assertTrue(_relevant(site, "protests"))
 
     def test_places_missing_from_the_map_are_dropped(self):
         from app.services.place_generator import _confirm_standing_in_osm

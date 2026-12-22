@@ -1,3 +1,6 @@
+import hashlib
+import os
+import secrets
 
 from flask import Blueprint, current_app, jsonify, request, abort, make_response
 from datetime import datetime, timezone
@@ -9,8 +12,10 @@ from sqlalchemy.exc import SQLAlchemyError
 from ..services.providers import settled, suggestions, SEARCH
 from ..services.place_generator import (
     PlaceServiceError,
+    InsufficientCoverage,
     _distance_meters,
     generate_places,
+    playable_clues,
     geocode_address,
 )
 
@@ -46,6 +51,17 @@ def lookup_address():
         return make_response(jsonify({"message": "No match found. Enter a street address or paste coordinates (latitude, longitude)."}), 404)
     return jsonify(result)
 
+@bp.after_request
+@api_bp.after_request
+def private_hunt_response(response):
+    response.headers["Cache-Control"] = "private, no-store"
+    return response
+
+
+def _cookie_name(hunt_id):
+    return f"ga_hunt_{hunt_id}"
+
+
 @bp.post("", strict_slashes=False)
 @api_bp.post("", strict_slashes=False)
 def create_hunt():
@@ -70,8 +86,12 @@ def create_hunt():
                 400,
             )
 
-        db.create_all()
+        # PostgreSQL uses release migrations. Keep schema setup out of player requests.
+        if db.engine.dialect.name == "sqlite":
+            db.create_all()
+        token = secrets.token_urlsafe(32)
         new_hunt = Hunt(
+            owner_digest=hashlib.sha256(token.encode()).hexdigest(),
             start_latitude=str(request_body["start_latitude"]),
             start_longitude=str(request_body["start_longitude"]),
             distance=str(request_body["distance"]),
@@ -90,32 +110,18 @@ def create_hunt():
 
         response = new_hunt.to_dict()
         response["progress"] = new_hunt.progress.to_dict()
-        return make_response(response, 201)
+        result = make_response(response, 201)
+        result.set_cookie(_cookie_name(new_hunt.id), token, httponly=True,
+                          secure=request.is_secure or os.getenv("VERCEL") == "1",
+                          samesite="Strict")
+        return result
     except Exception as error:
         current_app.logger.exception("Failed to create a hunt")
         try:
             db.session.rollback()
         except Exception:
             current_app.logger.exception("Failed to roll back failed hunt creation")
-        return make_response(jsonify({"error": str(error)}), 500)
-
-@bp.get("", strict_slashes=False)
-def get_hunts():
-    hunts = Hunt.query.all()
-    response = []
-
-    for hunt in hunts:
-        response.append({
-            "id": hunt.id,
-            "start_latitude": hunt.start_latitude,
-            "start_longitude": hunt.start_longitude,
-            "distance": hunt.distance,
-            "num_sites": hunt.num_sites,
-            "game_type": hunt.game_type
-        })
-
-    return jsonify(response)
-
+        return make_response(jsonify({"error": "Unable to save or retrieve hunt data. Please retry."}), 500)
 
 def _progress_payload(hunt):
     progress = hunt.progress
@@ -131,7 +137,7 @@ def _progress_payload(hunt):
         db.session.add(progress)
     return {
         "hunt": hunt.to_dict(),
-        "stops": [location.to_dict()
+        "stops": [{**location.to_dict(), "clues": playable_clues(location.clues)}
                   for location in hunt.locations],
         "progress": progress.to_dict(),
     }
@@ -140,23 +146,19 @@ def _progress_payload(hunt):
 @bp.get("/<int:hunt_id>/progress", strict_slashes=False)
 @api_bp.get("/<int:hunt_id>/progress", strict_slashes=False)
 def get_hunt_progress(hunt_id):
-    hunt = db.session.get(Hunt, hunt_id)
-    if hunt is None:
-        return make_response(jsonify({"error": "Hunt not found."}), 404)
+    hunt = validate_model(Hunt, hunt_id)
     try:
         return jsonify(_progress_payload(hunt))
     except SQLAlchemyError as error:
         db.session.rollback()
         current_app.logger.exception("Failed to read hunt progress")
-        return make_response(jsonify({"error": str(error)}), 500)
+        return make_response(jsonify({"error": "Unable to save or retrieve hunt data. Please retry."}), 500)
 
 
 @bp.patch("/<int:hunt_id>/progress", strict_slashes=False)
 @api_bp.patch("/<int:hunt_id>/progress", strict_slashes=False)
 def update_hunt_progress(hunt_id):
-    hunt = db.session.get(Hunt, hunt_id)
-    if hunt is None:
-        return make_response(jsonify({"error": "Hunt not found."}), 404)
+    hunt = validate_model(Hunt, hunt_id)
 
     body = request.get_json(silent=True)
     if not isinstance(body, dict):
@@ -260,7 +262,7 @@ def update_hunt_progress(hunt_id):
     except SQLAlchemyError as error:
         db.session.rollback()
         current_app.logger.exception("Failed to update hunt progress")
-        return make_response(jsonify({"error": str(error)}), 500)
+        return make_response(jsonify({"error": "Unable to save or retrieve hunt data. Please retry."}), 500)
 
 @bp.get("/<int:char_id>/locations", strict_slashes=False)
 def get_hunt(char_id):
@@ -282,11 +284,17 @@ def get_hunt(char_id):
             "location lat": location.latitude,
             "location long": location.longitude,
             "location description": location.description,
-            "location clues": location.clues,
+            "location clues": playable_clues(location.clues),
             "location id": location.id
         })
 
     return jsonify(response)
+
+def _generation_response(hunt, actual):
+    requested = int(hunt.num_sites)
+    return jsonify({"status": "short" if actual < requested else "ready",
+                    "requested": requested, "available": actual}), 201
+
 
 @bp.post("/<int:char_id>/generate_locations", strict_slashes=False)
 def add_locations(char_id):
@@ -294,25 +302,34 @@ def add_locations(char_id):
 
     # Check if locations have already been generated
     if hunt.locations:
-        return make_response(jsonify(f"Locations already generated for Hunt ID {hunt.id}"), 201)
+        return _generation_response(hunt, len(hunt.locations))
 
     request_body = request.get_json(silent=True) or {}
     if not isinstance(request_body, dict):
         return make_response(jsonify({"error": "A JSON object is required."}), 400)
 
+    previous = request_body.get("previous_names", [])
+    if not isinstance(previous, list) or len(previous) > 12 or not all(isinstance(n, str) for n in previous):
+        return make_response(jsonify({"error": "Invalid previous stop names."}), 400)
+
     try:
         locations = generate_locations(
             hunt,
             route_coordinates=request_body.get("route_coordinates"),
+            expanded=request_body.get("expanded") is True,
+            previous_names=previous,
         )
+    except InsufficientCoverage as error:
+        return jsonify({"error": str(error), "status": "unavailable"}), 422
     except PlaceServiceError as error:
+        current_app.logger.warning("Generation failed for hunt %s: %s", char_id, error)
         return make_response(jsonify({"error": str(error)}), 502)
     except (TypeError, ValueError) as error:
         return make_response(jsonify({"error": str(error)}), 400)
     except Exception as error:
         current_app.logger.exception("Unexpected failure generating stops for hunt %s", hunt.id)
         return make_response(
-            jsonify({"error": f"Could not generate stops for this hunt: {str(error)[:200]}"}),
+            jsonify({"error": "Could not generate stops for this hunt. Please retry."}),
             502,
         )
 
@@ -334,14 +351,14 @@ def add_locations(char_id):
         db.session.add_all(new_locations)
         db.session.commit()
 
-        return make_response(jsonify(f"Locations successfully added to Hunt ID {hunt.id}"), 201)
+        return _generation_response(hunt, len(locations))
 
     except SQLAlchemyError as e:
         db.session.rollback()
         current_app.logger.exception("Failed to save locations for hunt %s", hunt.id)
-        return make_response(jsonify({"error": f"Failed to save hunt stops: {e}"}), 500)
+        return make_response(jsonify({"error": "Failed to save hunt stops."}), 500)
 
-def generate_locations(hunt, route_coordinates=None):
+def generate_locations(hunt, route_coordinates=None, expanded=False, previous_names=()):
     latitude = float(hunt.start_latitude)
     longitude = float(hunt.start_longitude)
     distance_miles = float(hunt.distance)
@@ -359,6 +376,8 @@ def generate_locations(hunt, route_coordinates=None):
         count,
         hunt.game_type,
         route_coordinates=route_coordinates,
+        **({"expanded": True} if expanded else {}),
+        **({"previous_names": previous_names} if previous_names else {}),
     )
     if not route_coordinates:
         # Stops are played in order, so the nearest one to the player comes first.
@@ -394,7 +413,7 @@ def update_hunt(char_id):
 
     except SQLAlchemyError as e:
         db.session.rollback()
-        return make_response(jsonify(f"Failed to update hunt: {str(e)}"), 500)
+        return make_response(jsonify("Failed to update hunt."), 500)
 
 
 @bp.delete("/<int:char_id>", strict_slashes=False)
@@ -406,11 +425,13 @@ def delete_hunt(char_id):
         db.session.delete(hunt)
         db.session.commit()
 
-        return make_response(jsonify(f"Hunt ID {hunt.id} deleted successfully"), 200)
+        response = make_response(jsonify(f"Hunt ID {hunt.id} deleted successfully"), 200)
+        response.delete_cookie(_cookie_name(char_id))
+        return response
 
     except SQLAlchemyError as e:
         db.session.rollback()
-        return make_response(jsonify(f"Failed to delete hunt: {str(e)}"), 500)
+        return make_response(jsonify("Failed to delete hunt."), 500)
 
 def validate_model(cls, id):
     try:
@@ -418,8 +439,10 @@ def validate_model(cls, id):
     except ValueError:
         abort(make_response({"message": f"{cls.__name__} {id} invalid"}, 400))
 
-    model = cls.query.get(id)
-    if not model:
-        abort(make_response({"message": f"{cls.__name__} {id} not found"}, 404))
-
+    token = request.cookies.get(_cookie_name(id))
+    model = db.session.get(cls, id) if token else None
+    if not model or not model.owner_digest or not secrets.compare_digest(
+        model.owner_digest, hashlib.sha256(token.encode()).hexdigest()
+    ):
+        abort(make_response({"error": "Hunt not found."}, 404))
     return model

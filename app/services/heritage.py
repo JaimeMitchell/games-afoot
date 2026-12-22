@@ -20,8 +20,12 @@ def fetch_sites():
         headers={"User-Agent": AGENT, "Accept": "application/json"}, timeout=(2, 5),
     )
     check_response(URL, response)
+    return parse_sites(response.json())
+
+
+def parse_sites(rows):
     sites = []
-    for row in response.json():
+    for row in rows:
         try:
             classes = row["class_list"]
             if "status-publish" not in classes or "type-sites" not in classes:
@@ -32,22 +36,22 @@ def fetch_sites():
             lat, lon = float(meta["latitude"]), float(meta["longitude"])
             if not name or not covers([(lat, lon)]) or not row["link"].startswith("https://www.nyclgbtsites.org/site/"):
                 continue
-            if re.search(r"\b(residences?|apartments?|homes?|schools?|hospitals?|clinics?|private|infirmary)\b",
+            if re.search(r"\b(residences?|apartments?|homes?|private)\b",
                          name + " " + kind, re.I):
                 continue
 
             def terms(prefix):
                 return [c[len(prefix):].replace("-", " ") for c in classes if c.startswith(prefix)]
 
-            topics = terms("cultural_significance-")
+            topics = terms("cultural_significance-") + terms("lgbt_category-")
             eras = terms("era-")
             if not topics or not eras:
                 continue
             sites.append(dict(
                 name=name, latitude=lat, longitude=lon, tags={}, heritage_url=row["link"],
                 topics=topics, eras=eras, kind=kind,
-                description=f"NYC LGBT Historic Sites Project · {kind} · {', '.join(eras)} · {', '.join(topics)}. "
-                            "Historic site. View from the public sidewalk. The original venue may have changed.",
+                site_location=html.unescape(meta.get("site_location") or "").strip(),
+                description=f"{kind} · {', '.join(eras)} · {', '.join(topics)}.",
             ))
         except (AttributeError, KeyError, ValueError, TypeError):
             continue
@@ -55,13 +59,19 @@ def fetch_sites():
 
 
 def overview(url):
-    """Read only the selected site's introductory paragraphs for the clue writer."""
+    """Read the introduction and history from one response, excluding gallery captions."""
     if not url.startswith("https://www.nyclgbtsites.org/site/"):
         return ""
     reserve(URL)
     response = requests.get(url, headers={"User-Agent": AGENT, "Accept": "text/html"},
                             allow_redirects=False, timeout=(1, 2))
     check_response(URL, response)
-    section = response.text.partition('overview-wrapper"')[2].partition("<div")[0]
-    paragraphs = re.findall(r"<p\b[^>]*>(.*?)</p>", section, re.I | re.S)
-    return html.unescape(re.sub(r"<[^>]+>", "", " ".join(paragraphs)))[:1200]
+    paragraphs = []
+    for block in ("overview-wrapper", "history-wrapper"):
+        section = response.text.partition(block + '"')[2].partition("<div")[0]
+        for paragraph in re.findall(r"<p\b[^>]*>(.*?)</p>", section, re.I | re.S):
+            text = html.unescape(re.sub(r"<[^>]+>", "", paragraph))
+            text = " ".join(text.split())
+            if not re.search(r"^(?:note:|entry by |see .+ for more information)|compiled a list of", text, re.I):
+                paragraphs.append(text)
+    return " ".join(dict.fromkeys(paragraphs))[:4800]

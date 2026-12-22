@@ -1,0 +1,8 @@
+catalog.local/
+venv/
+reports/
+.playwright-mcp/
+**/__pycache__/
+*.pyc
+.env
+.env.*

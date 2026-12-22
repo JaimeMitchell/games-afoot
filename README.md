@@ -44,7 +44,6 @@ paths for local development.
 | `POST` | `/hunts` | Create a hunt. JSON: `start_latitude`, `start_longitude`, `distance` (miles), `num_sites`, and `game_type`. Returns the hunt record with its ID. |
 | `POST` | `/hunts/{id}/generate_locations` | Find real OSM places, add Wikipedia summaries/clues when available, and persist the stops. Optionally accepts `route_coordinates` as `[latitude, longitude]` pairs for Destination Mode. Existing stops are reused. |
 | `GET` | `/hunts/{id}/locations` | Return the saved hunt stops and clues. |
-| `GET` | `/hunts` | List hunts. |
 | `PUT` | `/hunts/{id}` | Update hunt setup fields. |
 | `DELETE` | `/hunts/{id}` | Delete a hunt. |
 
@@ -63,9 +62,37 @@ extends to 75 feet.
 
 ## Deployment configuration
 
-Add `DATABASE_URL` in the Vercel project settings. It must point to a PostgreSQL
-database; use the pooled Neon URL for serverless requests. Set `GROQ_API_KEY` on the server. No OpenAI key is needed. `VITE_API_URL` is optional and
-should normally be left unset for same-origin deployment.
+1. Ship the application, migrations, scripts, `app/data/places.sqlite3` and
+   `app/data/places.json` together. Run `npm ci` and `npm run build` at the
+   repository root. The build checks the catalog checksum and historical
+   profiles. Vercel includes the read-only catalog with the API.
+2. Use a separate Neon branch for preview. The Vercel production build uses
+   DATABASE_URL to upgrade an existing hunt and location schema transactionally.
+   It adds missing runtime tables and the ownership column and fails on error.
+   It leaves Alembic stamps unchanged. For fresh databases, preview environments
+   and full migration tracking, run
+   `python -m flask --app app:create_app db upgrade` with the target branch's
+   direct DATABASE_URL. For an existing unversioned database, first compare
+   hunt and location against migration c3d8d86c58dd, including the clues array
+   and foreign key. Only if they match and Alembic has no current revision,
+   run `python -m flask --app app:create_app db stamp c3d8d86c58dd` before
+   upgrading. Never stamp a new database. Back up before migration.
+3. Set the corresponding pooled Neon URL as `DATABASE_URL` for the Vercel
+   runtime. Leave `VITE_API_URL` and `CATALOG_ONLY` unset. Groq enrichment uses
+   the optional server-side `GROQ_API_KEY`. Keep secrets out of Vite.
+4. Check `/api/health` for HTTP 200 and both flags true. On preview, create a
+   hunt, reload after unlocking a clue and use End Hunt. Confirm the saved
+   game disappears. Check live geocoding, pedestrian routing and source
+   availability before promotion. Health checks only cover catalog and schema.
+
+Hunt access requires the same browser's HttpOnly session cookie. Refresh keeps
+it. Clearing cookies or ending the browser session can prevent recovery.
+Pre-upgrade hunts have no ownership credentials and cannot be resumed after
+cutover. Schedule the cutover between games. Older rows stay in the database.
+
+To refresh bundled data, rebuild the snapshot below and run
+`python -m scripts.package_catalog catalog.local/places.jsonl.gz`. Keep both
+generated files in the release. Loading catalog rows into Neon is optional.
 
 ## Search and generation
 
@@ -74,13 +101,16 @@ after a typing pause and falls back to geotagged Wikipedia titles. Public
 Nominatim is for submitted addresses only. No new keys are required.
 Leaflet tiles and walking directions still load from their respective services.
 
-Provider limits apply per warm Python process. Photon requests are spaced
+PostgreSQL coordinates Photon and Nominatim reservations across workers. Photon requests are spaced
 at least 300 ms apart and Nominatim requests at least one second apart.
 Busy providers are skipped. Blocked or throttled lookups respect numeric
-Retry-After values or pause for 60 seconds. Multiple replicas need a shared
-limiter or a dedicated geocoder to enforce an app-wide quota.
+Retry-After values or pause for 60 seconds. Other providers use per-process cooldowns.
 
-Each new hunt queries live sources with the selected area and theme.
+Each hunt searches the indexed public catalog first. If enough stops pass
+the route and clue checks, the server skips live discovery and Groq.
+Sparse searches can supplement the catalog with live sources. The game
+offers a shorter hunt when only some stops qualify. A search with no usable
+stops returns a 422 response with a message for the player.
 Simultaneous identical source requests share work. Completed search results
 for hunts and generated clues are never cached across rounds. The address
 autocomplete cache is separate and expires after three minutes.
@@ -90,11 +120,98 @@ supplies regional records and selected site overviews. Historical addresses
 can mark former venues. Selected map records can also be enriched using
 their Wikidata and Wikipedia links.
 
-The server waits up to eight seconds for places, three more if all sources
-are empty, four for extra context and two ten-second clue attempts.
-The Vercel function limit in `vercel.json` is 60 seconds. Groq receives the
-theme and selected public place details. Missing or invalid clue sets are
-retried once. Without a usable writer response, a stop needs three distinct
-sentences from a live article or map description. Only stops with all three
-clues enter the round. If none qualify, the player can retry with the same
-settings. A shorter round shows the actual stop count.
+Hidden History can also query [NYC Parks historical signs](https://data.cityofnewyork.us/Recreation/Directory-Historical-Signs/xdkk-pvdv)
+and [Manhattan park boundaries](https://data.cityofnewyork.us/Recreation/Parks-Properties/enfh-gkve).
+The server caches these public exports for one hour and matches signs to
+small parks by property ID and name. Markers represent boundary points.
+The catalog is imported separately. Routes and puzzles are generated at play time.
+
+Each new hunt draws a random bonus under 25 points per catalog place or 15 points per combined candidate
+before selection. The tab keeps the last set of public place names in memory
+to favor different stops on the next search. Clue writing varies its focus and source-only clues draw
+from validated sentence combinations. Destination searches rotate through
+available walking alternatives. Sparse sources and single-path routes can
+cause repeats. Refresh restores the active hunt, including its final score.
+End Hunt or New Hunt deletes the hunt, stops, clues and progress.
+
+## Route planning and verification
+
+The generator scores eligible records using theme relevance (35%), cultural
+and historical significance (25%), source detail (20%), walking convenience
+(15%) and variety across the selected stops (5%). Nearby records need a
+matching identity within 75 m to merge. Stops are more than 22.86 m apart
+and no stop has more than one neighbor within 40 m.
+
+A six-stop request considers up to 30 local candidates and up to 18 in the combined pass. Destination routes
+start with a 400 m corridor and require forward progress. A player can
+explicitly expand the distance by one mile, up to eight miles. This widens
+the corridor by 100 m per selected mile, capped at 400 m extra. For loops
+the selected distance is the search radius. Neither setting guarantees an
+exact door-to-door walking distance.
+
+Generation budgets 36 seconds for provider work within the 60-second
+Vercel function. Discovery waits up to eight seconds (14 for NYC Parks) without an immediate repeat when results are empty. Extra context has a 2.5-second budget. Groq receives
+only the theme and selected public place details. Only failed stops go
+to the alternate model. Rate limits trigger a per-process cooldown.
+If both models fail, the server can use complete sentences from the
+current stop's source records. The same factual and puzzle checks apply.
+Source sentences may recur when the provider returns the same facts.
+Incomplete sets are replaced from the reserve pool while time remains.
+Nearby records merge only on matching normalized names, supplied aliases
+or a shared Wikidata ID.
+A short response includes `status`, `requested` and `available`. Players can
+accept, expand or search again. Ending a hunt still deletes its data.
+
+Run `flask --app app:create_app db upgrade` against the direct PostgreSQL URL
+before deployment. The `source_cache` table holds public descriptions and
+overviews for 24 hours. Expired records are ignored and pruned on writes.
+The cache stores neither player routes nor generated clues. No new key is
+needed. If the cache is unavailable, generation continues with live sources.
+
+Run `python -m unittest discover -s tests`, `node --test tests/*.test.mjs`
+and `npm run build`. With Vite running, run `node tests/shortHunt.browser.mjs`
+to exercise all three choices. Set `CHROME_PATH` for a custom Chromium
+executable and `TEST_URL` for a non-default local Vite URL.
+
+
+## Reloading the public place catalog locally
+
+Use the project virtual environment and set DATABASE_URL to the local PostgreSQL
+instance. The following commands restore the snapshot created on this computer.
+
+```sh
+python -m flask --app app:create_app db upgrade
+python -m scripts.import_catalog catalog.local/places.jsonl.gz --load-local
+```
+
+Import replaces the represented sources in one transaction. It leaves player
+tables alone. The database uses latitude and longitude indexes followed by
+distance and route checks. Set CATALOG_ONLY=1 on the API server to test
+generation without live discovery or AI. Browser map tiles, address search and
+pedestrian routing still use external services.
+
+To rebuild the snapshot from the original Downloads files and staged exports,
+run the following before loading. The catalog.local directory is gitignored.
+Back it up separately to keep these files when moving the project.
+
+```sh
+python -m scripts.import_catalog catalog.local/places.jsonl.gz --downloads "$HOME/Downloads" --exports catalog.local/exports --wiki catalog.local/wiki
+```
+
+The importer reads the supplied GreenThumb garden polygons and inspection CSV,
+historic district polygons, UNESCO components and named HOTOSM records.
+Duplicate formats, metadata and data dictionaries supply no additional stops.
+Both supplied KMZ files reference the same National Register service.
+Districts enrich NYC landmarks. Context-only entries, including the outlying
+islands, stay out of gameplay. A catalog candidate still needs three valid
+clues. A coordinate does not establish public access or current opening hours.
+Review access, accuracy and redistribution rights before publishing.
+
+Staged exports include National Register point pages (nps/*.json ordered by
+OBJECTID with 2,000 rows per full page), NYC individual landmark sites
+(buis-pvji GeoJSON as lpc.json), NYC Parks properties (parks.json) and
+historical signs (signs.json), and the NYC LGBT Historic Sites Project index
+(lgbt.json). The wiki directory contains geotagged English Wikipedia
+introductions from sampled cities. The optional wiki-review.json file maps
+excluded page titles to reasons for review. Source files hold public place
+data only. They contain no player routes or saved games.

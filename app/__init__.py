@@ -5,7 +5,7 @@ from .routes.game_routes import api_bp, bp, geocode_bp
 from .db import db, migrate
 from .models import location
 from .models import hunt
-from .models import progress
+from .models import progress, source
 
 
 def create_app(test_config=None):
@@ -27,6 +27,11 @@ def create_app(test_config=None):
         app.config.update(test_config)
     CORS(app)
 
+    app.config.setdefault("USE_BUNDLED_CATALOG", True)
+    if database_url and database_url.startswith("postgresql+psycopg2://") and not test_config:
+        app.config["SQLALCHEMY_ENGINE_OPTIONS"].update(
+            pool_size=3, max_overflow=2, pool_timeout=4, connect_args={"connect_timeout": 5}
+        )
     db.init_app(app)
     migrate.init_app(app, db)
 
