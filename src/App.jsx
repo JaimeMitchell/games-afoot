@@ -274,7 +274,7 @@ function footprintsAlong(path, metersPerPixel, bounds, completed, step, prints) 
     }
 }
 
-function FootprintTrail({ routeCoordinates, locations, visited }) {
+function FootprintTrail({ routeCoordinates, locations, visited, player, destination }) {
     const map = useMap();
     const [step, setStep] = useState(() => mobileIcons.matches ? MOBILE_STEP : DESKTOP_STEP);
     useEffect(() => {
@@ -291,66 +291,28 @@ function FootprintTrail({ routeCoordinates, locations, visited }) {
     });
 
     const segmentPrints = useMemo(() => {
-        if (!routeCoordinates || routeCoordinates.length < 2) return [];
         const center = view.bounds.getCenter();
         const metersPerPixel = 156543.03392 * Math.cos(center.lat * Math.PI / 180) / 2 ** view.zoom;
 
-        const stopPoints = [routeCoordinates[0]];
-        locations.forEach((loc, idx) => {
-            const pt = visited.includes(idx) ? [loc.latitude, loc.longitude] : offsetSearchZone(locations, idx, routeCoordinates);
-            stopPoints.push(pt);
-        });
-        stopPoints.push(routeCoordinates[routeCoordinates.length - 1]);
-
-        let currentIndex = 0;
-        const segments = [];
-
-        for (let i = 0; i < stopPoints.length - 1; i++) {
-            const startPt = stopPoints[i];
-            const endPt = stopPoints[i + 1];
-
-            let bestStartIdx = currentIndex;
-            let bestStartDist = Number.POSITIVE_INFINITY;
-            for (let k = currentIndex; k < routeCoordinates.length; k++) {
-                const d = distanceBetween(routeCoordinates[k], startPt);
-                if (d < bestStartDist) {
-                    bestStartDist = d;
-                    bestStartIdx = k;
-                }
-                if (k > currentIndex + 50 && d > bestStartDist * 2) break;
-            }
-
-            let bestEndIdx = bestStartIdx + 1;
-            let bestEndDist = Number.POSITIVE_INFINITY;
-            for (let k = bestStartIdx; k < routeCoordinates.length; k++) {
-                const d = distanceBetween(routeCoordinates[k], endPt);
-                if (d < bestEndDist) {
-                    bestEndDist = d;
-                    bestEndIdx = k;
-                }
-            }
-
-            if (bestEndIdx <= bestStartIdx) {
-                bestEndIdx = Math.min(routeCoordinates.length - 1, bestStartIdx + 1);
-            }
-
-            const subPath = routeCoordinates.slice(bestStartIdx, bestEndIdx + 1);
-            currentIndex = bestEndIdx;
-
-            if (subPath.length >= 2) {
-                segments.push({ subPath, completed: i < visited.length || visited.includes(i) });
-            }
-        }
-
-        if (!segments.length) segments.push({ subPath: routeCoordinates, completed: false });
-
-        // Count offscreen steps too, so alternating feet stay consistent across stops and pans.
         const prints = [];
-        for (const { subPath, completed } of segments) {
-            footprintsAlong(subPath, metersPerPixel, view.bounds, completed, step, prints);
+        if (!locations.length) {
+            // Keep the street route preview until the hunt has markers.
+            if (routeCoordinates?.length) {
+                footprintsAlong(routeCoordinates, metersPerPixel, view.bounds, false, step, prints);
+            }
+        } else if (player) {
+            // Follow the visible pins without revealing hidden stop coordinates.
+            const path = [player];
+            locations.forEach((_, index) => {
+                if (!visited.includes(index)) {
+                    path.push(offsetSearchZone(locations, index, routeCoordinates));
+                }
+            });
+            if (destination) path.push(destination);
+            footprintsAlong(path, metersPerPixel, view.bounds, false, step, prints);
         }
         return prints.filter(Boolean);
-    }, [routeCoordinates, locations, visited, view, step]);
+    }, [routeCoordinates, locations, visited, player, destination, view, step]);
 
     return segmentPrints.map(({ position, bearing, isLeft, completed }, index) => (
         <Marker
@@ -1377,8 +1339,10 @@ function App() {
                         />
                         <MapLocate position={playerPosition} tick={locateTick} />
                         <MapRouteBounds routeCoordinates={routeCoordinates} />
-                        {routeCoordinates && (
+                        {(routeCoordinates || locations.length > 0) && (
                             <FootprintTrail
+                                player={playerPosition || startPosition}
+                                destination={destinationPosition || startPosition}
                                 routeCoordinates={routeCoordinates}
                                 locations={locations}
                                 visited={visited}
