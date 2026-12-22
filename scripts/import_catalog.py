@@ -78,7 +78,15 @@ def record(source, ref, name, x, y, kind, summary, playable=True, **extra):
                                             summary=summary, **extra)
 
 
-def national(folder):
+CIVIC = re.compile(r"\b(?:courthouse|city hall|town hall|railroad depot|railway depot|"
+                   r"opera house|synagogue|fire station|monument|bandstand|amphitheater|"
+                   r"lighthouse|court house|public market|state capitol|municipal building)\b", re.I)
+
+
+def national(folder, metadata=None):
+    if metadata is None:
+        from scripts.register_metadata import listed
+        metadata = listed(folder.parent/"national.xlsx")
     files = sorted(folder.glob("*.json"), key=lambda p: int(p.stem))
     for i, path in enumerate(files):
         rows = read(path)
@@ -91,8 +99,13 @@ def national(folder):
                 continue
             city, state = text(p["City"]), text(p["State"]).title()
             kind, date = text(p["ResType"]), text(p["CertDate"])
-            match = PUBLIC.search(name)
-            eligible = bool(match and address and city and kind != "district" and not EXCLUDE.search(name))
+            entry = metadata.get(p["NRIS_Refnum"], {})
+            if entry and (entry.get("Restricted Address") != "0" or entry.get("Status") != "Listed"):
+                continue
+            if entry.get("State", "").casefold() != state.casefold():
+                entry = {}
+            match = CIVIC.search(name) or PUBLIC.search(name)
+            eligible = bool(match and address and city and kind.lower() != "district" and not EXCLUDE.search(re.sub(r"opera house|court house", "", name, flags=re.I)))
             facts = [f"The National Register records this historic {kind} in {city}, {state}."]
             if date[:4].isdigit():
                 facts.append(f"The listing for this {kind} dates to {date[:4]}.")
@@ -102,8 +115,16 @@ def national(folder):
                 facts.append(f"The historic name in {city} includes “{match[0]}”.")
             if date[:4].isdigit() and date[5:7].isdigit() and 1 <= int(date[5:7]) <= 12:
                 facts[1] = f"The listing for this {kind} dates to {calendar.month_name[int(date[5:7])]} {date[:4]}."
+            areas = [part.strip().lower() for part in entry.get("Area of Significance", "").split(";")]
+            areas = [a for a in areas if a and a not in ("other", "unknown", "not applicable")]
+            topics = ["Black history" if a in ("black", "ethnic heritage-black") else a for a in areas]
+            extra = {}
+            if eligible and topics and re.fullmatch(r"\d{4}-\d{2}-.*", date) and 1 <= int(date[5:7]) <= 12:
+                extra = dict(topics=topics, site_location=address, register=dict(
+                    city=city, state=state, feature=match[0].lower(),
+                    listed=f"{calendar.month_name[int(date[5:7])]} {date[:4]}"))
             yield record("nrhp", p["OBJECTID"], name, pt["x"], pt["y"], kind, " ".join(facts),
-                         eligible, tags={"historic": kind}, url=p["NARA_URL"], reference=p["NRIS_Refnum"])
+                         eligible, tags={"historic": kind}, url=p["NARA_URL"], reference=p["NRIS_Refnum"], **extra)
 
 
 def world(features):
@@ -151,7 +172,38 @@ def wiki_records(folder, excluded):
             yield "wikipedia", name, True, site
 
 
+def gardens(downloads):
+    with (downloads/"GreenThumb_Site_Visits_20261221.csv").open(encoding="utf-8-sig") as stream:
+        visits = {r["ParksID"]: r for r in csv.DictReader(stream)}
+    for item in read(downloads/"GreenThumb_Garden_Info_20261221.geojson")["features"]:
+        p = item["properties"]
+        if p["status"] != "Active":
+            continue
+        visit = visits.get(p["parksid"], {})
+        facts = [f"GreenThumb lists this community garden in {BORO.get(p.get('borough'), 'New York City')}.",
+                 f"The city tracks this garden under the identifier {p['parksid']}.",
+                 f"The garden sits in postal zone {p['zipcode']}." if p.get("zipcode") else ""]
+        for key, feature in dict(Food="food crops", NonFoodPlants="non-food plants",
+                                 OpenLawnOrCommunalArea="an open lawn or communal area",
+                                 PavedArea="a paved area", StructureForSeasonExtension="a structure for extending the growing season",
+                                 Murals="murals", SolarPanels="solar panels", RainHarvesting="rainwater harvesting",
+                                 FruitTrees="fruit trees", Pond="a pond", CompostSystem="a compost system",
+                                 Greenhouse="a greenhouse", TreesInGarden="trees", FarmersMarket="a farmers market",
+                                 Chickens="chickens", FishInPond="fish in the pond", Turtles="turtles",
+                                 Aquaponics="aquaponics", CSApickup="a CSA pickup point").items():
+            if visit.get(key) == "true":
+                facts.append(f"A garden inspection here recorded {feature}.")
+        yield record("greenthumb", p["parksid"], p["gardenname"], *boundary(item["geometry"]),
+                     "Community garden", " ".join(facts), bool(p["address"]), tags={"leisure":"garden"})
+
+
+def venues():
+    for site in read(Path(__file__).with_name("venues.json")):
+        yield "venue", site["url"], True, site
+
+
 def build(downloads, exports, wiki):
+    yield from venues()
     if wiki:
         review = exports/"wiki-review.json"
         yield from wiki_records(wiki, read(review) if review.exists() else {})
@@ -187,25 +239,7 @@ def build(downloads, exports, wiki):
                      " ".join(facts), bool(method != "context" and address and not EXCLUDE.search(name)),
                      point_source=method, url=p.get("url_report"),
                      tags={"historic":"landmark"}, district=district)
-    with (downloads/"GreenThumb_Site_Visits_20261221.csv").open(encoding="utf-8-sig") as stream:
-        visits = {r["ParksID"]: r for r in csv.DictReader(stream)}
-    for item in read(downloads/"GreenThumb_Garden_Info_20261221.geojson")["features"]:
-        p = item["properties"]
-        if p["status"] != "Active":
-            continue
-        visit = visits.get(p["parksid"], {})
-        facts = [f"GreenThumb lists this community garden in {BORO.get(p.get('borough'), 'New York City')}.",
-                 f"The city tracks this garden under the identifier {p['parksid']}.",
-                 f"The garden sits in postal zone {p['zipcode']}." if p.get("zipcode") else ""]
-        for key, feature in dict(Murals="murals", SolarPanels="solar panels", RainHarvesting="rainwater harvesting",
-                                 FruitTrees="fruit trees", Pond="a pond", CompostSystem="a compost system",
-                                 Greenhouse="a greenhouse", TreesInGarden="trees", FarmersMarket="a farmers market",
-                                 Chickens="chickens", FishInPond="fish in the pond", Turtles="turtles",
-                                 Aquaponics="aquaponics", CSApickup="a CSA pickup point").items():
-            if visit.get(key) == "true":
-                facts.append(f"A garden inspection here recorded {feature}.")
-        yield record("greenthumb", p["parksid"], p["gardenname"], *boundary(item["geometry"]),
-                     "Community garden", " ".join(facts), bool(p["address"]), tags={"leisure":"garden"})
+    yield from gardens(downloads)
     profiles = exports/"stories.json"
     stories = read(profiles) if profiles.exists() else {}
     for site in heritage.parse_sites(read(exports/"lgbt.json")):
@@ -218,6 +252,7 @@ def build(downloads, exports, wiki):
 
 
 def snapshot(rows, path):
+    accounts = read(Path(__file__).with_name("accounts.json"))
     seen, counts = set(), Counter()
     tmp = path.with_suffix(".tmp")
     with gzip.open(tmp, "wt") as output:
@@ -230,6 +265,8 @@ def snapshot(rows, path):
             if uid in seen or not data["name"] or not (-180 <= x <= 180 and -90 <= y <= 90) or x == y == 0:
                 continue
             seen.add(uid)
+            if uid in accounts:
+                data["accounts"] = accounts[uid]
             counts[source, playable] += 1
             data.update(latitude=y, longitude=x, source=source)
             output.write(json.dumps(dict(id=uid, source=source, latitude=y, longitude=x,

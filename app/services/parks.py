@@ -38,7 +38,7 @@ def build(properties, signs):
         if park["retired"] is not False or float(park["acres"]) > 8:
             continue
         polygons = park["multipolygon"]["coordinates"]
-        if len(polygons) != 1:
+        if not polygons:
             continue
         name = park["name311"]
         # A property may have separate signs about individual artworks.
@@ -54,7 +54,9 @@ def build(properties, signs):
         if not re.search(r"\b[12]\d{3}\b", story):
             continue
         # Use a real boundary point near the middle of the property.
-        ring = polygons[0][0][:-1]
+        ring = [point for polygon in polygons for point in polygon[0][:-1]]
+        if not ring:
+            continue
         x, y = [sum(axis)/len(axis) for axis in zip(*ring)]
         lon, lat = min(ring, key=lambda p: (.76*(p[0]-x))**2 + (p[1]-y)**2)
         yield dict(name=name, latitude=round(lat, 6), longitude=round(lon, 6),

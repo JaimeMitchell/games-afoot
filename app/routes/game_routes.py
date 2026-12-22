@@ -309,7 +309,7 @@ def add_locations(char_id):
         return make_response(jsonify({"error": "A JSON object is required."}), 400)
 
     previous = request_body.get("previous_names", [])
-    if not isinstance(previous, list) or len(previous) > 12 or not all(isinstance(n, str) for n in previous):
+    if not isinstance(previous, list) or len(previous) > 60 or not all(isinstance(n, str) for n in previous):
         return make_response(jsonify({"error": "Invalid previous stop names."}), 400)
 
     try:
@@ -320,6 +320,10 @@ def add_locations(char_id):
             previous_names=previous,
         )
     except InsufficientCoverage as error:
+        current_app.logger.warning(
+            "generate_locations 422 hunt_id=%s theme=%r count=%s reason=%s",
+            char_id, hunt.game_type, hunt.num_sites, error,
+        )
         return jsonify({"error": str(error), "status": "unavailable"}), 422
     except PlaceServiceError as error:
         current_app.logger.warning("Generation failed for hunt %s: %s", char_id, error)

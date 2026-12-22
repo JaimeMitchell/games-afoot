@@ -7,7 +7,7 @@ import unicodedata
 FORMS = {
     "women": "women woman female females feminism feminist feminists suffragist suffragists suffragette suffragettes",
     "men": "men man male males",
-    "lgbt": "lgbt lgbtq lgbtqi lgbtqia queer gay lesbian bisexual transgender intersex",
+    "lgbt": "lgbt lgbtq lgbtqi lgbtqia queer gay gays lesbian lesbians bisexual bisexuals transgender intersex homophile",
     "lesbian": "lesbian lesbians dyke",
     "gay": "gay gays",
     "transgender": "transgender",
@@ -92,7 +92,9 @@ def evidence(place, theme):
             r"black (?:history|people|women|men|community|communities|residents|families|"
             r"artists?|culture|leaders?|activists?|americans?|civil rights|freedom|feminists?|"
             r"panthers?|lives matter|heritage|church|soldiers?|musicians?|writers?))\b", subject, re.I)))
-    descriptive = set(tokens(" ".join(details)))
+    # A historical performance label does not identify a performer as a woman.
+    detail = re.sub(r"\bfemale impersonators?\b", "", " ".join(details), flags=re.I)
+    descriptive = set(tokens(detail))
     named = set(tokens(title))
     strengths = []
     for group in subjects:

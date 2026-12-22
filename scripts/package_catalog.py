@@ -11,7 +11,7 @@ import zlib
 
 OUTPUT = Path(__file__).resolve().parents[1] / "app/data/places.sqlite3"
 FIELDS = set("name latitude longitude summary description overview source tags kind url heritage_url "
-             "site_location topics eras district point_source reference parent".split())
+             "site_location topics eras district point_source reference parent accounts register".split())
 
 
 def package(snapshot, dest=OUTPUT):

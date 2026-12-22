@@ -88,3 +88,33 @@ class StoryTests(unittest.TestCase):
         self.assertFalse(game._distinct_facts([
             "In 1974, volunteers opened a free neighborhood clinic here.",
             "Volunteers opened a free neighborhood clinic in this building in 1974."]))
+
+
+class RouteCoverageTests(unittest.TestCase):
+    @patch.dict(os.environ, {"CATALOG_ONLY": "1"})
+    def test_union_square_walk_from_release_catalog(self):
+        app = create_app({"TESTING": True, "USE_BUNDLED_CATALOG": True,
+                          "SQLALCHEMY_DATABASE_URI": "sqlite://"})
+        route = [[40.731, -73.9765], [40.730, -73.980], [40.7346, -73.9897], [40.7359, -73.9903]]
+        with app.app_context():
+            for theme in ("LGBTQI History", "Women's History", "Green spaces",
+                          "Architecture & design", "Hidden History"):
+                with self.subTest(theme=theme):
+                    stops = game.generate_places(*route[0], 1, 6, theme, route_coordinates=route)
+                    self.assertEqual(len({s["name"] for s in stops}), 6)
+                    for stop in stops:
+                        self.assertEqual(len(set(stop["clues"])), 3)
+                        if theme in ("LGBTQI History", "Women's History"):
+                            self.assertTrue(game.themes.evidence(
+                                {"name": "", "summary": stop["clues"][0]}, theme), stop)
+
+    def test_unrelated_opening_is_replaced_by_the_subject(self):
+        hints = ["An Episcopal parish hosted an Alcoholics Anonymous meeting here.",
+                 "Gay activists organized a community health campaign here in 1982.",
+                 "Volunteers distributed leaflets to residents along the avenue."]
+        place = dict(name="Sample Parish", summary=" ".join(hints))
+        clues = game._themed_clues(place, hints, set(), "LGBTQI history")
+        self.assertEqual(clues[0], hints[1])
+        place["tags"] = {"lgbtq": "primary"}
+        place["summary"] = hints[0] + " " + hints[2] + " Local residents restored the church in 1983."
+        self.assertFalse(game._source_clues(place, "LGBTQI history", set()))

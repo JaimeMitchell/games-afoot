@@ -78,16 +78,15 @@ def score(p, theme, facts, limit, radius):
 
 def choose(pool, count, route, distance, ready=()):
     """Bound the search while preserving alternative forward paths and validated stops."""
-    order = sorted(pool, key=lambda p: p["route_progress"] if route else p["distance"])
+    order = sorted(pool, key=lambda p: (p["route_progress"], -distance(point(p), route[-1])) if route else p["distance"])
     remaining = [distance(point(p), route[-1]) for p in order] if route else []
     gaps = [[distance(point(p), point(q)) for q in order] for p in order]
-    states = {0: [(0, 0, (), frozenset())]}
+    states = {0: [(0, 0, 0, (), frozenset())]}
     for i, p in enumerate(order):
         for size in range(min(i, count-1), -1, -1):
             bucket = states.setdefault(size+1, [])
-            for saved, score_sum, seq, kinds in states.get(size, []):
-                if route and seq and (remaining[seq[-1]] <= remaining[i] or
-                                     order[seq[-1]]["route_progress"] >= p["route_progress"]):
+            for freshness, saved, score_sum, seq, kinds in states.get(size, []):
+                if route and seq and remaining[seq[-1]] <= remaining[i]:
                     continue
                 if any(gaps[i][j] <= 22.86 or order[j]["name"] == p["name"] for j in seq):
                     continue
@@ -95,9 +94,9 @@ def choose(pool, count, route, distance, ready=()):
                 if len(near) > 1 or any(gaps[j][k] <= 40 for j in near for k in seq if j != k):
                     continue
                 bonus = 5 if p["_kind"] not in kinds else 0
-                bucket.append((saved + int(stop_key(p) in ready), score_sum + p["_score"] + bonus,
+                bucket.append((freshness - int(p.get("_repeat", False)), saved + int(stop_key(p) in ready), score_sum + p["_score"] + bonus,
                                seq + (i,), kinds | {p["_kind"]}))
-            bucket.sort(key=lambda state: state[:2], reverse=True)
+            bucket.sort(key=lambda state: state[:3], reverse=True)
             del bucket[80:]
     best = next(states[n][0] for n in range(count, -1, -1) if states.get(n))
-    return [order[i] for i in best[2]]
+    return [order[i] for i in best[3]]

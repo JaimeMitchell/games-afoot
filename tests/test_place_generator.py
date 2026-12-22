@@ -91,6 +91,8 @@ class PlaceGeneratorTests(unittest.TestCase):
     def test_short_and_long_destination_hunts_restore_ordered_stops(self, landmarks, _wiki):
         from app import create_app
 
+        # Exercise the mocked live provider independently of bundled coverage.
+        self.enterContext(patch("app.services.catalog.nearby", return_value=[]))
         app = create_app({"SQLALCHEMY_DATABASE_URI": "sqlite:///:memory:", "TESTING": True})
         client = app.test_client()
         for end in (40.76, 41.75, 42.0):
@@ -122,7 +124,27 @@ class PlaceGeneratorTests(unittest.TestCase):
                              (39.9997, -74), (40.002, -74), (40, -74)]
         ]
         self.assertEqual(_forward_stops(places, route), [places[4], places[1]])
-        self.assertEqual(_forward_stops(places, route[::-1]), [places[1], places[4]])
+        self.assertEqual(_forward_stops(places, route[::-1]), [places[1], places[4], places[5]])
+
+    def test_destination_is_eligible_but_start_is_not(self):
+        from app.services.place_generator import _forward_stops
+
+        route = [(40, -74), (40.01, -74)]
+        start, finish = [dict(latitude=x, longitude=y) for x, y in route]
+        self.assertEqual(_forward_stops([start, finish], route), [finish])
+
+    def test_fresh_stop_wins_over_prepared_repeat_unless_both_needed(self):
+        from app.services import selection
+        from app.services.place_generator import _distance_meters
+
+        repeat = dict(name="Tower", latitude=40, longitude=-74, distance=100,
+                      _kind="tower", _score=300, _repeat=True)
+        fresh = dict(repeat, name="Hall", latitude=40.001, distance=200,
+                     _score=1, _repeat=False)
+        pool = [repeat, fresh]
+        prepared = {selection.stop_key(repeat)}
+        self.assertEqual(selection.choose(pool, 1, None, _distance_meters, prepared), [fresh])
+        self.assertEqual(selection.choose(pool, 2, None, _distance_meters, prepared), pool)
 
     def test_route_progress_alone_cannot_send_players_away_from_the_finish(self):
         from app.services.place_generator import _forward_stops
@@ -839,3 +861,37 @@ class PlaceGeneratorTests(unittest.TestCase):
 
 if __name__ == "__main__":
     unittest.main()
+
+
+class ShortRecordTests(unittest.TestCase):
+    @patch.dict("os.environ", {"GROQ_API_KEY": "", "CATALOG_ONLY": "0"})
+    @patch("app.services.place_generator.catalog.nearby", return_value=[])
+    @patch("app.services.place_generator.find_wikipedia_places", return_value=[])
+    @patch("app.services.place_generator.find_landmarks")
+    def test_generate_short_record_without_groq(self, landmarks, wiki, catalog):
+        from app import create_app
+
+        app = create_app({"TESTING": True, "SQLALCHEMY_DATABASE_URI": "sqlite://"})
+        client = app.test_client()
+        hunt = client.post("/hunts", json=dict(start_latitude=10, start_longitude=20,
+                           distance=1, num_sites=4, game_type="Architecture & design")).get_json()
+        path = f"/hunts/{hunt['id']}"
+        site = dict(name="Oak Hall", latitude=10.003, longitude=20,
+                    wikidata_description="historic municipal building",
+                    tags={"building": "civic"})
+        landmarks.return_value = [site]
+        with self.assertLogs(app.logger, level="WARNING") as logs:
+            failure = client.post(path + "/generate_locations")
+        self.assertEqual(failure.status_code, 422)
+        self.assertIn(f"hunt_id={hunt['id']} theme='Architecture & design' count=4 "
+                      f"reason={failure.get_json()['error']}", "\n".join(logs.output))
+        site.update(overview="Oak Hall hosted the first town council meeting",
+                    description="The original clock still overlooks the square.")
+        result = client.post(path + "/generate_locations")
+        self.assertEqual(result.status_code, 201, result.get_json())
+        clues = client.get(path + "/progress").get_json()["stops"][0]["clues"]
+        self.assertEqual(len(set(clues)), 3)
+        text = " ".join(clues).lower()
+        self.assertNotIn("oak hall", text)
+        for fact in ("municipal building", "town council", "clock"):
+            self.assertIn(fact, text)

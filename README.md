@@ -194,8 +194,19 @@ To rebuild the snapshot from the original Downloads files and staged exports,
 run the following before loading. The catalog.local directory is gitignored.
 Back it up separately to keep these files when moving the project.
 
+Save the [NPS listed properties workbook](https://www.nps.gov/subjects/nationalregister/data-downloads.htm)
+as `catalog.local/exports/national.xlsx`. The release uses the May 22, 2026
+workbook. The importer joins its areas of significance to the point export
+by reference number and checks the state and address restriction. A listing
+date records recognition, not construction. The separate accounts in
+`scripts/accounts.json` attach source material to existing record IDs.
+No test routes or city centers are used for player searches.
+
 ```sh
 python -m scripts.import_catalog catalog.local/places.jsonl.gz --downloads "$HOME/Downloads" --exports catalog.local/exports --wiki catalog.local/wiki
+python -m scripts.package_catalog catalog.local/places.jsonl.gz
+node scripts/check-catalog.mjs
+python -m unittest discover -s tests -p test_us_coverage.py
 ```
 
 The importer reads the supplied GreenThumb garden polygons and inspection CSV,

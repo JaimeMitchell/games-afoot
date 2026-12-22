@@ -593,7 +593,7 @@ function App() {
                 setHuntId(hunt.id);
                 setRouteCoordinates(route?.coordinates ?? null);
                 setDestinationPosition(route?.destination ?? null);
-                previousNames.current = stops.map(stop => stop.name);
+                previousNames.current = [...new Set([...stops.map(stop => stop.name), ...previousNames.current])].slice(0, 60);
                 setLocations(stops);
                 setVisited(restoredVisited);
                 setActiveIndex(Math.min(Math.max(progress.current_stop_index, 0), stops.length - 1));
@@ -906,7 +906,7 @@ function App() {
                 });
                 const stops = normalizeLocations(await apiRequest(`/hunts/${hunt.id}/locations`));
                 if (!stops.length) throw new Error("No valid stops were returned for this hunt.");
-                previousNames.current = stops.map(stop => stop.name);
+                previousNames.current = [...new Set([...stops.map(stop => stop.name), ...previousNames.current])].slice(0, 60);
                 const round = { hunt, stops, selectedTheme, route, destination, expanded };
                 if (generation?.status === "short" || stops.length < Number(stopCount)) {
                     setOffer(round);
@@ -1240,7 +1240,7 @@ function App() {
                                     <div className="hunt-summary">
                                         <span className="summary-tag">{gameType}</span>
                                         <span className="summary-tag">
-                                            {unit === "imperial" ? `${distance} MILE LOOP` : `${(distance * 1.609344).toFixed(1)} KM LOOP`}
+                                            {destinationPosition ? "Destination walk" : unit === "imperial" ? `${distance} MILE LOOP` : `${(distance * 1.609344).toFixed(1)} KM LOOP`}
                                         </span>
                                     </div>
                                     <div
