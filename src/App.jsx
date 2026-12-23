@@ -210,11 +210,11 @@ const DESKTOP_STEP = { size: [18.2, 31.2], spacing: 34.5 };
 const SCARLET = "#E62117";
 const FOOTPRINT_STRIDE_OFFSET_PX = 5;
 
-function mapIcon(asset, iconSize, iconAnchor, className = "", bearing = 0) {
+function mapIcon(asset, iconSize, iconAnchor, className = "") {
     const root = "/GamesAfoot-Map-Markers";
     return L.divIcon({
         className: `map-art ${className}`,
-        html: `<picture style="transform:rotate(${bearing.toFixed(1)}deg)">`
+        html: `<picture>`
             + `<source media="${MOBILE_ICONS}" srcset="${root}/Mobile/${asset}.png">`
             + `<img src="${root}/Desktop/${asset}.png" alt=""></picture>`,
         iconSize,
@@ -222,19 +222,43 @@ function mapIcon(asset, iconSize, iconAnchor, className = "", bearing = 0) {
     });
 }
 
+// React Leaflet replaces the picture whenever the icon reference changes.
+const playerIcon = mapIcon("Player", [52.8, 63.6], [27.6, 24], "player-icon");
+const stopIcons = new Map();
+
 function stopIcon(state, number) {
     const asset = number ? `${state}-${String(number).padStart(2, "0")}` : state;
-    const [width, height] = state === "Current" ? [50, 67] : [38, 51];
-    return mapIcon(asset, [width, height], [width / 2, height], state === "Current" ? "current-pin" : "");
+    if (!stopIcons.has(asset)) {
+        const [width, height] = state === "Current" ? [50, 67] : [38, 51];
+        stopIcons.set(asset, mapIcon(asset, [width, height], [width / 2, height], state === "Current" ? "current-pin" : ""));
+    }
+    return stopIcons.get(asset);
 }
 
-function footprintIcon(bearing, isLeft, completed, size) {
-    return mapIcon(
+function Footprint({ position, bearing, isLeft, completed, size }) {
+    const marker = useRef(null);
+    const icon = useMemo(() => mapIcon(
         isLeft ? "Sole-L" : "Sole-R",
         size,
-        size.map(size => size / 2),
-        completed ? "footprint passed" : "footprint",
-        bearing
+        size.map(value => value / 2),
+        completed ? "footprint passed" : "footprint"
+    ), [isLeft, completed, size]);
+
+    // GPS updates can change the heading without changing the shoe image.
+    useEffect(() => {
+        const layer = marker.current;
+        function rotate() {
+            const picture = layer.getElement()?.querySelector("picture");
+            if (picture) picture.style.transform = `rotate(${bearing.toFixed(1)}deg)`;
+        }
+        rotate();
+        layer.on("add", rotate);
+        return () => layer.off("add", rotate);
+    }, [bearing, icon]);
+
+    return (
+        <Marker ref={marker} position={position} icon={icon} zIndexOffset={-1000}
+            interactive={false} keyboard={false} />
     );
 }
 
@@ -264,7 +288,7 @@ function footprintsAlong(path, metersPerPixel, bounds, completed, step, prints) 
             const longitude = lon1 + (lon2 - lon1) * fraction
                 + (Math.sin(sideRadians) * offset * side) / (111320 * Math.max(lonScale, 0.01));
             if (bounds.contains([latitude, longitude])) {
-                prints.push({ position: [latitude, longitude], bearing, isLeft, completed });
+                prints.push({ stride: prints.length, position: [latitude, longitude], bearing, isLeft, completed });
             } else {
                 prints.push(null);
             }
@@ -314,15 +338,8 @@ function FootprintTrail({ routeCoordinates, locations, visited, player, destinat
         return prints.filter(Boolean);
     }, [routeCoordinates, locations, visited, player, destination, view, step]);
 
-    return segmentPrints.map(({ position, bearing, isLeft, completed }, index) => (
-        <Marker
-            key={`${index}-${position[0]}-${position[1]}`}
-            position={position}
-            icon={footprintIcon(bearing, isLeft, completed, step.size)}
-            zIndexOffset={-1000}
-            interactive={false}
-            keyboard={false}
-        />
+    return segmentPrints.map(({ stride, ...print }) => (
+        <Footprint key={stride} {...print} size={step.size} />
     ));
 }
 
@@ -1354,7 +1371,7 @@ function App() {
                             </Marker>
                         )}
                         {playerPosition && (
-                            <Marker position={playerPosition} icon={mapIcon("Player", [52.8, 63.6], [27.6, 24], "player-icon")} zIndexOffset={1000}>
+                            <Marker position={playerPosition} icon={playerIcon} zIndexOffset={1000}>
                                 <Tooltip>You are here</Tooltip>
                             </Marker>
                         )}
