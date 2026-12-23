@@ -497,7 +497,7 @@ function App() {
     const [locateTick, setLocateTick] = useState(0);
     const [gameType, setGameType] = useState(DEFAULT_THEME);
     const [themeChoice, setThemeChoice] = useState(DEFAULT_THEME);
-    const [customTheme, setCustomTheme] = useState("LGBTQI Landmarks");
+    const [customTheme, setCustomTheme] = useState("");
     const [distance, setDistance] = useState(1);
     const [stopCount, setStopCount] = useState(4);
     const [locations, setLocations] = useState([]);
