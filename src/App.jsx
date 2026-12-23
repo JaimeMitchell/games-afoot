@@ -1112,9 +1112,9 @@ function App() {
                                         required
                                     />
                                 </div>
-                                <button className="gps-link" disabled={busy} type="button" onClick={() => locateMe()}>
+                                {/* <button className="gps-link" disabled={busy} type="button" onClick={() => locateMe()}>
                                     <img src="/gamesafoot-icon.png" alt="" /> Use my current location
-                                </button>
+                                </button> */}
 
                                 <label className="field-label destination-label" htmlFor="destination-point">
                                     DESTINATION <span>OPTIONAL</span>
