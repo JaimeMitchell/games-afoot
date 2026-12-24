@@ -5,7 +5,7 @@ import unicodedata
 
 # Alternate forms broaden discovery. Each requested subject must still match.
 FORMS = {
-    "women": "women woman female females feminism feminist feminists suffragist suffragists suffragette suffragettes",
+    "women": "women woman female females feminism feminist feminists suffragist suffragists suffragette suffragettes suffrage",
     "men": "men man male males",
     "lgbt": "lgbt lgbtq lgbtqi lgbtqia queer gay gays lesbian lesbians bisexual bisexuals transgender intersex homophile",
     "lesbian": "lesbian lesbians dyke",
@@ -89,7 +89,7 @@ def evidence(place, theme):
         subject = " ".join([title, *details])
         return int(bool(re.search(
             r"\b(?:african[ -]americans?|afro[ -](?:american|caribbean|latino)|blacks|"
-            r"black (?:history|people|women|men|community|communities|residents|families|"
+            r"underground railroad|enslaved africans?|african slavery|black (?:history|people|women|men|community|communities|residents|families|"
             r"artists?|culture|leaders?|activists?|americans?|civil rights|freedom|feminists?|"
             r"panthers?|lives matter|heritage|church|soldiers?|musicians?|writers?))\b", subject, re.I)))
     # A historical performance label does not identify a performer as a woman.

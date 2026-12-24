@@ -30,10 +30,11 @@ WIKIDATA_API_URL = "https://www.wikidata.org/w/api.php"
 ROUTE_CORRIDOR_METERS = 400
 # Search broadly around the simplified path, then check against the full route.
 MAX_STOP_OFFSET_METERS = 120
-GENERATION_SECONDS = 36
-ENRICH_SECONDS = 2.5
+GENERATION_SECONDS = 55
+ENRICH_SECONDS = 12
 _deadline = ContextVar("hunt_deadline", default=float("inf"))
 _used = ContextVar("hunt_used", default=None)
+_clue_calls = ContextVar("hunt_clue_calls", default=None)
 
 
 def _budget(seconds):
@@ -50,8 +51,9 @@ THEME_TAGS = {
     "art & culture": {"tourism": ("artwork", "museum", "gallery"), "artwork_type": (),
                       "amenity": ("arts_centre", "theatre", "cinema"), "historic": ()},
     "green spaces": {"leisure": ("park", "garden", "nature_reserve"), "natural": ("wood",)},
-    "local favorites": {"historic": (), "tourism": ("attraction", "museum", "artwork"),
-                        "amenity": ("museum",), "leisure": ("park", "garden"), "memorial": ("plaque",)},
+    "local favorites": {"amenity": ("cafe", "restaurant", "bar", "pub", "nightclub", "ice_cream", "marketplace", "library", "community_centre", "cinema"),
+                        "shop": ("bakery", "books", "coffee", "gift", "antiques", "craft", "record"),
+                        "leisure": ("park", "garden", "sports_centre", "bowling_alley")},
 }
 
 
@@ -79,7 +81,7 @@ def _map_filters(theme):
             yield f'["{field}"="{values[0]}"]'
         else:
             yield f'["{field}"~"^({"|".join(values)})$"]'
-    if key != "green spaces":
+    if key not in ("green spaces", "local favorites"):
         exclusions = ("highway", "place", "boundary", "landuse", "route", "railway")
         yield '["wikidata"]' + "".join(f'[!"{field}"]' for field in exclusions)
 
@@ -267,7 +269,7 @@ def _post_overpass(query):
                 url,
                 data={"data": query},
                 headers={"User-Agent": USER_AGENT},
-                timeout=(1, 3),
+                timeout=(2, 11),
             )
             check_response(url, response)
             return response.json()
@@ -365,6 +367,9 @@ def _wiki_request(url, **kwargs):
     reserve(url)
     response = requests.get(url, **kwargs)
     check_response(url, response)
+    payload = response.json()
+    if isinstance(payload, dict) and payload.get("error"):
+        raise PlaceServiceError("Wikipedia returned an API error")
     return response
 
 
@@ -378,7 +383,7 @@ def find_wikipedia_places(latitude, longitude, radius_meters, count):
                 "generator": "geosearch",
                 "ggscoord": f"{latitude}|{longitude}",
                 "ggsradius": min(radius_meters, 10000),
-                "ggslimit": min(150, max(10, count * 4)),
+                "ggslimit": min(50, max(10, count * 4)),
                 "colimit": "max",
                 "prop": "coordinates|extracts|description",
                 "exintro": "1",
@@ -443,11 +448,11 @@ def find_themed_wikipedia_places(
     count,
     theme,
     route_coordinates=None,
-    *, quick=False, corridor=ROUTE_CORRIDOR_METERS, exact=False,
+    *, quick=False, corridor=ROUTE_CORRIDOR_METERS, exact=False, deep=False,
 ):
     """Search Wikipedia for theme-matching articles, with a slight radius expansion."""
     terms = _theme_search_terms(theme)
-    if quick and themes.groups(theme):
+    if (quick or deep) and themes.groups(theme):
         terms = " ".join("(" + " OR ".join(sorted(group)) + ")" for group in themes.groups(theme))
         if exact:
             terms = " ".join(word for word in themes.tokens(theme) if word not in themes.FILLER)
@@ -476,14 +481,17 @@ def find_themed_wikipedia_places(
                 "generator": "search",
                 "gsrsearch": local_terms,
                 "gsrnamespace": "0",
-                "gsrlimit": 50 if quick else 150,
+                "gsrlimit": 50,
                 **article_options,
                 "format": "json",
             },
             headers={"User-Agent": USER_AGENT},
             timeout=(2, 5),
         )
-        pages = response.json().get("query", {}).get("pages", {})
+        payload = response.json()
+        if payload.get("error"):
+            raise ValueError(str(payload["error"]))
+        pages = payload.get("query", {}).get("pages", {})
     except (requests.RequestException, ValueError) as error:
         LOGGER.warning("Theme Wikipedia search unavailable: %s", error)
         pages = {}
@@ -499,7 +507,7 @@ def find_themed_wikipedia_places(
         extract = (page.get("extract") or "").strip()
         categories = [item["title"].split(":", 1)[-1] for item in page.get("categories", [])]
         searchable = themes.tokens(" ".join([name, description, extract, *categories]))
-        if not name or (not quick and not theme_words.intersection(searchable)):
+        if not name or (not quick and not deep and not theme_words.intersection(searchable)):
             return
         if _is_non_landmark_page(name, description.casefold()):
             return
@@ -542,7 +550,7 @@ def find_themed_wikipedia_places(
     for page in pages.values():
         add_page(page)
 
-    if not quick and len(places) < count:
+    if not quick and (sum(bool(themes.evidence(p, theme)) for p in places) if deep else len(places)) < count:
         try:
             fallback_response = _wiki_request(
                 WIKIPEDIA_API_URL,
@@ -564,7 +572,7 @@ def find_themed_wikipedia_places(
         except (requests.RequestException, ValueError) as error:
             LOGGER.warning("Expanded theme Wikipedia search unavailable: %s", error)
 
-    if not quick and len(places) < count:
+    if not quick and (sum(bool(themes.evidence(p, theme)) for p in places) if deep else len(places)) < count:
         try:
             geosearch_response = _wiki_request(
                 WIKIPEDIA_API_URL,
@@ -594,6 +602,9 @@ def find_themed_wikipedia_places(
         if route_coordinates
         else [place for place in places if place["distance"] <= radius_meters]
     )
+    if deep:
+        within_radius.sort(key=lambda p: (not bool(themes.evidence(p, theme)), p["distance"]))
+        places.sort(key=lambda p: (not bool(themes.evidence(p, theme)), p["distance"]))
     if len(within_radius) >= count:
         places = within_radius[:count]
     else:
@@ -625,7 +636,7 @@ def find_themed_wikipedia_places(
             LOGGER.warning("Wikipedia article extracts unavailable: %s", error)
     if quick:
         return [p for p in places if themes.evidence(p, theme)]
-    return places
+    return sorted(places, key=lambda p: p[sort_key])
 
 
 def _is_non_landmark_page(name, description):
@@ -820,7 +831,7 @@ def _groq_client():
     return OpenAI(
         api_key=api_key,
         base_url=GROQ_BASE_URL,
-        timeout=4,
+        timeout=10,
         max_retries=0,
     )
 
@@ -1010,7 +1021,7 @@ def _grounded_facts(place):
             facts.append(place[field])
     if place.get("categories"):
         facts.append("Wikipedia categories: " + "; ".join(place["categories"][:6]) + ".")
-    for key in ("building:material", "architectural_style", "artwork_type", "music", "sport", "cuisine", "start_date", "architect", "artist_name", "building:levels"):
+    for key in ("building:material", "architectural_style", "artwork_type", "music", "sport", "cuisine", "start_date", "architect", "artist_name", "building:levels", "amenity", "shop", "leisure", "opening_hours", "outdoor_seating", "wheelchair", "takeaway", "internet_access"):
         if tags.get(key):
             facts.append(f"{key}={tags[key]}")
     for key in ("description", "inscription"):
@@ -1032,20 +1043,7 @@ def _groq_json(client, model, prompt):
             },
             {"role": "user", "content": prompt},
         ],
-        response_format={
-            "type": "json_schema",
-            "json_schema": {
-                "name": "hunt_clues", "strict": True,
-                "schema": {
-                    "type": "object", "additionalProperties": False, "required": ["clues"],
-                    "properties": {"clues": {"type": "array", "items": {
-                        "type": "object", "additionalProperties": False, "required": ["id", "hints"],
-                        "properties": {"id": {"type": "integer"},
-                                       "hints": {"type": "array", "items": {"type": "string"}}},
-                    }}},
-                },
-            },
-        },
+        response_format={"type": "json_object"},
         extra_body={"reasoning_effort": "low"},
     )
     content = completion.choices[0].message.content
@@ -1172,7 +1170,8 @@ def _groq_write_clues(places, theme, model):
                 physical = re.findall(r"\b(?:paving|granite|engraved|stones?|pavement|brick|"
                                       r"carved|mosaic|pillars?|slab|facade|doorway|windows?)\b",
                                       " ".join(hints).casefold())
-                if all(word in facts for word in physical):
+                schedule = re.findall(r"\b(?:monday|tuesday|wednesday|thursday|friday|saturday|sunday|\d{1,2}(?::\d{2})?\s*(?:a\.m\.|p\.m\.|am\b|pm\b))", " ".join(hints).casefold())
+                if all(word in facts for word in physical + schedule):
                     result[places[i]["name"]] = hints
     return result
 
@@ -1259,6 +1258,7 @@ _FILLER = re.compile(
 
 def _usable_hint(text):
     return (isinstance(text, str) and bool(text.strip())
+            and not re.search(r"\b(?:amenity|shop|leisure|tourism|historic|building)\s*=", text, re.I)
             and not _WORD_GAME.search(text) and not _CONTEXT_DEPENDENT.search(text.strip()))
 
 
@@ -1555,10 +1555,21 @@ def _short_record_clues(place, theme, used):
             if 6 <= len(line.split()) <= 40:
                 facts.append(line if line.endswith(("!", "?")) else line + ".")
     for key, label in (("architect", "architect"), ("architectural_style", "architectural style"),
-                       ("building:material", "building material"), ("artist_name", "artist")):
+                       ("building:material", "building material"), ("artist_name", "artist")) + ((
+                       ("cuisine", "cuisine"), ("music", "music"), ("start_date", "opening date"),
+                       ("amenity", "venue type"), ("shop", "shop type"), ("leisure", "recreation type"),
+                       ("opening_hours", "opening hours"), ("outdoor_seating", "outdoor seating"),
+                       ("wheelchair", "wheelchair access"), ("takeaway", "takeaway service"),
+                       ("internet_access", "internet access")) if theme.casefold() == "local favorites" else ()):
         if tags.get(key) and tags[key] not in ("yes", "no", "unknown"):
-            facts.append(f"The recorded {label} for this site is {tags[key]}.")
-    for triple in combinations(list(dict.fromkeys(facts))[:8], 3):
+            facts.append(f"The recorded {label} for this site is {tags[key].replace(chr(95), chr(32))}.")
+    if theme.casefold() == "local favorites":
+        for key, sentence in (("outdoor_seating", "This establishment offers seating in an outdoor area."),
+                              ("takeaway", "Customers can order food or drinks to take away."),
+                              ("wheelchair", "The venue is recorded as accessible to wheelchair users.")):
+            if tags.get(key) == "yes":
+                facts.append(sentence)
+    for triple in combinations(list(dict.fromkeys(facts))[:(12 if theme.casefold() == "local favorites" else 8)], 3):
         clues = _themed_clues(place, list(triple), used, theme)
         if clues:
             return clues
@@ -1567,6 +1578,8 @@ def _short_record_clues(place, theme, used):
 
 def _source_clues(place, theme, used):
     """Use only complete sentences from this stop when model retries fail."""
+    if place.get("source") == "overture" and not (place.get("overview") or place.get("summary")):
+        return []
     tags = place.get("tags") or {}
     if place.get("register") and not place.get("overview"):
         clues = _register_clues(place, theme, used)
@@ -1655,12 +1668,17 @@ def _write_round(places, theme):
         clues = _source_clues(p, theme, used)
         if clues:
             ready[p["name"]] = clues
-        elif not p.get("heritage_url"):
+        elif not p.get("heritage_url") and (p.get("source") != "overture" or p.get("overview") or p.get("summary")):
             pending.append(p)
     if pending and os.environ.get("GROQ_API_KEY"):
         for model in GROQ_MODELS:
             if _budget(CLUE_SECONDS) <= 0:
                 break
+            calls = _clue_calls.get()
+            if calls is not None:
+                if calls >= 2:
+                    break
+                _clue_calls.set(calls + 1)
             job = ("clues", object())
             data = settled({job: lambda batch=pending, m=model: _groq_write_clues(batch, theme, m)},
                            _budget(CLUE_SECONDS), ttl=0).get(job) or {}
@@ -1696,6 +1714,8 @@ def _finish_place(place, clues):
         story += f" · {place['account_url']}"
     elif source == "wikipedia":
         story += f" Adapted from Wikipedia contributors (CC BY-SA 4.0) · {place['url']}"
+    elif source == "places_search":
+        story += " · Google Maps · " + place.get("url", "")
     elif source == "venue":
         story += f" · {place['url']} · {place['reference']}"
     elif source == "unesco":
@@ -1714,8 +1734,8 @@ def _finish_place(place, clues):
     }
 
 
-SOURCE_SECONDS = 8
-CLUE_SECONDS = 10
+SOURCE_SECONDS = 22
+CLUE_SECONDS = 12
 PRESET_TERMS = {
     "hidden history": (
         r"histor\w*|heritage|memorial|monument|museum|landmark|plaque|riots?|protests?|"
@@ -1725,7 +1745,7 @@ PRESET_TERMS = {
     "architecture & design": r"architecture|architectural|building|cathedral|church|tower|castle|skyscraper|bridge|design",
     "art & culture": r"art|arts|artwork|theatre|theater|cinema|gallery|museum|sculpture|mural|music",
     "green spaces": r"park|garden|nature reserve|wood|forest|botanical",
-    "local favorites": r"attraction|park|garden|memorial|historic|museum|artwork|landmark|monument",
+    "local favorites": r"attraction|park|garden|memorial|historic|museum|artwork|landmark|monument|cafe|restaurant|ice cream|marketplace|library|bakery|books|coffee|gift|antiques|craft",
 }
 
 
@@ -1742,11 +1762,23 @@ def _relevant(place, theme):
         place = {**place, "categories": [], "tags": {k: v for k, v in tags.items() if v != "yes"}}
     fields = [f"{k} {v}" for k, v in tags.items() if k in (
         "historic", "heritage", "tourism", "leisure", "natural", "amenity", "artwork_type",
-        "memorial", "building", "description", "community_centre:for", "cuisine", "music")]
+        "memorial", "building", "description", "community_centre:for", "cuisine", "music", "shop")]
     text = " ".join([label, *fields, *place.get("categories", []),
                      (place.get("summary") or "").split(". ")[0]]).replace("_", " ").casefold()
     if place.get("register"):
         text += " " + " ".join(place["topics"]).casefold()
+    # Imported taxonomy is a discovery lead, not historical evidence.
+    if place.get("source") == "overture":
+        primary = (place.get("taxonomy") or {}).get("primary") or place.get("basic_category") or ""
+        if theme == "green spaces":
+            return primary in ("park", "garden", "nature_reserve", "botanical_garden", "forest", "playground")
+        if theme == "hidden history":
+            return bool(place.get("overview") or place.get("summary")) and bool(re.search(PRESET_TERMS[theme], text))
+        if theme == "art & culture":
+            return (tags.get("tourism") in ("museum", "gallery", "artwork")
+                    or tags.get("amenity") in ("arts_centre", "theatre", "cinema")) and primary != "historic_site"
+    if theme == "local favorites":
+        return any(tags.get(field) in values for field, values in THEME_TAGS[theme].items())
     if theme == "green spaces" and tags.get("leisure") in ("park", "garden", "nature_reserve"):
         return True
     if theme == "green spaces" and place.get("source") in ("wikipedia", "nrhp", "lpc", "parks", "greenthumb"):
@@ -1812,6 +1844,24 @@ def _enrich(pool):
 
 
 def _fill(pool, count, route, theme, prepared=()):
+    if selection.round_trip_budget.get() is not None:
+        ready = {selection.stop_key(p): p for p in prepared}
+        pending = [p for p in pool if selection.stop_key(p) not in ready]
+        if pending and _budget(1) > 0:
+            try:
+                written = _write_round(pending, theme)
+            except PlaceServiceError:
+                written = []
+            allowed = {selection.stop_key(p) for p in pending}
+            ready.update({selection.stop_key(p): p for p in written
+                          if selection.stop_key(p) in allowed})
+        valid = [p for p in pool if selection.stop_key(p) in ready]
+        if not valid or _budget(1) <= 0:
+            if prepared:
+                return list(prepared)
+            raise InsufficientCoverage("We couldn't verify enough details for a full set of clues. Please try again.")
+        chosen = selection.choose(valid, count, route, _distance_meters)
+        return [ready[selection.stop_key(p)] for p in chosen]
     available = list(pool)
     ready = {selection.stop_key(p): p for p in prepared}
     while available and _budget(1) > 0:
@@ -1866,11 +1916,22 @@ def _live_candidate(place, origin, radius, route, limit):
 def _catalog_stops(local, count, route, theme):
     """Select again if a record lacks three distinct, grounded hints."""
     if selection.round_trip_budget.get() is not None:
-        local = sorted(local, key=lambda p: p["distance"])
+        used, ready, valid = set(), {}, []
+        for place in sorted(local, key=lambda p: p["distance"]):
+            if _budget(1) <= 0 or len(valid) >= 60:
+                break
+            clues = _source_clues(place, theme, used)
+            if clues:
+                ready[selection.stop_key(place)] = _finish_place(place, clues)
+                valid.append(place)
+        if not valid or _budget(1) <= 0:
+            return []
+        chosen = selection.choose(valid, count, route, _distance_meters)
+        return [ready[selection.stop_key(p)] for p in chosen]
     pool = local[:60]
     used, ready = set(), {}
     reserves = iter(local[60:])
-    while pool:
+    while pool and _budget(1) > 0:
         chosen = selection.choose(pool, count, route, _distance_meters, ready)
         rejected = []
         for place in chosen:
@@ -1917,7 +1978,9 @@ def _generate_places(latitude, longitude, distance_miles, count, game_type, rout
 
     ready = []
     local = []
-    for record in catalog.nearby(origin, radius, route, limit):
+    catalog_leads = []
+    catalog_records = catalog.nearby(origin, radius, route, limit)
+    for record in catalog_records:
         place = _live_candidate(record, origin, radius, route, limit)
         if place and custom:
             for account in place.get("accounts", []):
@@ -1929,6 +1992,9 @@ def _generate_places(latitude, longitude, distance_miles, count, game_type, rout
             place.pop("summary", None)
         if place and _relevant(place, key):
             local.append(place)
+        elif place and custom:
+            catalog_leads.append(place)
+    LOGGER.warning("Catalog audit: theme=%r raw=%d eligible=%d", key, len(catalog_records), len(local))
     pending_profiles = [p for p in local if p.get("heritage_url") and not p.get("overview")]
     local = selection.merge([p for p in local if p not in pending_profiles], _distance_meters)
     for place in local:
@@ -1939,7 +2005,7 @@ def _generate_places(latitude, longitude, distance_miles, count, game_type, rout
         # Give accounts priority over registry entries with only administrative facts.
         narrative = sorted(local, key=lambda p: p.get("source") in ("nrhp", "lpc") and not p.get("overview"))
         ready = _catalog_stops(narrative, count, route, game_type)
-        if (len(ready) == count and not any(map(repeated, ready))) or (offline and ready):
+        if len(ready) == count or (offline and ready):
             return ready
         if offline:
             raise InsufficientCoverage("No verified stops nearby. Try a larger radius or another theme.")
@@ -1950,7 +2016,7 @@ def _generate_places(latitude, longitude, distance_miles, count, game_type, rout
             latitude, longitude, radius, wanted, theme,
             route_coordinates=route, corridor=limit),
         ("wiki", region): lambda: (
-            find_themed_wikipedia_places(latitude, longitude, radius, wanted, theme, route, quick=True, corridor=limit)
+            find_themed_wikipedia_places(latitude, longitude, radius, wanted, theme, route, quick=False, corridor=limit, deep=True)
             if custom else find_wikipedia_places(latitude, longitude, radius, wanted)
         ),
     }
@@ -1958,7 +2024,9 @@ def _generate_places(latitude, longitude, distance_miles, count, game_type, rout
         # Broad OR searches can bury the player's own words below the result cap.
         tasks[("wiki-exact", region)] = lambda: find_themed_wikipedia_places(
             latitude, longitude, radius, wanted, theme, route, quick=True, corridor=limit, exact=True)
-    if route and not custom:
+    if key == "local favorites":
+        del tasks[("wiki", region)]
+    if route and not custom and key != "local favorites":
         # Sample the length of the route. Dense searches near the origin can
         # exhaust the provider's result cap before reaching later blocks.
         del tasks[("wiki", region)]
@@ -1969,9 +2037,10 @@ def _generate_places(latitude, longitude, distance_miles, count, game_type, rout
         tasks[("heritage",)] = heritage.fetch_sites
     if key == "hidden history" and not any(p.get("source") == "parks" for p in local) and heritage.covers(route or [origin]):
         tasks[("parks",)] = parks.fetch_sites
-    discovery = 14 if ("parks",) in tasks else SOURCE_SECONDS
+    discovery = SOURCE_SECONDS
     results = settled(tasks, _budget(discovery), ttl=0)
     candidates = []
+    unclassified = list(catalog_leads)
     profiles = pending_profiles
     for source in tasks:
         for record in results.get(source) or []:
@@ -1984,6 +2053,8 @@ def _generate_places(latitude, longitude, distance_miles, count, game_type, rout
             try:
                 if _relevant(place, key):
                     candidates.append(place)
+                elif custom:
+                    unclassified.append(place)
             except (AttributeError, KeyError, ValueError, TypeError):
                 continue
 
@@ -1995,15 +2066,22 @@ def _generate_places(latitude, longitude, distance_miles, count, game_type, rout
         topics = themes.tokens(" ".join(p.get("topics") or []))
         return (bool(themes.evidence(p, key)), bool(leads.intersection(topics)), rank(p))
 
-    profiles = sorted(profiles, key=profile_priority, reverse=True)[:min(6, count * 2)]
+    profiles = sorted(profiles, key=profile_priority, reverse=True)[:max(12, count * 4)]
     pool = sorted(candidates, key=rank, reverse=True)[:count * 3]
-    _enrich(profiles + pool)
+    if key != "local favorites":
+        leads = sorted(unclassified, key=lambda p: p["distance"])[:60]
+        _enrich(profiles + pool + leads)
+        candidates.extend(p for p in leads if _relevant(p, key))
     candidates.extend(p for p in profiles if p.get("overview") and _relevant(p, key))
-    if ready and not candidates and selection.round_trip_budget.get() is None:
+    LOGGER.warning("Discovery audit: theme=%r catalog_raw=%d catalog_eligible=%d live_eligible=%d unclassified=%d provider_missing=%s",
+                   key, len(catalog_records), len(local), len(candidates), len(unclassified),
+                   [k[0] for k in tasks if k not in results])
+    if ready and not candidates:
         return ready
     if selection.round_trip_budget.get() is not None:
         LOGGER.warning("Round-trip discovery: catalog=%d live=%d prepared=%d sources=%s", len(local), len(candidates), len(ready), [(k[0], len(results.get(k) or [])) for k in tasks])
-    candidates = selection.merge(local + candidates, _distance_meters)
+    # Prefer independently sourced coordinates and tags over imported leads.
+    candidates = selection.merge(candidates + local, _distance_meters)
     # Keep verified registry entries with usable source text. Administrative
     # boilerplate alone cannot support three clues and should not incur API calls.
     candidates = [p for p in candidates if p.get("source") not in ("nrhp", "lpc")
@@ -2036,6 +2114,7 @@ def _generate_places(latitude, longitude, distance_miles, count, game_type, rout
 def generate_places(latitude, longitude, distance_miles, count, game_type, route_coordinates=None, expanded=False, previous_names=()):
     deadline = _deadline.set(time.monotonic() + GENERATION_SECONDS)
     used = _used.set(set())
+    calls = _clue_calls.set(0)
     try:
         places = _generate_places(latitude, longitude, distance_miles, count, game_type,
                                   route_coordinates=route_coordinates, expanded=expanded,
@@ -2050,6 +2129,7 @@ def generate_places(latitude, longitude, distance_miles, count, game_type, route
     finally:
         _deadline.reset(deadline)
         _used.reset(used)
+        _clue_calls.reset(calls)
 
 
 def _valid_coords(row):

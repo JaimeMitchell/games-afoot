@@ -1,3 +1,4 @@
+from routing_fixture import walking_fixture
 import unittest
 from unittest.mock import patch
 from threading import Event
@@ -152,6 +153,7 @@ class PlanningTests(unittest.TestCase):
                 self.assertEqual(cache.exchange(["history-v3:public"]), {"history-v3:public":{"overview":"second"}})
 
     def test_short_hunt_response(self):
+        self.enterContext(patch("app.services.selection.walking_matrix", side_effect=walking_fixture))
         app = create_app({"SQLALCHEMY_DATABASE_URI":"sqlite:///:memory:", "TESTING":True})
         c = app.test_client()
         h = c.post("/hunts", json=dict(start_latitude=0,start_longitude=0,distance=1,num_sites=6,game_type="history")).json
@@ -187,3 +189,16 @@ class PlanningTests(unittest.TestCase):
             self.assertLess(monotonic()-start, .5)
         finally:
             gate.set()
+
+
+class TotalDistanceTests(unittest.TestCase):
+    def test_one_way_and_round_trip_use_different_budgets(self):
+        pool = [candidate(100), candidate(200), candidate(300)]
+        origin = (0, 0)
+        def matrix(points):
+            return [[abs(a[1] - b[1]) * 111195 for b in points] for a in points]
+        with patch.object(s, "walking_matrix", side_effect=matrix):
+            one = s.choose_round_trip(pool, 3, g._distance_meters, (origin, 350, {}, False))
+            loop = s.choose_round_trip(pool, 3, g._distance_meters, (origin, 350, {}, True))
+        self.assertEqual(len(one), 3)
+        self.assertEqual(len(loop), 1)

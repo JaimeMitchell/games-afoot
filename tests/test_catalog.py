@@ -31,7 +31,8 @@ class CatalogTests(unittest.TestCase):
             record("test", 3, "Restricted", 179.999, 10, "Historic", "", False),
             record("test", 4, "Bad coordinates", 181, 95, "Tower", ""),
         ]
-        snapshot(rows, path)
+        with patch("scripts.import_catalog.read", return_value={}):
+            snapshot(rows, path)
         load(path)
         load(path)
 
@@ -45,6 +46,11 @@ class CatalogTests(unittest.TestCase):
         self.assertNotEqual(first["name"], second["name"])
         for stop in (first, second):
             self.assertEqual(len(set(stop["clues"])), 3)
+
+    def test_database_records_survive_empty_bundle(self):
+        from flask import current_app
+        with patch.dict(current_app.config, {"USE_BUNDLED_CATALOG": True}), patch.object(catalog, "_bundled", return_value=[]):
+            self.assertEqual(len(catalog.nearby((10, 179.998), 1000, None, 0)), 2)
 
     @patch.dict(os.environ, {"CATALOG_ONLY": "1"})
     def test_no_matches(self):

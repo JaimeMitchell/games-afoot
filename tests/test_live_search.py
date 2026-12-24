@@ -1,3 +1,4 @@
+from routing_fixture import walking_fixture
 import unittest
 from threading import Event
 from time import monotonic
@@ -35,6 +36,7 @@ class LiveSearchTests(unittest.TestCase):
     @patch.object(g, "find_themed_wikipedia_places")
     @patch.object(g, "find_landmarks")
     def test_slow_provider_does_not_block_generation_or_restore(self, osm, wiki):
+        self.enterContext(patch("app.services.selection.walking_matrix", side_effect=walking_fixture))
         release = Event()
         wiki.side_effect = lambda *a, **kw: release.wait(4) and []
         osm.return_value = [

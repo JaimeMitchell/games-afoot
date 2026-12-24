@@ -1,3 +1,4 @@
+from routing_fixture import walking_fixture
 import unittest
 from unittest.mock import patch
 
@@ -56,6 +57,7 @@ class CreateHuntRouteTests(unittest.TestCase):
         rollback.assert_called_once_with()
 
     def test_destination_route_is_used_to_generate_and_save_hunt_stops(self):
+        self.enterContext(patch("app.services.selection.walking_matrix", side_effect=walking_fixture))
         hunt = Hunt(
             id=9,
             locations=[],
@@ -120,6 +122,7 @@ class CreateHuntRouteTests(unittest.TestCase):
         add_all.assert_not_called()
 
     def test_stops_without_a_destination_are_saved_nearest_to_the_player_first(self):
+        self.enterContext(patch("app.services.selection.walking_matrix", side_effect=walking_fixture))
         hunt = Hunt(
             id=9,
             locations=[],

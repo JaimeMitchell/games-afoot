@@ -16,6 +16,11 @@ class SubjectTests(unittest.TestCase):
         self.assertFalse(g._relevant(site, "Black queer history"))
         self.assertTrue(g._relevant(dict(name="劇場"), "劇場"))
 
+    def test_documented_historical_subjects_without_exact_theme_words(self):
+        self.assertTrue(g._relevant(dict(name="Hall", summary="A stop on the Underground Railroad."), "black history"))
+        self.assertTrue(g._relevant(dict(name="Hall", summary="A suffrage campaign was organized here."), "women's history"))
+        self.assertFalse(g._relevant(dict(name="Black Stone Tower"), "black history"))
+
     def test_matched_subjects_score_equally(self):
         scores = []
         for subject in ("women", "LGBTQ", "labor", "jazz"):

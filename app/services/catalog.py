@@ -51,17 +51,30 @@ def nearby(origin, radius, route, limit):
     offsets = [(p[1]-origin[1]+180) % 360-180 for p in points]
     left, right = origin[1]+min(offsets)-dx, origin[1]+max(offsets)+dx
     ranges = [] if right-left >= 360 else [(left+i, right+i) for i in (-360, 0, 360)]
-    if current_app.config["USE_BUNDLED_CATALOG"]:
-        try:
-            return _bundled(low, high, ranges)
-        except (sqlite3.Error, zlib.error, ValueError):
-            logging.getLogger(__name__).exception("Release catalog unavailable")
     query = select(Place.data).where(Place.playable, Place.latitude.between(low, high))
     if ranges:
         query = query.where(or_(*(Place.longitude.between(a, b) for a, b in ranges)))
     try:
         with db.engine.connect() as conn:
-            return conn.scalars(query.limit(LIMIT)).all()
-    except SQLAlchemyError:
-        logging.getLogger(__name__).warning("Place catalog unavailable")
-        return []
+            records = conn.scalars(query.limit(LIMIT)).all()
+    except SQLAlchemyError as error:
+        # Report the SQLSTATE without exposing credentials or query parameters.
+        original = getattr(error, "orig", None)
+        logging.getLogger(__name__).warning(
+            "Database place catalog unavailable: %s SQLSTATE=%s",
+            type(error).__name__, getattr(original, "pgcode", None) or getattr(original, "sqlstate", None) or "unknown")
+        records = []
+    if current_app.config["USE_BUNDLED_CATALOG"]:
+        try:
+            bundled = _bundled(low, high, ranges)
+            def identity(row):
+                return (row.get("name", "").casefold(), round(float(row["latitude"]), 5), round(float(row["longitude"]), 5))
+            seen = {identity(row) for row in records}
+            for row in bundled:
+                key = identity(row)
+                if key not in seen:
+                    records.append(row)
+                    seen.add(key)
+        except (sqlite3.Error, zlib.error, ValueError):
+            logging.getLogger(__name__).exception("Release catalog unavailable")
+    return records

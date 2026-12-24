@@ -1,3 +1,4 @@
+from routing_fixture import walking_fixture
 import unittest
 from unittest.mock import Mock, patch
 
@@ -89,6 +90,7 @@ class PlaceGeneratorTests(unittest.TestCase):
     @patch("app.services.place_generator.find_wikipedia_places", return_value=[])
     @patch("app.services.place_generator.find_landmarks")
     def test_short_and_long_destination_hunts_restore_ordered_stops(self, landmarks, _wiki):
+        self.enterContext(patch("app.services.selection.walking_matrix", side_effect=walking_fixture))
         from app import create_app
 
         # Exercise the mocked live provider independently of bundled coverage.
@@ -210,7 +212,7 @@ class PlaceGeneratorTests(unittest.TestCase):
             post.call_args.kwargs["headers"]["User-Agent"].split("/")[0],
             "GamesAfoot",
         )
-        self.assertEqual(post.call_args.kwargs["timeout"], (1, 3))
+        self.assertEqual(post.call_args.kwargs["timeout"], (2, 11))
         self.assertIn(
             "around:1609,47.6062,-122.3321",
             post.call_args.kwargs["data"]["data"],
@@ -882,9 +884,11 @@ class ShortRecordTests(unittest.TestCase):
         landmarks.return_value = [site]
         with self.assertLogs(app.logger, level="WARNING") as logs:
             failure = client.post(path + "/generate_locations")
-        self.assertEqual(failure.status_code, 422)
+        self.assertEqual(failure.status_code, 200)
+        self.assertEqual(failure.json["status"], "unavailable")
+        self.assertEqual(failure.json["available"], 0)
         self.assertIn(f"hunt_id={hunt['id']} theme='Architecture & design' count=4 "
-                      f"reason={failure.get_json()['error']}", "\n".join(logs.output))
+                      f"reason={failure.get_json()['reason']}", "\n".join(logs.output))
         site.update(overview="Oak Hall hosted the first town council meeting",
                     description="The original clock still overlooks the square.")
         result = client.post(path + "/generate_locations")
