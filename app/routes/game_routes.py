@@ -10,6 +10,7 @@ from ..models.hunt import Hunt
 from ..models.progress import Progress
 from sqlalchemy.exc import SQLAlchemyError
 from ..services.providers import settled, suggestions, SEARCH
+from ..services.selection import order_open, round_trip_budget
 from ..services.place_generator import (
     PlaceServiceError,
     InsufficientCoverage,
@@ -318,6 +319,8 @@ def add_locations(char_id):
             route_coordinates=request_body.get("route_coordinates"),
             expanded=request_body.get("expanded") is True,
             previous_names=previous,
+            round_trip=request_body.get("round_trip") is True,
+            total_distance=request_body.get("total_distance") is True,
         )
     except InsufficientCoverage as error:
         current_app.logger.warning(
@@ -362,7 +365,7 @@ def add_locations(char_id):
         current_app.logger.exception("Failed to save locations for hunt %s", hunt.id)
         return make_response(jsonify({"error": "Failed to save hunt stops."}), 500)
 
-def generate_locations(hunt, route_coordinates=None, expanded=False, previous_names=()):
+def generate_locations(hunt, route_coordinates=None, expanded=False, previous_names=(), round_trip=False, total_distance=False):
     latitude = float(hunt.start_latitude)
     longitude = float(hunt.start_longitude)
     distance_miles = float(hunt.distance)
@@ -373,25 +376,29 @@ def generate_locations(hunt, route_coordinates=None, expanded=False, previous_na
     if not 0.1 <= distance_miles <= 20 or not 1 <= count <= 12:
         raise ValueError("Invalid hunt parameters.")
 
-    places = generate_places(
-        latitude,
-        longitude,
-        distance_miles,
-        count,
-        hunt.game_type,
-        route_coordinates=route_coordinates,
-        **({"expanded": True} if expanded else {}),
-        **({"previous_names": previous_names} if previous_names else {}),
-    )
-    if not route_coordinates:
-        # Stops are played in order, so the nearest one to the player comes first.
-        places = sorted(
-            places,
-            key=lambda place: _distance_meters(
-                (latitude, longitude),
-                (float(place["latitude"]), float(place["longitude"])),
-            ),
+    budgeted = round_trip or total_distance
+    if budgeted and route_coordinates:
+        raise ValueError("A total-distance hunt cannot also have a destination.")
+    token = round_trip_budget.set(((latitude, longitude), distance_miles * 1609.344, {}, round_trip) if budgeted else None)
+    try:
+        places = generate_places(
+            latitude,
+            longitude,
+            distance_miles / 2 if round_trip else distance_miles,
+            count,
+            hunt.game_type,
+            route_coordinates=route_coordinates,
+            **({"expanded": True} if expanded else {}),
+            **({"previous_names": previous_names} if previous_names else {}),
         )
+    finally:
+        round_trip_budget.reset(token)
+    if budgeted and not places:
+        raise InsufficientCoverage("Could not verify the requested number of stops within your walking distance. Try again or adjust your choices.")
+    places = order_open(latitude, longitude, places, _distance_meters,
+                        return_to_start=round_trip,
+                        destination=route_coordinates[-1] if route_coordinates else None,
+                        max_meters=distance_miles * 1609.344 if budgeted else None)
     return places
 
 

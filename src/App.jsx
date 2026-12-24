@@ -21,6 +21,16 @@ const CUSTOM_THEME = "__custom__";
 const DEFAULT_THEME = "Hidden History";
 const ACTIVE_HUNT_KEY = "activeHuntId";
 const ACTIVE_ROUTE_KEY = "activeHuntRoute";
+const ACTIVE_TIMER_KEY = "activeHuntStartedAt";
+function huntStartTime(id, fresh = false) {
+    const now = Date.now();
+    try {
+        const saved = JSON.parse(localStorage.getItem(ACTIVE_TIMER_KEY));
+        if (!fresh && saved?.id === String(id) && Number.isFinite(saved.at) && saved.at <= now) return saved.at;
+        localStorage.setItem(ACTIVE_TIMER_KEY, JSON.stringify({id: String(id), at: now}));
+    } catch { /* Timer still works without storage. */ }
+    return now;
+}
 
 function bearingLabel([lat, lon], stop) {
     const radians = Math.PI / 180;
@@ -47,8 +57,8 @@ function readActiveRoute(huntId) {
         const validPoint = (point) => Array.isArray(point) && point.length === 2
             && point.every(Number.isFinite) && Math.abs(point[0]) <= 90 && Math.abs(point[1]) <= 180;
         if (route?.huntId === huntId && validPoint(route.destination)
-            && Array.isArray(route.coordinates) && route.coordinates.length > 1
-            && route.coordinates.every(validPoint)) return route;
+            && (route.coordinates == null || (Array.isArray(route.coordinates) && route.coordinates.length > 1
+            && route.coordinates.every(validPoint)))) return route;
     } catch {
         // A missing or unreadable route must not block restoring the stops.
     }
@@ -58,7 +68,7 @@ function readActiveRoute(huntId) {
 function saveActiveHunt(huntId, coordinates, destination) {
     try {
         window.localStorage.setItem(ACTIVE_HUNT_KEY, String(huntId));
-        if (coordinates) {
+        if (coordinates || destination) {
             window.localStorage.setItem(ACTIVE_ROUTE_KEY, JSON.stringify({ huntId, coordinates, destination }));
         } else {
             window.localStorage.removeItem(ACTIVE_ROUTE_KEY);
@@ -71,6 +81,7 @@ function saveActiveHunt(huntId, coordinates, destination) {
 function clearActiveHuntId() {
     try {
         window.localStorage.removeItem(ACTIVE_HUNT_KEY);
+        window.localStorage.removeItem(ACTIVE_TIMER_KEY);
         window.localStorage.removeItem(ACTIVE_ROUTE_KEY);
     } catch {
         // Nothing to clear if storage is unavailable.
@@ -110,7 +121,10 @@ async function apiRequest(path, options = {}) {
                 : typeof body === "string" && !/^\s*</.test(body)
                     ? body
                     : null;
-            throw new Error(detail || `Request failed (${response.status})`);
+            throw Object.assign(
+                new Error(detail || `Request failed (${response.status})`),
+                { status: response.status }
+            );
         }
 
         return body;
@@ -265,7 +279,7 @@ function Footprint({ position, bearing, isLeft, completed, size }) {
 // Places alternating left/right footprints along a path, pointing the way it runs.
 function footprintsAlong(path, metersPerPixel, bounds, completed, step, prints) {
     const spacing = step.spacing * metersPerPixel;
-    const offset = FOOTPRINT_STRIDE_OFFSET_PX * metersPerPixel;
+    const offset = (step.strideOffset ?? FOOTPRINT_STRIDE_OFFSET_PX) * metersPerPixel;
     let untilNext = spacing / 2;
 
     for (let index = 0; index < path.length - 1; index += 1) {
@@ -298,7 +312,32 @@ function footprintsAlong(path, metersPerPixel, bounds, completed, step, prints) 
     }
 }
 
-function FootprintTrail({ routeCoordinates, locations, visited, player, destination }) {
+// Offset only the displayed line, in screen pixels, to separate opposing directions.
+function offsetDisplayPath(map, path, zoom, pixels = 6, otherPaths = []) {
+    const points = path.map(point => map.project(point, zoom));
+    const normal = (a, b) => {
+        const dx = b.x - a.x, dy = b.y - a.y;
+        const length = Math.hypot(dx, dy);
+        return length ? L.point(-dy / length, dx / length) : L.point(0, 0);
+    };
+    const others = otherPaths.map(route => route.map(point => map.project(point, zoom)));
+    const near = (p, a, b) => {
+        const dx = b.x - a.x, dy = b.y - a.y;
+        const t = Math.max(0, Math.min(1, ((p.x - a.x) * dx + (p.y - a.y) * dy) / (dx * dx + dy * dy || 1)));
+        return Math.hypot(p.x - a.x - t * dx, p.y - a.y - t * dy) < 18;
+    };
+    return points.map((point, index) => {
+        if (!others.some(route => route.some((b, i) => i > 0 && near(point, route[i - 1], b)))) return map.unproject(point, zoom);
+        const before = index ? normal(points[index - 1], point) : null;
+        const after = index < points.length - 1 ? normal(point, points[index + 1]) : null;
+        const n = before && after ? before.add(after) : before || after || L.point(0, 0);
+        const length = Math.hypot(n.x, n.y);
+        const shifted = length > 0.01 ? point.add(n.multiplyBy(pixels / length)) : point.add((after || before || n).multiplyBy(pixels));
+        return map.unproject(shifted, zoom);
+    });
+}
+
+function FootprintTrail({ routeCoordinates, locations, visited, player, destination, start, activeIndex }) {
     const map = useMap();
     const [step, setStep] = useState(() => mobileIcons.matches ? MOBILE_STEP : DESKTOP_STEP);
     useEffect(() => {
@@ -314,33 +353,104 @@ function FootprintTrail({ routeCoordinates, locations, visited, player, destinat
         moveend: () => setView({ zoom: map.getZoom(), bounds: map.getBounds().pad(0.3) }),
     });
 
+    const [walkingPath, setWalkingPath] = useState(null);
+    const [pathError, setPathError] = useState(false);
+    const nextIndex = locations.length && !visited.includes(activeIndex) ? activeIndex : -1;
+    const zones = useMemo(() => locations.map((_, index) => offsetSearchZone(locations, index, routeCoordinates)), [locations, routeCoordinates]);
+    const next = nextIndex >= 0 ? zones[nextIndex] : locations.length ? destination : null;
+    // Keep a stable origin between GPS updates; refresh when the player moves substantially.
+    const routeOrigin = useRef(null);
+    if (!player) routeOrigin.current = null;
+    else if (!routeOrigin.current || distanceBetween(routeOrigin.current, player) >= 50) routeOrigin.current = player;
+    const waypointKey = JSON.stringify(routeOrigin.current && next ? [routeOrigin.current, next] : []);
+    // Fetch static legs independently of GPS updates, preserving the existing stop order.
+    const staticKey = JSON.stringify(start && zones.length ? [start, ...zones, ...(destination ? [destination] : [])] : []);
+    const [staticRoutes, setStaticRoutes] = useState({ key: "", legs: [] });
+    useEffect(() => {
+        const points = JSON.parse(staticKey);
+        const controller = new AbortController();
+        const legs = [];
+        setStaticRoutes({ key: staticKey, legs: [] });
+        async function load() {
+            for (let i = 1; i < points.length; i++) {
+                if (controller.signal.aborted) return;
+                try {
+                    const route = await findWalkingRoute(points[i - 1], points[i], 0, controller.signal);
+                    if (controller.signal.aborted) return;
+                    legs.push({ index: i - 1, path: route.coordinates });
+                    setStaticRoutes({ key: staticKey, legs: [...legs] });
+                } catch { /* Never fabricate a missing pedestrian leg. */ }
+            }
+        }
+        void load();
+        return () => controller.abort();
+    }, [staticKey]);
+    const displayLegs = useMemo(() => staticRoutes.key === staticKey ? staticRoutes.legs
+        .filter(leg => leg.index !== nextIndex && !(nextIndex < 0 && leg.index === locations.length))
+        .map(leg => ({ ...leg, completed: visited.includes(leg.index), positions: offsetDisplayPath(map, leg.path, view.zoom, 20, [...staticRoutes.legs.filter(other => other.index !== leg.index).map(other => other.path), ...(walkingPath ? [walkingPath] : [])]) })) : [],
+        [staticRoutes, staticKey, nextIndex, locations.length, visited, map, view.zoom, walkingPath]);
+    useEffect(() => {
+        const points = JSON.parse(waypointKey);
+        setWalkingPath(null);
+        setPathError(false);
+        if (points.length < 2) return;
+        const controller = new AbortController();
+        findWalkingRoute(points[0], points.at(-1), 0, controller.signal, points.slice(1, -1))
+            .then(route => { if (!controller.signal.aborted) setWalkingPath(route.coordinates); })
+            .catch(() => { if (!controller.signal.aborted) setPathError(true); });
+        return () => controller.abort();
+    }, [waypointKey]);
     const segmentPrints = useMemo(() => {
         const center = view.bounds.getCenter();
         const metersPerPixel = 156543.03392 * Math.cos(center.lat * Math.PI / 180) / 2 ** view.zoom;
-
-        const prints = [];
-        if (!locations.length) {
-            // Keep the street route preview until the hunt has markers.
-            if (routeCoordinates?.length) {
-                footprintsAlong(routeCoordinates, metersPerPixel, view.bounds, false, step, prints);
-            }
-        } else if (player) {
-            // Follow the visible pins without revealing hidden stop coordinates.
-            const path = [player];
-            locations.forEach((_, index) => {
-                if (!visited.includes(index)) {
-                    path.push(offsetSearchZone(locations, index, routeCoordinates));
-                }
-            });
-            if (destination) path.push(destination);
-            footprintsAlong(path, metersPerPixel, view.bounds, false, step, prints);
+        const active = [];
+        const future = [];
+        const smaller = { size: step.size.map(value => value * 0.55), spacing: 24, strideOffset: 3 };
+        if (!locations.length && routeCoordinates?.length) {
+            footprintsAlong(routeCoordinates, metersPerPixel, view.bounds, false, step, active);
+        } else if (walkingPath?.length) {
+            footprintsAlong(walkingPath, metersPerPixel, view.bounds, false, step, active);
         }
-        return prints.filter(Boolean);
-    }, [routeCoordinates, locations, visited, player, destination, view, step]);
+        for (const leg of displayLegs) {
+            footprintsAlong(leg.positions.map(({ lat, lng }) => [lat, lng]), metersPerPixel, view.bounds, leg.completed, smaller, future);
+        }
+        // Reserve space for the active boots first; suppress colliding future artwork.
+        // Screen-space collision checks also cover repeated same-direction streets.
+        const accepted = [];
+        const cells = new Map();
+        const cellSize = 40;
+        function add(print, size) {
+            if (!print) return;
+            const p = map.project(print.position, view.zoom);
+            const radius = Math.max(...size) / 2 + 1;
+            const x = Math.floor(p.x / cellSize), y = Math.floor(p.y / cellSize);
+            for (let dx = -1; dx <= 1; dx++) {
+                for (let dy = -1; dy <= 1; dy++) {
+                    for (const other of cells.get(`${x + dx}:${y + dy}`) || []) {
+                        if (p.distanceTo(other.p) < radius + other.radius) return;
+                    }
+                }
+            }
+            const key = `${x}:${y}`;
+            if (!cells.has(key)) cells.set(key, []);
+            cells.get(key).push({ p, radius });
+            accepted.push({ ...print, stride: accepted.length, size });
+        }
+        active.forEach(print => {
+            if (!print) return;
+            const p = map.project(print.position, view.zoom);
+            const key = `${Math.floor(p.x / cellSize)}:${Math.floor(p.y / cellSize)}`;
+            if (!cells.has(key)) cells.set(key, []);
+            cells.get(key).push({ p, radius: Math.max(...step.size) / 2 + 1 });
+            accepted.push({ ...print, stride: accepted.length, size: step.size });
+        });
+        future.forEach(print => add(print, smaller.size));
+        return accepted;
+    }, [routeCoordinates, locations, walkingPath, view, step, displayLegs, map]);
 
-    return segmentPrints.map(({ stride, ...print }) => (
-        <Footprint key={stride} {...print} size={step.size} />
-    ));
+    return <>{pathError && player && <Marker position={player} opacity={0} interactive={false}><Tooltip permanent direction="top">Walking path unavailable; use marked pedestrian crossings.</Tooltip></Marker>}{segmentPrints.map(({ stride, ...print }) => (
+        <Footprint key={stride} {...print} />
+    ))}</>;
 }
 
 function MapRouteBounds({ routeCoordinates }) {
@@ -355,17 +465,17 @@ function MapRouteBounds({ routeCoordinates }) {
     return null;
 }
 
-async function findWalkingRoute(origin, destination, variant, signal) {
+async function findWalkingRoute(origin, destination, variant, signal, via = []) {
     const controller = new AbortController();
     const timeoutId = setTimeout(() => controller.abort(), API_TIMEOUT_MS);
     const abort = () => controller.abort();
     if (signal?.aborted) abort();
     signal?.addEventListener("abort", abort, { once: true });
-    const coordinates = `${origin[1]},${origin[0]};${destination[1]},${destination[0]}`;
+    const coordinates = [origin, ...via, destination].map(([lat, lon]) => `${lon},${lat}`).join(";");
 
     try {
         const response = await fetch(
-            `${WALKING_ROUTE_URL}/${coordinates}?overview=full&geometries=geojson&steps=false&alternatives=true`,
+            `${WALKING_ROUTE_URL}/${coordinates}?overview=full&geometries=geojson&steps=false&alternatives=${via.length ? "false" : "true"}`,
             { signal: controller.signal, cache: "no-store" }
         );
         if (!response.ok) throw new Error(`Walking route request failed (${response.status}).`);
@@ -501,7 +611,19 @@ function App() {
     const closeHelp = useRef(null);
     const [panelOpen, setPanelOpen] = useState(false);
     const [phase, setPhase] = useState("setup");
-    const [address, setAddress] = useState("");
+    const [startedAt, setStartedAt] = useState(null);
+    const [elapsed, setElapsed] = useState(0);
+    useEffect(() => {
+        if (phase !== "hunt" || startedAt === null) return;
+        const tick = () => setElapsed(Math.max(0, Math.floor((Date.now() - startedAt) / 1000)));
+        tick();
+        const timer = window.setInterval(tick, 1000);
+        return () => window.clearInterval(timer);
+    }, [phase, startedAt]);
+    const timerLabel = `${elapsed >= 3600 ? `${String(Math.floor(elapsed / 3600)).padStart(2, "0")}:` : ""}${String(Math.floor(elapsed / 60) % 60).padStart(2, "0")}:${String(elapsed % 60).padStart(2, "0")}`;
+    const [setupStep, setSetupStep] = useState(1);
+    const [walkMode, setWalkMode] = useState(null);
+    const [returnHome, setReturnHome] = useState(true);
     const [destinationAddress, setDestinationAddress] = useState("");
     const [startPosition, setStartPosition] = useState(null);
     const locationRequest = useRef(0);
@@ -562,6 +684,8 @@ function App() {
                 ? 1
                 : 0;
     const unlockedClues = Math.max(1, nearbyClues, savedClueLevel);
+    const [cluePage, setCluePage] = useState(0);
+    useEffect(() => setCluePage(0), [activeIndex, huntId]);
     const totalHints = activeLocation?.clues.filter(Boolean).length ?? 0;
     const visibleHints = activeLocation?.clues.slice(0, unlockedClues).filter(Boolean).length ?? 0;
     const isComplete = phase === "hunt" && visited.length === locations.length;
@@ -621,13 +745,21 @@ function App() {
                 setStopCount(Number(hunt.num_sites) || stops.length);
                 if (hasStart) setStartPosition(restoredStart);
                 setHasLiveFix(false);
+                setNotice("");
+                setStartedAt(huntStartTime(hunt.id));
                 setPhase("hunt");
             } catch (error) {
                 if (cancelled) return;
-                if (/not found|\(404\)/i.test(error.message)) {
+                if (error.status === 404 || /not found|\(404\)/i.test(error.message)) {
                     clearActiveHuntId();
+                    setHuntId(null);
+                    setLocations([]);
+                    setNotice("");
+                    setPhase("setup");
+                    setSetupStep(1);
+                    setPanelOpen(true);
                 } else {
-                    setNotice("Could not restore your hunt. Refresh to try again.");
+                    setNotice("Saved hunt temporarily unavailable. You can start a new hunt or retry when connected.");
                 }
             } finally {
                 if (!cancelled) setRestoring(false);
@@ -661,7 +793,6 @@ function App() {
                     if (needsInitialLocation.current) {
                         needsInitialLocation.current = false;
                         setStartPosition(position);
-                        setAddress("Current location");
                         setLocateTick((tick) => tick + 1);
                     }
                     setAccuracy(coords.accuracy);
@@ -726,7 +857,6 @@ function App() {
                     setLocateTick((tick) => tick + 1);
                     if (phase !== "hunt") {
                         setStartPosition(position);
-                        setAddress("Current location");
                         selectedPlaces.current.start = null;
                         if (selectedPlaces.current.destination) {
                             void previewDestination(selectedPlaces.current.destination.label, position);
@@ -757,17 +887,16 @@ function App() {
         locateMe(true);
     }, [restoring, phase]);
 
-    const resolveAddress = async (signal) => {
-        const query = address.trim();
-        if (!query) {
-            throw new Error("Enter a starting address or use your current location.");
-        }
-        if (query === "Current location") {
-            if (startPosition) return startPosition;
-            throw new Error("Enter an address or use your current location.");
-        }
-
-        return resolveGeocodedAddress(query, "start", signal);
+    const resolveAddress = async () => {
+        if (!navigator.geolocation) throw new Error("Location services are required to start a hunt.");
+        return new Promise((resolve, reject) => {
+            const success = ({ coords }) => resolve([coords.latitude, coords.longitude]);
+            const failure = error => reject(new Error(`Could not get your current location: ${error.message}`));
+            navigator.geolocation.getCurrentPosition(success, error => {
+                if (error.code === 3) navigator.geolocation.getCurrentPosition(success, failure, { ...GPS_OPTIONS, enableHighAccuracy: false, timeout: 25000 });
+                else failure(error);
+            }, GPS_OPTIONS);
+        });
     };
 
     const resolveGeocodedAddress = async (value, label, signal) => {
@@ -823,7 +952,6 @@ function App() {
         setNotice("");
         if (label === "start") {
             const origin = [place.latitude, place.longitude];
-            setAddress(place.label);
             setStartPosition(origin);
             if (destinationAddress.trim()) void previewDestination(destinationAddress, origin);
         } else {
@@ -836,6 +964,7 @@ function App() {
     const playRound = ({ hunt, stops, selectedTheme, route, destination }) => {
         setOffer(null);
         setNotice("");
+        setPanelOpen(true);
         setLocations(stops);
         setGameType(selectedTheme);
         setActiveIndex(0);
@@ -844,6 +973,8 @@ function App() {
         setSavedClueLevel(1);
         setRouteCoordinates(route?.coordinates || null);
         setDestinationPosition(destination);
+        setElapsed(0);
+        setStartedAt(huntStartTime(hunt.id, true));
         setPhase("hunt");
         saveActiveHunt(hunt.id, route?.coordinates, destination);
     };
@@ -857,7 +988,7 @@ function App() {
             setBusy(false);
             return;
         }
-        const miles = expand ? Math.min(8, Number(distance) + 1) : Number(distance);
+        const miles = expand && (!offer.destination || walkMode === "loop") ? Math.min(10, Number(distance) + 1) : Number(distance);
         setDistance(miles);
         setHuntId(null);
         setOffer(null);
@@ -866,6 +997,7 @@ function App() {
 
     const startHunt = async (event, miles = distance, expanded = false) => {
         event?.preventDefault();
+        setPanelOpen(true);
         cancelPreview();
         clearActiveHuntId();
         setPlaceChoices(null);
@@ -887,11 +1019,13 @@ function App() {
             if (start.status === "rejected") throw start.reason;
             if (end.status === "rejected") throw end.reason;
             const position = start.value;
-            const destination = end.value;
+            const totalDistance = walkMode === "loop";
+            const roundTrip = totalDistance && returnHome;
+            const destination = roundTrip ? position : end.value;
             setStartPosition(position);
             setPlayerPosition(position);
             setHasLiveFix(false);
-            const route = destination
+            let route = destination && !roundTrip
                 ? await findWalkingRoute(position, destination, routeVariant)
                 : null;
             setDestinationPosition(destination);
@@ -902,7 +1036,7 @@ function App() {
                 body: JSON.stringify({
                     start_latitude: String(position[0]),
                     start_longitude: String(position[1]),
-                    distance: String(miles),
+                    distance: String(route ? Math.min(20, Math.max(0.1, route.distance / 1609.344)) : miles),
                     num_sites: String(stopCount),
                     game_type: selectedTheme,
                 }),
@@ -917,12 +1051,26 @@ function App() {
                     timeoutMs: GENERATE_TIMEOUT_MS,
                     body: JSON.stringify({
                         expanded,
+                        round_trip: roundTrip,
+                        total_distance: totalDistance,
                         previous_names: previousNames.current,
                         route_coordinates: route ? thinRouteCoordinates(route.coordinates) : undefined,
                     }),
                 });
                 const stops = normalizeLocations(await apiRequest(`/hunts/${hunt.id}/locations`));
                 if (!stops.length) throw new Error("No valid stops were returned for this hunt.");
+                if (totalDistance) {
+                    // Verify the displayed search-zone route before offering the hunt.
+                    const zones = stops.map((_, i) => offsetSearchZone(stops, i, null));
+                    const points = [position, ...zones, ...(roundTrip ? [position] : [])];
+                    const legs = await Promise.all(points.slice(1).map((end, i) => findWalkingRoute(points[i], end, 0)));
+                    const total = legs.reduce((sum, leg) => sum + leg.distance, 0);
+                    if (!Number.isFinite(total) || total > Number(miles) * 1609.344) {
+                        throw new Error("This route exceeds your total walking distance. Try fewer stops or a longer distance.");
+                    }
+                    // Store the return destination without changing search-zone placement.
+                    route = null;
+                }
                 previousNames.current = [...new Set([...stops.map(stop => stop.name), ...previousNames.current])].slice(0, 60);
                 const round = { hunt, stops, selectedTheme, route, destination, expanded };
                 if (generation?.status === "short" || stops.length < Number(stopCount)) {
@@ -938,6 +1086,7 @@ function App() {
             }
         } catch (error) {
             setPlaceChoices(error.choices || null);
+            if (error.choices) setSetupStep(3);
             setNotice(error.error || error.message || "Unable to start a hunt right now.");
         } finally {
             setBusy(false);
@@ -980,7 +1129,7 @@ function App() {
             setNotice("");
             return true;
         } catch {
-            setNotice("Couldn't delete this hunt. Check your connection and tap End Hunt to retry.");
+            setNotice("Couldn't delete this hunt. Check your connection and tap Clock out to retry.");
             return false;
         } finally {
             deleting.current = false;
@@ -992,6 +1141,15 @@ function App() {
         if (!await deleteActiveHunt()) return;
         cancelPreview();
         setPhase("setup");
+        setStartedAt(null);
+        setElapsed(0);
+        setSetupStep(1);
+        setWalkMode(null);
+        setReturnHome(true);
+        setDestinationAddress("");
+        selectedPlaces.current.destination = null;
+        setPlaceChoices(null);
+        setOffer(null);
         setLocations([]);
         clearActiveHuntId();
         setVisited([]);
@@ -1011,8 +1169,8 @@ function App() {
     const focusKey = phase === "hunt" ? `${huntId}-${activeIndex}` : "setup";
 
     useEffect(() => {
-        setPanelOpen(isComplete);
-    }, [phase, isComplete]);
+        setPanelOpen(phase === "hunt");
+    }, [phase, isComplete, activeIndex, huntId]);
 
     // Keep controls within the visible area during pinch zoom and keyboard use.
     useEffect(() => {
@@ -1049,7 +1207,7 @@ function App() {
                 </defs>
             </svg>
             <section className="workspace" {...(showHowToPlay ? { inert: "" } : {})}>
-                <aside className="side-panel">
+                <aside className={`side-panel${phase === "setup" ? " setup-panel" : ` active-hunt-panel${panelOpen ? "" : " hunt-collapsed"}`}`}>
                     <header className="topbar">
                         <a className="wordmark" href="/" aria-label="Games Afoot home">
                             <img src="/GamesAfoot.svg" alt="Games Afoot" />
@@ -1062,6 +1220,7 @@ function App() {
                             type="button"
                             aria-expanded={panelOpen}
                             aria-controls="hunt-controls"
+                            disabled={phase === "setup" && busy}
                             onClick={() => setPanelOpen(open => !open)}
                         >
                             {panelOpen ? "Map" : phase === "setup" ? "Setup" : isComplete ? "Score" : "Clues"}
@@ -1076,13 +1235,10 @@ function App() {
                             <i aria-hidden="true">/</i>
                             <span className={unit === "metric" ? "active" : ""}>KM</span>
                         </button>
-                        <button
-                            className="about-link"
-                            type="button"
-                            onClick={() => setShowHowToPlay(true)}
-                        >
-                            How to play
-                        </button>
+                        {phase === "hunt" && <div className="hunt-toolbar-end">
+                            <span className="hunt-timer" role="timer" aria-label="Elapsed hunt time"><span aria-hidden="true">⏱</span> {timerLabel}</span>
+                            <button className="clock-out" type="button" disabled={busy} onClick={resetHunt}>Clock out</button>
+                        </div>}
                     </div>
                     {phase === "setup" ? (
                         <div id="hunt-controls" key={focusKey} className={`setup-content control-body${panelOpen ? " expanded" : ""}`}>
@@ -1095,79 +1251,32 @@ function App() {
                                         onClick={() => playRound(offer)}>
                                         Start with {offer.stops.length} {offer.stops.length === 1 ? "stop" : "stops"}
                                     </button>
-                                    <button type="button" className="quiet-button" disabled={busy || Number(distance) >= 8}
+                                    <button type="button" className="quiet-button" disabled={busy || ((!offer.destination || walkMode === "loop") && Number(distance) >= 10)}
                                         onClick={() => retryOffer(true)}>
-                                        {Number(distance) >= 8 ? "Maximum walking distance reached" : "Expand walking distance"}
+                                        {offer.destination && walkMode !== "loop" ? "Expand search along route" : Number(distance) >= 10 ? "Maximum walking distance reached" : "Expand walking distance"}
                                     </button>
                                     <button type="button" className="quiet-button" disabled={busy}
                                         onClick={() => retryOffer(false)}>Search again</button>
                                 </section>
                             ) : (
-                            <form className="setup-form" onSubmit={startHunt}>
-                                <label className="field-label" htmlFor="start-point">START ADDRESS</label>
-                                <div className="location-field">
-                                    <span className="field-icon" aria-hidden="true">⌖</span>
-                                    <AddressCombobox
-                                        apiBase={API_BASE}
-                                        disabled={busy}
-                                        id="start-point"
-                                        matches={placeChoices?.label === "start" ? placeChoices.matches : null}
-                                        onSelect={place => choosePlace("start", place)}
-                                        value={address}
-                                        onChange={(event) => {
-                                            needsInitialLocation.current = false;
-                                            locationRequest.current += 1;
-                                            cancelPreview();
-                                            selectedPlaces.current.start = null;
-                                            setPlaceChoices(null);
-                                            setNotice("");
-                                            setAddress(event.target.value);
-                                            setStartPosition(null);
-                                            setRouteCoordinates(null);
-                                        }}
-                                        placeholder="Address, neighborhood, or landmark"
-                                        required
-                                    />
-                                </div>
-                                {/* <button className="gps-link" disabled={busy} type="button" onClick={() => locateMe()}>
-                                    <img src="/gamesafoot-icon.png" alt="" /> Use my current location
-                                </button> */}
-
-                                <label className="field-label destination-label" htmlFor="destination-point">
-                                    DESTINATION <span>OPTIONAL</span>
-                                </label>
-                                <div className="location-field">
-                                    <span className="field-icon" aria-hidden="true">●</span>
-                                    <AddressCombobox
-                                        apiBase={API_BASE}
-                                        disabled={busy}
-                                        id="destination-point"
-                                        distanceFrom={startPosition && (place => distanceBetween(startPosition, [place.latitude, place.longitude]))}
-                                        formatDistance={meters => formatDistance(meters, unit)}
-                                        matches={placeChoices?.label === "destination" ? placeChoices.matches : null}
-                                        onSelect={place => choosePlace("destination", place)}
-                                        value={destinationAddress}
-                                        onChange={(event) => {
-                                            cancelPreview();
-                                            selectedPlaces.current.destination = null;
-                                            setPlaceChoices(null);
-                                            setDestinationAddress(event.target.value);
-                                            setDestinationPosition(null);
-                                            setRouteCoordinates(null);
-                                            setNotice("");
-                                        }}
-                                        onBlur={(event) => {
-                                            if (event.relatedTarget?.type !== "submit" && !selectedPlaces.current.destination && !placeChoices) {
-                                                void previewDestination(event.currentTarget.value);
-                                            }
-                                        }}
-                                        placeholder="Address or place name"
-                                    />
-                                </div>
-
-                                <label className="field-label theme-label" htmlFor="theme">THEME</label>
+                            <form className="setup-form setup-wizard" onSubmit={event => {
+                                event.preventDefault();
+                                if (busy || restoring) return;
+                                if (setupStep === 1 && (themeChoice !== CUSTOM_THEME || customTheme.trim())) setSetupStep(2);
+                                else if (setupStep === 2 && walkMode) setSetupStep(3);
+                                else if (setupStep === 3 && (walkMode !== "destination" || destinationAddress.trim())) setSetupStep(4);
+                                else if (setupStep === 4) void startHunt(event);
+                            }}>
+                                {setupStep > 1 && <div className="wizard-nav">
+                                    <button type="button" disabled={busy} onClick={() => { setNotice(""); setSetupStep(step => step - 1); }}>← Back</button>
+                                    <p className="field-label wizard-step">STEP {setupStep} OF 4</p>
+                                    <span>{setupStep === 2 ? "Walking style" : setupStep === 4 ? "Stops" : walkMode === "loop" ? "Total distance" : walkMode === "distance" ? "Distance" : "Destination"}</span>
+                                </div>}
+                                {setupStep === 1 && <p className="field-label wizard-step">STEP 1 OF 4</p>}
+                                {setupStep === 1 && <>
+                                    <h2>Choose a theme</h2>
                                 <select
-                                    id="theme"
+                                    id="theme" aria-label="Choose a theme"
                                     value={themeChoice}
                                     onChange={(event) => setThemeChoice(event.target.value)}
                                 >
@@ -1197,8 +1306,63 @@ function App() {
                                     </div>
                                 )}
 
+                                </>}
+                                {setupStep === 2 && <>
+                                    <h2>Walking style?</h2>
+                                    <div className="wizard-options">
+                                        {[["distance", "Aimlessly"], ["destination", "On a mission"], ["loop", "Going the distance"]].map(([mode, label]) => <button
+                                            key={mode} type="button" aria-pressed={walkMode === mode} disabled={busy}
+                                            onClick={() => {
+                                                setWalkMode(mode);
+                                                setSetupStep(3);
+                                                setNotice("");
+                                                if (mode !== "destination") {
+                                                    cancelPreview();
+                                                    setDestinationAddress("");
+                                                    selectedPlaces.current.destination = null;
+                                                    setDestinationPosition(null);
+                                                    setRouteCoordinates(null);
+                                                    setPlaceChoices(null);
+                                                }
+                                            }}>{label}</button>)}
+                                    </div>
+                                    
+                                </>}
+                                {setupStep === 3 && <>
+                                    <h2>{walkMode === "destination" ? "Where are you walking to?" : walkMode === "loop" ? "How far are you walking?" : "Where does the sidewalk end?"}</h2>
+                                    {walkMode === "destination" ? <>
+                                <div className="location-field">
+                                    <span className="field-icon" aria-hidden="true">●</span>
+                                    <AddressCombobox
+                                        apiBase={API_BASE}
+                                        disabled={busy}
+                                        id="destination-point"
+                                        distanceFrom={startPosition && (place => distanceBetween(startPosition, [place.latitude, place.longitude]))}
+                                        formatDistance={meters => formatDistance(meters, unit)}
+                                        matches={placeChoices?.label === "destination" ? placeChoices.matches : null}
+                                        onSelect={place => choosePlace("destination", place)}
+                                        value={destinationAddress}
+                                        onChange={(event) => {
+                                            cancelPreview();
+                                            selectedPlaces.current.destination = null;
+                                            setPlaceChoices(null);
+                                            setDestinationAddress(event.target.value);
+                                            setDestinationPosition(null);
+                                            setRouteCoordinates(null);
+                                            setNotice("");
+                                        }}
+                                        onBlur={(event) => {
+                                            if (event.relatedTarget?.type !== "submit" && !selectedPlaces.current.destination && !placeChoices) {
+                                                void previewDestination(event.currentTarget.value);
+                                            }
+                                        }}
+                                        placeholder="Address or place name"
+                                    />
+                                </div>
+
+                                    </> : <>
                                 <div className="range-row">
-                                    <label className="field-label" htmlFor="distance">WALKING DISTANCE</label>
+                                    <label className="field-label" htmlFor="distance">{walkMode === "loop" ? "TOTAL WALKING DISTANCE" : "ROAM RADIUS"}</label>
                                     <output htmlFor="distance">
                                         {unit === "imperial" ? distance : (distance * 1.609344).toFixed(1)}
                                         <small>{unit === "imperial" ? "mi" : "km"}</small>
@@ -1209,34 +1373,43 @@ function App() {
                                     id="distance"
                                     type="range"
                                     min="1"
-                                    max="8"
+                                    max="10"
                                     value={distance}
                                     onChange={(event) => setDistance(event.target.value)}
                                 />
+                                {walkMode === "loop" && <>
+                                    <div className="wizard-options" role="group" aria-label="Trip type">
+                                        <button type="button" aria-pressed={!returnHome} onClick={() => setReturnHome(false)} disabled={busy}>One-way</button>
+                                        <button type="button" aria-pressed={returnHome} onClick={() => setReturnHome(true)} disabled={busy}>Round-trip</button>
+                                    </div>
+                                    <p>{returnHome ? "Includes returning to your starting position." : "Ends at your final discovery."}</p>
+                                </>}
                                 <div className="range-ends">
                                     <span>{unit === "imperial" ? "1 mile" : "1.6 km"}</span>
-                                    <span>{unit === "imperial" ? "8 miles" : "12.9 km"}</span>
+                                    <span>{unit === "imperial" ? "10 miles" : "16.1 km"}</span>
                                 </div>
 
-                                <div className="range-row stop-row">
-                                    <label className="field-label" htmlFor="stops">STOPS</label>
-                                    <select id="stops" value={stopCount} onChange={(event) => setStopCount(event.target.value)}>
-                                        {[3, 4, 5, 6].map((count) => (
-                                            <option key={count} value={count}>{count} stops</option>
+                                    </>}
+                                </>}
+                                {setupStep === 4 && <>
+                                    <h2>How many spots, stops, and plots?</h2>
+                                    <select id="stops" aria-label="Number of stops" value={stopCount} onChange={(event) => setStopCount(event.target.value)}>
+                                        {[1, 2, 3, 4, 5, 6].map((count) => (
+                                            <option key={count} value={count}>{count}</option>
                                         ))}
                                     </select>
-                                </div>
-
+                                </>}
                                 {notice && <p ref={panelNotice} className="notice" role="alert">{notice}</p>}
-                                <button className="primary-button" type="submit" disabled={busy || restoring}>
-                                    {restoring ? "Restoring hunt…" : busy ? "Creating hunt…" : "Start Hunt"} <span aria-hidden="true">→</span>
-                                </button>
+                                {setupStep !== 2 && <button className="primary-button" type="submit" disabled={busy || restoring ||
+                                    (setupStep === 3 && walkMode === "destination" && !destinationAddress.trim()) ||
+                                    (setupStep === 1 && themeChoice === CUSTOM_THEME && !customTheme.trim())}>
+                                    {restoring ? "Restoring hunt…" : busy ? "Creating hunt…" : setupStep < 4 ? "Next" : "Start hunt"} <span aria-hidden="true">→</span>
+                                </button>}
                             </form>
                             )}
                         </div>
                     ) : (
                         <div id="hunt-controls" key={focusKey} className={`hunt-content control-body${panelOpen ? " expanded" : ""}`}>
-                            {huntId != null && <p className="eyebrow">HUNT {huntId}</p>}
                             {isComplete ? (
                                 <>
                                     <h1>Hunt complete</h1>
@@ -1254,81 +1427,21 @@ function App() {
                                     {locations.length < stopCount && (
                                         <p role="status">Found {locations.length} of {stopCount} requested stops. This shorter hunt is ready to play.</p>
                                     )}
-                                    <div className="hunt-summary">
-                                        <span className="summary-tag">{gameType}</span>
-                                        <span className="summary-tag">
-                                            {destinationPosition ? "Destination walk" : unit === "imperial" ? `${distance} MILE LOOP` : `${(distance * 1.609344).toFixed(1)} KM LOOP`}
-                                        </span>
-                                    </div>
-                                    <div
-                                        className="step-progress"
-                                        aria-label={`${visited.length + 1} of ${locations.length} stops`}
-                                        style={/** @type {React.CSSProperties & {"--steps": number}} */ ({ "--steps": locations.length })}
-                                    >
-                                        {locations.map((location, index) => (
-                                            <span
-                                                key={location.id ?? index}
-                                                className={visited.includes(index) ? "complete" : index === activeIndex ? "active" : ""}
-                                            >
-                                                {visited.includes(index) ? "✓" : index + 1}
-                                            </span>
-                                        ))}
-                                    </div>
-                                    <div className="progress-heading">
-                                        <p className="eyebrow"><span>STOP {String(activeIndex + 1).padStart(2, "0")}</span> OF {String(locations.length).padStart(2, "0")}</p>
-                                        <strong>{score}<small> PTS</small></strong>
-                                    </div>
-                                    <div className="progress-track" aria-label={`${visited.length} of ${locations.length} stops complete`}>
-                                        <span style={{ width: `${(visited.length / locations.length) * 100}%` }} />
-                                    </div>
-                                    <h1 className="stop-title">
-                                        {unlockedClues >= 3 ? activeLocation.name : "Next location"}
-                                    </h1>
-                                    <p className="distance-readout">
-                                        <span className={`distance-dot ${isNear ? "distance-dot--near" : ""}`} />
-                                        <strong className="distance-badge">
-                                            {playerPosition ? `${formatDistance(activeDistance, unit)} ${activeDistance > Math.max(15, accuracy || 0) ? bearingLabel(playerPosition, activeLocation) + " " : ""}from you` : "Waiting for your location"}
-                                        </strong>
+                                    <p className="distance-readout live-proximity" aria-live="off" style={{color: !playerPosition ? "inherit" : activeDistance * 3.28084 <= 50 ? "#24834b" : activeDistance * 3.28084 <= 200 ? "#9b7500" : "#c43c35"}}>
+                                        {playerPosition ? `Location ${activeIndex + 1} is ${formatDistance(activeDistance, unit)} ${activeDistance > 0 ? bearingLabel(playerPosition, activeLocation) + " " : ""}from you` : "Waiting for your location"}
                                     </p>
-
-                                    <details className="clue-card" open aria-live="polite">
-                                        <summary className="card-kicker"><span>YOUR CLUES</span><span>{visibleHints} / {totalHints} REVEALED</span></summary>
-                                        {!totalHints && <p role="status">This saved stop has no usable clues. You can still follow the map to reach it.</p>}
-                                        {activeLocation.clues.map((clue, index) => {
-                                            if (!clue) return null;
-                                            const isUnlocked = index < unlockedClues;
-                                            const clueNumber = activeLocation.clues.slice(0, index + 1).filter(Boolean).length;
-                                            const unlockDistances = [1200, 400, 120];
-                                            return isUnlocked ? (
-                                                <div className="revealed-clue" key={`${activeLocation.id}-${index}`}>
-                                                    <p><b>CLUE {clueNumber}</b><br />{localizeClue(clue, unit)}</p>
-                                                </div>
-                                            ) : (
-                                                <div className="locked-clue" key={`${activeLocation.id}-${index}`}>
-                                                    <p>
-                                                        <b>CLUE {clueNumber}</b><br />
-                                                        Unlock within {formatDistance(unlockDistances[index], unit)}.
-                                                    </p>
-                                                    <span className="lock-symbol" aria-hidden="true">⌑</span>
-                                                </div>
-                                            );
-                                        })}
-                                        {visibleHints < totalHints && (
-                                            <p className="next-clue-note">Get closer to uncover the next hint.</p>
-                                        )}
-                                    </details>
-
-                                    <div className={`arrival-card ${isNear ? "arrival-card--ready" : ""}`}>
-                                        <span className="arrival-symbol">{isNear ? "✳" : "↗"}</span>
-                                        <p>{isNear ? "Within 25 feet." : "Approach the search zone."}<small>{isNear ? activeLocation.description : "The exact location appears when found."}</small></p>
-                                    </div>
-                                    <button className="primary-button" type="button" onClick={() => completeStop()} disabled={!isNear}>
-                                        {isNear
-                                            ? "Mark this discovery"
-                                            : unit === "imperial"
-                                                ? "Get within 25 ft"
-                                                : "Get within 7.62 m"} <span aria-hidden="true">→</span>
-                                    </button>
+                                    <section className="clue-card single-clue" aria-label="Your clues">
+                                        <div className="card-kicker"><span>YOUR CLUES</span><div className="clue-nav">
+                                            <button type="button" aria-label="Previous clue" disabled={cluePage === 0} onClick={() => setCluePage(p => p - 1)}>‹</button>
+                                            <span>Clue {Math.min(cluePage + 1, totalHints)} of {totalHints}</span>
+                                            <button type="button" aria-label="Next clue" disabled={cluePage + 1 >= totalHints} onClick={() => setCluePage(p => p + 1)}>›</button>
+                                        </div></div>
+                                        <div className="clue-dots" aria-hidden="true">{Array.from({length: totalHints}, (_, i) => <span key={i} className={i === cluePage ? "active" : ""} />)}</div>
+                                        {!totalHints ? <p>No clues available for this stop.</p> : <p>{cluePage < visibleHints ? localizeClue(activeLocation.clues.filter(Boolean)[cluePage], unit) : `Unlock within ${formatDistance([1200, 400, 120][cluePage] ?? 120, unit)}.`}</p>}
+                                        <button className="primary-button" type="button" onClick={() => completeStop()} disabled={!isNear}>
+                                            {`Press within ${unit === "imperial" ? "25 ft" : "7.62 m"} of location ${activeIndex + 1}`} <span aria-hidden="true">→</span>
+                                        </button>
+                                    </section>
                                     {isInGpsFallback && (
                                         <button className="gps-confirm-button" type="button" onClick={() => completeStop(true)}>
                                             GPS drifting? Confirm I'm here
@@ -1337,7 +1450,6 @@ function App() {
                                 </>
                             )}
                             {notice && <p ref={panelNotice} className="notice" role="status">{notice}</p>}
-                            <button className="quiet-button" type="button" disabled={busy} onClick={resetHunt}>End Hunt</button>
                         </div>
                     )}
                 </aside>
@@ -1359,10 +1471,12 @@ function App() {
                         {(routeCoordinates || locations.length > 0) && (
                             <FootprintTrail
                                 player={playerPosition || startPosition}
-                                destination={destinationPosition || startPosition}
+                                destination={destinationPosition}
                                 routeCoordinates={routeCoordinates}
                                 locations={locations}
                                 visited={visited}
+                                start={startPosition}
+                                activeIndex={activeIndex}
                             />
                         )}
                         {destinationPosition && (
@@ -1418,6 +1532,12 @@ function App() {
                 </section>
             </section>
 
+            {phase === "setup" && (busy || restoring) && (
+                <div className="hunt-loading-pill" role="status" aria-live="polite">
+                    {restoring ? "Restoring hunt…" : "Creating hunt…"}
+                </div>
+            )}
+
             {showHowToPlay && (
                 <div
                     className="modal-backdrop"
@@ -1442,9 +1562,9 @@ function App() {
                         </button>
                         <h2 id="how-to-title">How to play</h2>
                         <ol>
-                            <li>Enter a starting address or use your current location.</li>
+                            <li>Your hunt starts at your current location.</li>
                             <li>Optionally add a destination to play along a walking route.</li>
-                            <li>Choose a theme, distance, and number of stops. Clues unlock as you approach.</li>
+                            <li>Choose a theme, roam radius or destination, and number of stops. Clues unlock as you approach.</li>
                             <li>Get within 25 feet to find a stop. If GPS drifts, confirm within 50 feet.</li>
                         </ol>
                     </section>

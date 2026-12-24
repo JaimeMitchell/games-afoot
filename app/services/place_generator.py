@@ -1865,6 +1865,8 @@ def _live_candidate(place, origin, radius, route, limit):
 
 def _catalog_stops(local, count, route, theme):
     """Select again if a record lacks three distinct, grounded hints."""
+    if selection.round_trip_budget.get() is not None:
+        local = sorted(local, key=lambda p: p["distance"])
     pool = local[:60]
     used, ready = set(), {}
     reserves = iter(local[60:])
@@ -1997,8 +1999,10 @@ def _generate_places(latitude, longitude, distance_miles, count, game_type, rout
     pool = sorted(candidates, key=rank, reverse=True)[:count * 3]
     _enrich(profiles + pool)
     candidates.extend(p for p in profiles if p.get("overview") and _relevant(p, key))
-    if ready and not candidates:
+    if ready and not candidates and selection.round_trip_budget.get() is None:
         return ready
+    if selection.round_trip_budget.get() is not None:
+        LOGGER.warning("Round-trip discovery: catalog=%d live=%d prepared=%d sources=%s", len(local), len(candidates), len(ready), [(k[0], len(results.get(k) or [])) for k in tasks])
     candidates = selection.merge(local + candidates, _distance_meters)
     # Keep verified registry entries with usable source text. Administrative
     # boilerplate alone cannot support three clues and should not incur API calls.
@@ -2016,7 +2020,8 @@ def _generate_places(latitude, longitude, distance_miles, count, game_type, rout
     # forward progress and spacing remain hard constraints in selection.choose.
     for place in candidates:
         place["_score"] = rank(place) + secrets.randbelow(1500) / 100
-    pool = sorted(candidates, key=lambda p: (not p["_repeat"], p["_score"]), reverse=True)[:count * 3]
+    pool = (sorted(candidates, key=lambda p: p["distance"])[:60] if selection.round_trip_budget.get() is not None
+            else sorted(candidates, key=lambda p: (not p["_repeat"], p["_score"]), reverse=True)[:count * 3])
     prepared = {selection.stop_key(p) for p in ready}
     pool.extend(p for p in candidates if selection.stop_key(p) in prepared and p not in pool)
     try:

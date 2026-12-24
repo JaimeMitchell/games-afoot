@@ -1,5 +1,8 @@
 """Rank verified candidates, then choose compatible walking sequences."""
 import re
+from contextvars import ContextVar
+
+round_trip_budget = ContextVar("round_trip_budget", default=None)
 import unicodedata
 from . import themes
 
@@ -78,6 +81,9 @@ def score(p, theme, facts, limit, radius):
 
 def choose(pool, count, route, distance, ready=()):
     """Bound the search while preserving alternative forward paths and validated stops."""
+    budget = round_trip_budget.get()
+    if budget is not None:
+        return choose_round_trip(pool, count, distance, budget)
     order = sorted(pool, key=lambda p: (p["route_progress"], -distance(point(p), route[-1])) if route else p["distance"])
     remaining = [distance(point(p), route[-1]) for p in order] if route else []
     gaps = [[distance(point(p), point(q)) for q in order] for p in order]
@@ -100,3 +106,111 @@ def choose(pool, count, route, distance, ready=()):
             del bucket[80:]
     best = next(states[n][0] for n in range(count, -1, -1) if states.get(n))
     return [order[i] for i in best[3]]
+
+
+def order_open(origin_lat, origin_lon, stops, distance_func, return_to_start=False, destination=None, max_meters=None):
+    """Exact shortest sequence over the selected stops, using walking distances only."""
+    import math
+    import requests
+    points = [(origin_lat, origin_lon)] + [point(stop) for stop in stops]
+    if destination is not None:
+        points.append(tuple(destination))
+    matrix = walking_matrix(points)
+    order, cost = shortest_order(matrix, len(stops), 0 if return_to_start else len(points)-1 if destination is not None else None)
+    if order is None:
+        raise ValueError("No connected walking route for these stops. Please search again.")
+    if max_meters is not None and cost > max_meters:
+        raise ValueError("These stops exceed your total walking distance. Try fewer stops, a different theme, or a longer distance.")
+    return [stops[i - 1] for i in order]
+
+
+def shortest_order(matrix, n, end=None):
+    import math
+    # Held-Karp: exact optimum, including asymmetric walking distances.
+    states = {(0, 0): (0, ())}
+    for mask in range(1 << n):
+        for last in range(n + 1):
+            if (mask, last) not in states:
+                continue
+            cost, path = states[mask, last]
+            for nxt in range(1, n + 1):
+                bit = 1 << (nxt - 1)
+                if mask & bit or not math.isfinite(matrix[last][nxt]):
+                    continue
+                key = (mask | bit, nxt)
+                candidate = (cost + matrix[last][nxt], path + (nxt,))
+                if key not in states or candidate < states[key]:
+                    states[key] = candidate
+    final = [(cost + (matrix[last][end] if end is not None else 0), path)
+             for (mask, last), (cost, path) in states.items() if mask == (1 << n) - 1]
+    if not final or not math.isfinite(min(final)[0]):
+        return None, math.inf
+    cost, path = min(final)
+    return list(path), cost
+
+
+def shortest_open_order(matrix):
+    return shortest_order(matrix, len(matrix)-1)[0]
+
+
+def walking_matrix(points):
+    import math
+    import requests
+    coords = ";".join(f"{lon},{lat}" for lat, lon in points)
+    try:
+        response = requests.get(
+            "https://routing.openstreetmap.de/routed-foot/table/v1/driving/" + coords,
+            params={"annotations": "distance"}, timeout=(3, 12),
+            headers={"User-Agent": "GamesAfoot/1.0"},
+        )
+        response.raise_for_status()
+        matrix = response.json()["distances"]
+        if len(matrix) != len(points) or any(len(row) != len(points) for row in matrix):
+            raise ValueError("Invalid walking matrix")
+        matrix = [[float(v) if v is not None else math.inf for v in row] for row in matrix]
+        if any(math.isnan(v) or v < 0 for row in matrix for v in row):
+            raise ValueError("Invalid walking distance")
+    except (requests.RequestException, ValueError, TypeError, KeyError, OverflowError) as exc:
+        raise ValueError("Walking distances unavailable. Please search again.") from exc
+    return matrix
+
+
+def choose_round_trip(pool, count, distance, budget):
+    """Search alternate compatible candidate sets before writing clues."""
+    import math
+    origin, maximum, cache = budget[:3]
+    return_home = budget[3] if len(budget) > 3 else True
+    order = sorted(pool, key=lambda p: (distance(origin, point(p)), -p.get("_score", 0)))[:60]
+    if not order:
+        return []
+    points = [origin] + [point(p) for p in order]
+    missing = any((a, b) not in cache for a in points for b in points)
+    if missing:
+        matrix = walking_matrix(points)
+        cache.update({(a, b): matrix[i][j] for i, a in enumerate(points) for j, b in enumerate(points)})
+    matrix = [[cache[a, b] for b in points] for a in points]
+    finish = [row[0] if return_home else 0.0 for row in matrix]
+    # Keep a bounded set of shortest partial paths; do not accept an over-budget loop.
+    states = [(0.0, ())]
+    best = []
+    for size in range(count):
+        next_states = {}
+        for cost, path in states:
+            last = path[-1] if path else 0
+            for i in range(1, len(points)):
+                if i in path or any(order[i-1]["name"] == order[j-1]["name"] or points[i] == points[j] for j in path):
+                    continue
+                new_cost = cost + matrix[last][i]
+                if not math.isfinite(new_cost) or new_cost + finish[i] > maximum:
+                    continue
+                seq = path + (i,)
+                key = (frozenset(seq), i)
+                if key not in next_states or new_cost < next_states[key][0]:
+                    next_states[key] = (new_cost, seq)
+        if not next_states:
+            break
+        states = sorted(next_states.values(), key=lambda state: state[0] + finish[state[1][-1]])[:2000]
+        best = states[0][1]
+    import logging
+    logging.getLogger(__name__).warning("Total-distance selection: candidates=%d individually_reachable=%d requested=%d selected=%d budget_m=%.1f selected_route_m=%.1f", len(order), sum(matrix[0][i] + finish[i] <= maximum for i in range(1, len(points))), count, len(best), maximum, (sum(matrix[a][b] for a, b in zip((0,) + best, best + ((0,) if return_home else ()))) if best else 0))
+    return [order[i-1] for i in best]
