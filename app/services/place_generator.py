@@ -1081,6 +1081,10 @@ def _answer_pattern(words, context):
 
 def _mask_generated_answer(text, place):
     """Hide the record's own names and documented short forms, preserving punctuation."""
+    text = re.sub(
+        r"^\s*About\s*[|—–]\s*About\s+",
+        "", text, flags=re.I,
+    )
     context = " ".join(place.get(k) or "" for k in ("overview", "summary", "description"))
     for name in sorted(selection.source_names(place), key=lambda s: (-len(s), s)):
         name = re.sub(r"\s*\([^)]*\)$", "", name)
@@ -1107,7 +1111,14 @@ def _mask_generated_answer(text, place):
 
                 text = re.sub(pattern, replace_name, text, flags=re.I)
                 continue
-            text = re.sub(pattern, lambda m: "It" if not m.start() else "it", text, flags=re.I)
+            def replace_reference(match):
+                before = text[:match.start()]
+                if re.search(r"\bas\s+$", before, re.I):
+                    if noun in {"bar", "pub", "lounge", "club"}:
+                        return "a " + noun
+                return "It" if not match.start() else "it"
+
+            text = re.sub(pattern, replace_reference, text, flags=re.I)
     if text.endswith("”") and "“" not in text:
         text = text[:-1]
 
@@ -1918,7 +1929,7 @@ def _write_round(places, theme):
     import hashlib
     cache_keys = {
         _clue_identity(p): hashlib.sha256(
-            ("documentary-v18:" + str(_clue_cache_key(p, theme))).encode()
+            ("documentary-v19:" + str(_clue_cache_key(p, theme))).encode()
         ).hexdigest()
         for p in places
     }
