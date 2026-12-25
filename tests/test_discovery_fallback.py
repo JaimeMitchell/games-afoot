@@ -27,4 +27,7 @@ class DiscoveryFallbackTests(unittest.TestCase):
                      taxonomy={'primary':'charity_organization'},sources=[{'license':'test'}],operating_status='open')
             self.assertTrue(normalize(raw)['playable'])
             self.assertEqual(normalize(raw)['data']['tags']['amenity'],'community_centre')
-            self.assertEqual(len(d.subject_queries(subject)),4)
+            queries = d.subject_queries(subject)
+            expected = 4 if subject == 'Jazz' else 8
+            self.assertEqual(len(queries), expected)
+            self.assertEqual(len(set(queries)), expected)

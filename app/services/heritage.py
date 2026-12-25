@@ -36,9 +36,6 @@ def parse_sites(rows):
             lat, lon = float(meta["latitude"]), float(meta["longitude"])
             if not name or not covers([(lat, lon)]) or not row["link"].startswith("https://www.nyclgbtsites.org/site/"):
                 continue
-            if re.search(r"\b(residences?|apartments?|homes?|private)\b",
-                         name + " " + kind, re.I):
-                continue
 
             def terms(prefix):
                 return [c[len(prefix):].replace("-", " ") for c in classes if c.startswith(prefix)]

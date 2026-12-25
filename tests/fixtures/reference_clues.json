@@ -1,0 +1,77 @@
+[
+  {
+    "name": "Alabama Penny Savings Bank",
+    "theme": "Black History",
+    "clues": [
+      {
+        "hint": "This institution financed homes and churches for thousands of Black residents.",
+        "evidence": [
+          "Alabama Penny Savings Bank was the first black-owned bank in Alabama and financed construction of homes and churches for thousands of local black citizens."
+        ]
+      },
+      {
+        "hint": "Founded in 1890, this bank became the second largest Black-owned bank in the United States by 1907.",
+        "evidence": [
+          "The bank was founded in 1890 and was the second largest black bank in the United States in 1907."
+        ]
+      },
+      {
+        "hint": "Look for a six-story buff-brick building with four vertical piers and a projecting cornice.",
+        "evidence": [
+          "Robinson was also general manager of The Emancipator newspaper. == Architecture == The bank building is a six-story Commercial style building with a buff-colored brick exterior. \"It has a strong vertical appearance, emphasized by its proportions and the unbroken rise of four vertical piers.\" It has a projecting cornice."
+        ]
+      }
+    ]
+  },
+  {
+    "name": "Birmingham Civil Rights District",
+    "theme": "Black History",
+    "clues": [
+      {
+        "hint": "Explore a six-block district that played a significant role in the Civil Rights Movement.",
+        "evidence": [
+          "The Birmingham Civil Rights District is an area of downtown Birmingham, Alabama where several significant events in the Civil Rights Movement of the 1950s and 1960s took place.",
+          "The district was designated by the City of Birmingham in 1992 and covers a six-block area."
+        ]
+      },
+      {
+        "hint": "This neighborhood once served as the hub of Black businesses and entertainment.",
+        "evidence": [
+          "The Fourth Avenue Business District, where much of the city's black businesses and entertainment venues were located; the area was the hub of the black community for many years."
+        ]
+      },
+      {
+        "hint": "Look for park sculptures depicting the struggle against segregation.",
+        "evidence": [
+          "Kelly Ingram Park, where many protests by blacks were held, often resulting in recrimination by Birmingham police, including the famous 1963 scenes of policemen turning back young protesters with fire hoses and police dogs.",
+          "Several sculptures in the park depict scenes from those police riots."
+        ]
+      }
+    ]
+  },
+  {
+    "name": "Juneau-Douglas City Museum",
+    "theme": "Hidden History",
+    "clues": [
+      {
+        "hint": "This building served as the city library until the 1980s.",
+        "evidence": [
+          "The building served the city as its library until the 1980s, at which time it was repurposed to house the city museum."
+        ]
+      },
+      {
+        "hint": "Look for a two-story Classical Revival building trimmed with red marble.",
+        "evidence": [
+          "It is a two-story Classical Revival structure built out of concrete with red marble trim elements."
+        ]
+      },
+      {
+        "hint": "Find the entrance projection flanked by groups of five windows.",
+        "evidence": [
+          "A gable-roofed projecting section at the center of the long wall provides the main entrance, which is recessed in an opening the full height to the pediment.",
+          "This projecting section is flanked by banks of five metal-framed awning windows."
+        ]
+      }
+    ]
+  }
+]

@@ -76,7 +76,7 @@ class LiveSearchTests(unittest.TestCase):
         self.assertFalse(g._relevant({"name": "Example", "tags": {"lgbtq": "primary"}}, "lgbt bookstores"))
 
     @patch.object(heritage.requests, "get")
-    def test_historical_source_rejects_private_or_invalid_records(self, get):
+    def test_historical_source_retains_residences_rejects_invalid_records(self, get):
         record = dict(link="https://www.nyclgbtsites.org/site/example/",
                       meta={"latitude": "40.7", "longitude": "-74"},
                       site_type={"name": "Arts"}, title={"rendered": "Example Hall"},
@@ -84,7 +84,7 @@ class LiveSearchTests(unittest.TestCase):
         get.return_value.json.return_value = [record, {}, dict(record, title={"rendered":"A Residence"}),
                                                dict(record, meta={"latitude":"nan","longitude":"0"})]
         sites = heritage.fetch_sites()
-        self.assertEqual([s["name"] for s in sites], ["Example Hall"])
+        self.assertEqual([s["name"] for s in sites], ["Example Hall", "A Residence"])
         self.assertEqual(sites[0]["eras"], ["1980s"])
 
     def test_inflight_work_shared(self):
@@ -141,8 +141,8 @@ class DynamicRoundTests(unittest.TestCase):
     def test_new_hunts_make_fresh_queries_and_do_not_reuse_clues(self, osm, wiki, writer):
         osm.return_value = [self.place]
         writer.side_effect = [
-            {self.place["name"]: self.hints},
-            {self.place["name"]: list(reversed(self.hints))},
+            {g._clue_identity(self.place): self.hints},
+            {g._clue_identity(self.place): list(reversed(self.hints))},
         ]
         rounds = [g.generate_places(10, 20, 1, 1, "Hidden History") for _ in range(2)]
         self.assertEqual(osm.call_count, 2)
@@ -153,7 +153,7 @@ class DynamicRoundTests(unittest.TestCase):
     @patch.object(g, "_groq_write_clues")
     def test_only_retry_missing_stops_and_keep_completed_sets(self, writer):
         second = dict(self.place, name="Other Site")
-        writer.side_effect = [{self.place["name"]: self.hints}, {}]
+        writer.side_effect = [{g._clue_identity(self.place): self.hints}, {}]
         stops = g._write_round([self.place, second], "Labor history")
         self.assertEqual([p["name"] for p in stops], [self.place["name"]])
         self.assertEqual(writer.call_args.args[0], [second])

@@ -5,9 +5,9 @@ import unicodedata
 
 # Alternate forms broaden discovery. Each requested subject must still match.
 FORMS = {
-    "women": "women woman female females feminism feminist feminists suffragist suffragists suffragette suffragettes suffrage",
+    "women": "women woman female females feminism feminist feminists suffragist suffragists suffragette suffragettes suffrage womanist womanism",
     "men": "men man male males",
-    "lgbt": "lgbt lgbtq lgbtqi lgbtqia queer gay gays lesbian lesbians bisexual bisexuals transgender intersex homophile",
+    "lgbt": "lgbt lgbtq lgbtqi lgbtqia queer gay gays lesbian lesbians bisexual bisexuals transgender intersex homophile transsexual transvestite dyke dykes bisexuality homosexuality lesbianism asexual pansexual nonbinary",
     "lesbian": "lesbian lesbians dyke",
     "gay": "gay gays",
     "transgender": "transgender",
@@ -73,12 +73,13 @@ def discovery_terms(theme):
 
 def retained_text(place):
     """Return unique historical text retained from public sources."""
-    texts = []
+    from .historical_records import property_passages
+    texts = property_passages(place)
     for source in place.get("evidence_sources") or []:
         if not isinstance(source, dict):
             continue
         for field in ("summary", "description", "overview",
-                      "website_evidence"):
+                      "documentary_evidence", "website_evidence"):
             value = source.get(field)
             if isinstance(value, str) and value.strip():
                 value = value.strip()
@@ -87,12 +88,13 @@ def retained_text(place):
     return texts
 
 
-def evidence(place, theme):
+def _existing_evidence(place, theme):
     """Count exact subject matches without treating addresses or access as history."""
     tags = place.get("tags") or {}
     title = re.sub(r"\b\w+ (street|avenue|road|lane|boulevard)\b", "", place["name"], flags=re.I)
     details = [place.get(k) or "" for k in ("kind", "description", "summary", "overview", "wikidata_description")]
     details.extend(retained_text(place))
+    details.append(place.get("documentary_evidence") or "")
     details.extend(place.get("categories") or [])
     details.extend(place.get("topics") or [])
     for k in ("historic", "heritage", "tourism", "leisure", "natural", "amenity", "artwork_type",
@@ -106,13 +108,20 @@ def evidence(place, theme):
         subject = " ".join([title, *details])
         return int(bool(re.search(
             r"\b(?:african[ -]americans?|afro[ -](?:american|caribbean|latino)|blacks|"
-            r"underground railroad|enslaved africans?|african slavery|black (?:history|people|women|men|community|communities|residents|families|"
+            r"underground railroad|enslaved africans?|african slavery|black (?:history|people|women|men|lesbians?|gays?|queer|transgender|bisexuals?|abolitionists?|suffragists?|suffragettes?|entrepreneurs?|businesses?|organizers?|community|communities|residents|families|"
             r"artists?|culture|leaders?|activists?|americans?|civil rights|freedom|feminists?|"
             r"panthers?|lives matter|heritage|church|soldiers?|musicians?|writers?))\b", subject, re.I)))
     # A historical performance label does not identify a performer as a woman.
     detail = re.sub(r"\bfemale impersonators?\b", "", " ".join(details), flags=re.I)
-    descriptive = set(tokens(detail))
-    named = set(tokens(title))
+    def contextual_tokens(value):
+        value = re.sub(
+            r"\b(?:van|von)[\s-]+dykes?\b",
+            "", value, flags=re.I
+        )
+        return set(tokens(value))
+
+    descriptive = contextual_tokens(detail)
+    named = contextual_tokens(title)
     strengths = []
     for group in subjects:
         dedicated = any(tags.get(term) in ("primary", "only", "yes") for term in group
@@ -124,3 +133,72 @@ def evidence(place, theme):
         else:
             return 0
     return sum(strengths) / len(strengths) if strengths else 0
+
+
+def _documented_history_evidence(place, theme):
+    import re
+
+    patterns = {
+        "black": (
+            r"\bblack[-\s]+(?:owned|led|operated|bank|business|citizens|community|entrepreneurs)\b",
+            r"\bafrican[-\s]+americans?\b",
+            r"\b(?:(?:american |u\.s\. )?civil rights movement|southern christian leadership conference|racial segregation|racial equality|jim crow|racial integration)\b",
+        ),
+        "women": (
+            r"\bwom[ae]n(?:[’']s)?[-\s]+(?:suffrage|rights|liberation|history|voters|movement|equality)\b",
+            r"\b(?:suffragists?|suffragettes?|equal rights amendment)\b",
+            r"\b(?:founded|organized|established|led) by women\b",
+        ),
+        "lgbt": (
+            r"\b(?:lgbtqi?a?\+?|queer|lesbian|gay|bisexual|transgender|homosexual)\b",
+            r"\b(?:sexual liberation|gay liberation|same[- ]sex)\b",
+            r"\b(?:leather|bdsm|s/m|kink) (?:community|culture|club|bar|movement|scene)\b",
+        ),
+    }
+
+    requested = theme.casefold()
+    selected = [
+        group for group in patterns
+        if group in requested
+        or (group == "women" and "woman" in requested)
+        or (group == "lgbt" and "queer" in requested)
+    ]
+
+    if len(selected) != 1:
+        return 0.0
+
+    # Preserve the established contextual LGBTQI classifier.
+    # Supplemental matching must not override its evidence rules.
+    if selected[0] == "lgbt":
+        text = " ".join(
+            str(place.get(field) or "")
+            for field in (
+                "name", "summary", "overview",
+                "description", "documentary_evidence"
+            )
+        )
+        return float(bool(re.search(
+            r"\b(?:sexual liberation|"
+            r"(?:bdsm|kink|leather|s/m) (?:community|culture|club|bar|scene|movement))\b",
+            text, re.I
+        )))
+
+    text = " ".join(
+        str(place.get(field) or "")
+        for field in (
+            "name", "summary", "overview",
+            "description", "documentary_evidence"
+        )
+    )
+
+    return float(any(
+        re.search(pattern, text, re.I)
+        for pattern in patterns[selected[0]]
+    ))
+
+
+def evidence(place, theme):
+    return max(
+        _existing_evidence(place, theme),
+        _documented_history_evidence(place, theme)
+    )

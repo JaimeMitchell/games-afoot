@@ -32,7 +32,7 @@ def complete(prompt, timeout=8, response_key="clues"):
         remaining=end-time.monotonic()
         if remaining<0.3: break
         with _lock:
-            if _until.get(name,0)>time.monotonic(): continue
+            if _until.get((name, model),0)>time.monotonic(): continue
         body={"model":model,"messages":[{"role":"system","content":"Return only valid JSON. Use only supplied evidence; never invent facts."},{"role":"user","content":prompt}],"temperature":0.2,"max_tokens":4096}
         body["response_format"]={"type":"json_object"}
         if name == "openrouter":
@@ -68,6 +68,6 @@ def complete(prompt, timeout=8, response_key="clues"):
         except Exception as exc:
             status=getattr(exc,"code",None)
             if status in (401,402,403,429):
-                with _lock: _until[name]=time.monotonic()+60
+                with _lock: _until[(name, model)]=time.monotonic()+60
             LOG.warning("Hosted AI unavailable: %s (%s)",name,status or type(exc).__name__,exc_info=True)
     return {}

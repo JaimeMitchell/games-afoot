@@ -19,6 +19,7 @@ from ..services.place_generator import (
     playable_clues,
     geocode_address,
 )
+from ..services.fact_pipeline import compose_final_nudge_for_location
 
 bp = Blueprint("hunts", __name__, url_prefix="/hunts")
 api_bp = Blueprint("api_hunts", __name__, url_prefix="/api/hunts")
@@ -138,8 +139,16 @@ def _progress_payload(hunt):
         db.session.add(progress)
     return {
         "hunt": hunt.to_dict(),
-        "stops": [{**location.to_dict(), "clues": playable_clues(location.clues)}
-                  for location in hunt.locations],
+        "stops": [
+            {
+                **location.to_dict(),
+                "clues": playable_clues(location.clues),
+                "final_nudge": compose_final_nudge_for_location(
+                    location.name, location.description, playable_clues(location.clues)
+                ),
+            }
+            for location in hunt.locations
+        ],
         "progress": progress.to_dict(),
     }
 
@@ -280,12 +289,16 @@ def get_hunt(char_id):
         "Locations": []
     }
     for location in locations:
+        safe_clues = playable_clues(location.clues)
         response["Locations"].append({
             "location name": location.name,
             "location lat": location.latitude,
             "location long": location.longitude,
             "location description": location.description,
-            "location clues": playable_clues(location.clues),
+            "location clues": safe_clues,
+            "final_nudge": compose_final_nudge_for_location(
+                location.name, location.description, safe_clues
+            ),
             "location id": location.id
         })
 
@@ -324,10 +337,11 @@ def add_locations(char_id):
         )
     except InsufficientCoverage as error:
         current_app.logger.warning(
-            "generate_locations 422 hunt_id=%s theme=%r count=%s reason=%s",
+            "generate_locations unavailable hunt_id=%s theme=%r count=%s reason=%s",
             char_id, hunt.game_type, hunt.num_sites, error,
         )
-        return jsonify({"error": str(error), "status": "unavailable"}), 422
+        return jsonify({"status": "unavailable", "requested": int(hunt.num_sites),
+                        "available": 0, "reason": str(error)}), 200
     except PlaceServiceError as error:
         current_app.logger.warning("Generation failed for hunt %s: %s", char_id, error)
         return make_response(jsonify({"error": str(error)}), 502)

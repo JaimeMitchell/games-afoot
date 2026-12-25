@@ -15,7 +15,7 @@ import AddressCombobox from "./AddressCombobox";
 const API_BASE = (import.meta.env.VITE_API_URL || "/api").replace(/\/$/, "");
 const GPS_OPTIONS = { enableHighAccuracy: true, maximumAge: 0, timeout: 10000 };
 const API_TIMEOUT_MS = 15000;
-const GENERATE_TIMEOUT_MS = 45000;
+const GENERATE_TIMEOUT_MS = 75000;
 const WALKING_ROUTE_URL = "https://routing.openstreetmap.de/routed-foot/route/v1/driving";
 const CUSTOM_THEME = "__custom__";
 const DEFAULT_THEME = "Hidden History";
@@ -123,7 +123,7 @@ async function apiRequest(path, options = {}) {
                     : null;
             throw Object.assign(
                 new Error(detail || `Request failed (${response.status})`),
-                { status: response.status }
+                { status: response.status, coverageUnavailable: body?.status === "unavailable" }
             );
         }
 
@@ -171,6 +171,9 @@ function normalizeLocations(payload) {
         clues: Array.isArray(row.clues ?? row["location clues"])
             ? row.clues ?? row["location clues"]
             : [],
+        final_nudge: typeof (row.final_nudge ?? row["final nudge"]) === "string" && (row.final_nudge ?? row["final nudge"]).trim()
+            ? (row.final_nudge ?? row["final nudge"]).trim()
+            : null,
     })).filter((location) =>
         Number.isFinite(location.latitude) && Number.isFinite(location.longitude)
     );
@@ -356,7 +359,7 @@ function FootprintTrail({ routeCoordinates, locations, visited, player, destinat
     const [walkingPath, setWalkingPath] = useState(null);
     const [pathError, setPathError] = useState(false);
     const nextIndex = locations.length && !visited.includes(activeIndex) ? activeIndex : -1;
-    const zones = useMemo(() => locations.map((_, index) => offsetSearchZone(locations, index, routeCoordinates)), [locations, routeCoordinates]);
+    const zones = useMemo(() => locations.map(location => [location.latitude, location.longitude]), [locations]);
     const next = nextIndex >= 0 ? zones[nextIndex] : locations.length ? destination : null;
     // Keep a stable origin between GPS updates; refresh when the player moves substantially.
     const routeOrigin = useRef(null);
@@ -465,7 +468,24 @@ function MapRouteBounds({ routeCoordinates }) {
     return null;
 }
 
+// Session-only cache: share identical in-flight requests and verified routes.
+const walkingRoutes = new Map();
 async function findWalkingRoute(origin, destination, variant, signal, via = []) {
+    if (signal?.aborted) throw new Error("Walking route cancelled.");
+    const key = JSON.stringify([origin, destination, variant, via]);
+    let entry = walkingRoutes.get(key);
+    if (!entry) {
+        entry = requestWalkingRoute(origin, destination, variant, undefined, via);
+        walkingRoutes.set(key, entry);
+        entry.catch(() => { if (walkingRoutes.get(key) === entry) walkingRoutes.delete(key); });
+        if (walkingRoutes.size > 128) walkingRoutes.delete(walkingRoutes.keys().next().value);
+    }
+    const route = await entry;
+    if (signal?.aborted) throw new Error("Walking route cancelled.");
+    return route;
+}
+
+async function requestWalkingRoute(origin, destination, variant, signal, via = []) {
     const controller = new AbortController();
     const timeoutId = setTimeout(() => controller.abort(), API_TIMEOUT_MS);
     const abort = () => controller.abort();
@@ -646,6 +666,8 @@ function App() {
     const [savedClueLevel, setSavedClueLevel] = useState(1);
     const [huntId, setHuntId] = useState(null);
     const [busy, setBusy] = useState(false);
+    const creating = useRef(false);
+    const [timerVisible, setTimerVisible] = useState(true);
     const [restoring, setRestoring] = useState(() => readActiveHuntId() !== null);
     const [notice, setNotice] = useState("");
     const panelNotice = useRef(null);
@@ -685,7 +707,11 @@ function App() {
                 : 0;
     const unlockedClues = Math.max(1, nearbyClues, savedClueLevel);
     const [cluePage, setCluePage] = useState(0);
-    useEffect(() => setCluePage(0), [activeIndex, huntId]);
+    const [showNudge, setShowNudge] = useState(false);
+    useEffect(() => {
+        setCluePage(0);
+        setShowNudge(false);
+    }, [activeIndex, huntId]);
     const totalHints = activeLocation?.clues.filter(Boolean).length ?? 0;
     const visibleHints = activeLocation?.clues.slice(0, unlockedClues).filter(Boolean).length ?? 0;
     const isComplete = phase === "hunt" && visited.length === locations.length;
@@ -961,7 +987,13 @@ function App() {
     };
 
     const [offer, setOffer] = useState(null);
-    const playRound = ({ hunt, stops, selectedTheme, route, destination }) => {
+    const [expansionMiles, setExpansionMiles] = useState(null);
+    const mileageLabel = miles => unit === "imperial"
+        ? `${miles} ${Number(miles) === 1 ? "mile" : "miles"}`
+        : `${(Number(miles) * 1.609344).toFixed(1)} km`;
+    const playRound = ({ hunt, stops, selectedTheme, route, destination, miles }) => {
+        if (!hunt?.id || !stops?.length) return;
+        if (miles != null) setDistance(Number(miles));
         setOffer(null);
         setNotice("");
         setPanelOpen(true);
@@ -980,24 +1012,41 @@ function App() {
     };
 
     const retryOffer = async (expand) => {
-        setBusy(true);
-        try {
-            await apiRequest(`/hunts/${offer.hunt.id}`, { method: "DELETE" });
-        } catch {
-            setNotice("Couldn't clear the proposed hunt. Please try again.");
-            setBusy(false);
+        if (!offer || busy || creating.current || restoring) return;
+        if (!expand || walkMode === "destination") {
+            setSetupStep(expand ? 3 : 1);
+            if (!expand) {
+                previousNames.current = [];
+                setWalkMode(null);
+                setDestinationAddress("");
+                selectedPlaces.current.destination = null;
+                setDistance(1);
+                setReturnHome(true);
+            }
+            setPanelOpen(true);
+            setOffer(null);
+            setHuntId(null);
+            setNotice("");
+            if (offer.hunt?.id) apiRequest(`/hunts/${offer.hunt.id}`, { method: "DELETE" }).catch(() => {});
             return;
         }
-        const miles = expand && (!offer.destination || walkMode === "loop") ? Math.min(10, Number(distance) + 1) : Number(distance);
-        setDistance(miles);
-        setHuntId(null);
-        setOffer(null);
-        await startHunt(null, miles, expand || offer.expanded);
+        const miles = Number(distance);
+        if (expand && miles >= 10) {
+            setNotice("You have reached the 10-mile limit.");
+            return;
+        }
+        const nextMiles = expand ? Math.min(10, miles + 1) : miles;
+        await startHunt(null, nextMiles, expand || offer.expanded, offer);
     };
 
-    const startHunt = async (event, miles = distance, expanded = false) => {
+    const startHunt = async (event, miles = distance, expanded = false, previousOffer = null) => {
         event?.preventDefault();
-        setPanelOpen(true);
+        if (creating.current || restoring) return;
+        creating.current = true;
+        setExpansionMiles(previousOffer && expanded && walkMode !== "destination" ? Number(miles) : null);
+        if (walkMode !== "destination") setDistance(Number(miles));
+        if (previousOffer) setOffer(null);
+        setPanelOpen(false);
         cancelPreview();
         clearActiveHuntId();
         setPlaceChoices(null);
@@ -1014,7 +1063,7 @@ function App() {
 
             const [start, end] = await Promise.allSettled([
                 resolveAddress(),
-                destinationAddress.trim() ? resolveGeocodedAddress(destinationAddress, "destination") : null,
+                walkMode === "destination" && destinationAddress.trim() ? resolveGeocodedAddress(destinationAddress, "destination") : null,
             ]);
             if (start.status === "rejected") throw start.reason;
             if (end.status === "rejected") throw end.reason;
@@ -1057,13 +1106,20 @@ function App() {
                         route_coordinates: route ? thinRouteCoordinates(route.coordinates) : undefined,
                     }),
                 });
+                if (generation?.status === "unavailable" || generation?.available === 0) {
+                    throw Object.assign(new Error(generation.reason || "No verified stops found."),
+                        { coverageUnavailable: true });
+                }
                 const stops = normalizeLocations(await apiRequest(`/hunts/${hunt.id}/locations`));
                 if (!stops.length) throw new Error("No valid stops were returned for this hunt.");
                 if (totalDistance) {
-                    // Verify the displayed search-zone route before offering the hunt.
-                    const zones = stops.map((_, i) => offsetSearchZone(stops, i, null));
+                    // Verify actual stop coordinates, not displaced visual search zones.
+                    const zones = stops.map(stop => [stop.latitude, stop.longitude]);
                     const points = [position, ...zones, ...(roundTrip ? [position] : [])];
-                    const legs = await Promise.all(points.slice(1).map((end, i) => findWalkingRoute(points[i], end, 0)));
+                    const legs = [];
+                    for (let i = 1; i < points.length; i++) {
+                        legs.push(await findWalkingRoute(points[i - 1], points[i], 0));
+                    }
                     const total = legs.reduce((sum, leg) => sum + leg.distance, 0);
                     if (!Number.isFinite(total) || total > Number(miles) * 1609.344) {
                         throw new Error("This route exceeds your total walking distance. Try fewer stops or a longer distance.");
@@ -1071,8 +1127,15 @@ function App() {
                     // Store the return destination without changing search-zone placement.
                     route = null;
                 }
+                if (previousOffer && stops.length < previousOffer.stops.length) {
+                    throw new Error("The new search found fewer stops. Your previous game is still available.");
+                }
+                if (previousOffer?.hunt?.id) {
+                    await apiRequest(`/hunts/${previousOffer.hunt.id}`, { method: "DELETE" });
+                    setDistance(Number(miles));
+                }
                 previousNames.current = [...new Set([...stops.map(stop => stop.name), ...previousNames.current])].slice(0, 60);
-                const round = { hunt, stops, selectedTheme, route, destination, expanded };
+                const round = { hunt, stops, selectedTheme, route, destination, expanded, origin: position, miles: Number(miles) };
                 if (generation?.status === "short" || stops.length < Number(stopCount)) {
                     setOffer(round);
                     setPanelOpen(true);
@@ -1085,10 +1148,27 @@ function App() {
                 throw error;
             }
         } catch (error) {
+            if (previousOffer) {
+                setOffer(previousOffer);
+                setHuntId(previousOffer.hunt?.id ?? null);
+                setStartPosition(previousOffer.origin || startPosition);
+                setDestinationPosition(previousOffer.destination);
+                setRouteCoordinates(previousOffer.route?.coordinates || null);
+            }
+            if (!previousOffer && (error.coverageUnavailable || error.status === 422)) {
+                setOffer({ hunt: null, stops: [], miles: Number(miles), expanded, origin: startPosition });
+                setNotice("");
+                setPanelOpen(true);
+                return;
+            }
             setPlaceChoices(error.choices || null);
-            if (error.choices) setSetupStep(3);
-            setNotice(error.error || error.message || "Unable to start a hunt right now.");
+            if (error.choices && !previousOffer) setSetupStep(3);
+            const message = error.error || error.message || "Unable to start a hunt right now.";
+            setNotice(previousOffer ? "" : message);
+            setPanelOpen(true);
         } finally {
+            creating.current = false;
+            setExpansionMiles(null);
             setBusy(false);
         }
     };
@@ -1129,7 +1209,7 @@ function App() {
             setNotice("");
             return true;
         } catch {
-            setNotice("Couldn't delete this hunt. Check your connection and tap Clock out to retry.");
+            setNotice("Couldn't delete this hunt. Check your connection and tap Close case to retry.");
             return false;
         } finally {
             deleting.current = false;
@@ -1169,8 +1249,8 @@ function App() {
     const focusKey = phase === "hunt" ? `${huntId}-${activeIndex}` : "setup";
 
     useEffect(() => {
-        setPanelOpen(phase === "hunt");
-    }, [phase, isComplete, activeIndex, huntId]);
+        if (phase === "hunt" || offer || notice) setPanelOpen(true);
+    }, [phase, isComplete, activeIndex, huntId, offer, notice]);
 
     // Keep controls within the visible area during pinch zoom and keyboard use.
     useEffect(() => {
@@ -1236,26 +1316,25 @@ function App() {
                             <span className={unit === "metric" ? "active" : ""}>KM</span>
                         </button>
                         {phase === "hunt" && <div className="hunt-toolbar-end">
-                            <span className="hunt-timer" role="timer" aria-label="Elapsed hunt time"><span aria-hidden="true">⏱</span> {timerLabel}</span>
-                            <button className="clock-out" type="button" disabled={busy} onClick={resetHunt}>Clock out</button>
+                            <button type="button" className="hunt-timer timer-toggle" aria-label={timerVisible ? `Elapsed time ${timerLabel}. Hide timer` : "Show timer"} aria-pressed={timerVisible} onClick={() => setTimerVisible(v => !v)}><span aria-hidden="true">⏱</span>{timerVisible && ` ${timerLabel}`}</button>
+                            <button className="clock-out" type="button" disabled={busy} onClick={resetHunt}>Close case</button>
                         </div>}
                     </div>
                     {phase === "setup" ? (
-                        <div id="hunt-controls" key={focusKey} className={`setup-content control-body${panelOpen ? " expanded" : ""}`}>
+                        <div id="hunt-controls" key={focusKey} hidden={busy} className={`setup-content control-body${panelOpen ? " expanded" : ""}`}>
                             {offer ? (
-                                <section className="setup-form" aria-live="polite">
-                                    <h2>We found {offer.stops.length} great {offer.stops.length === 1 ? "stop" : "stops"} for your theme.</h2>
-                                    <p>You requested {stopCount} stops. Choose how to continue.</p>
-                                    {notice && <p role="alert" className="notice">{notice}</p>}
-                                    <button type="button" className="primary-button" disabled={busy}
+                                <section className="setup-form partial-offer" role="alert">
+                                    <p>{offer.stops.length ? `I found only ${offer.stops.length} ${offer.stops.length === 1 ? "stop" : "stops"}` : "I couldn’t find any verified stops"} {walkMode === "loop" ? `within ${mileageLabel(offer.miles ?? distance)}` : walkMode === "destination" ? "on this route" : `within a ${mileageLabel(offer.miles ?? distance)} radius`}.</p>
+
+                                    {offer.stops.length > 0 && <button type="button" className="primary-button" disabled={busy}
                                         onClick={() => playRound(offer)}>
                                         Start with {offer.stops.length} {offer.stops.length === 1 ? "stop" : "stops"}
-                                    </button>
-                                    <button type="button" className="quiet-button" disabled={busy || ((!offer.destination || walkMode === "loop") && Number(distance) >= 10)}
+                                    </button>}
+                                    <button type="button" className="quiet-button expand-offer" disabled={busy || (walkMode !== "destination" && Number(distance) >= 10)}
                                         onClick={() => retryOffer(true)}>
-                                        {offer.destination && walkMode !== "loop" ? "Expand search along route" : Number(distance) >= 10 ? "Maximum walking distance reached" : "Expand walking distance"}
+                                        {walkMode === "destination" ? "Change destination" : Number(distance) >= 10 ? "10-mile limit reached" : `Expand walking distance (${mileageLabel(Math.min(10, Number(distance) + 1))})`}
                                     </button>
-                                    <button type="button" className="quiet-button" disabled={busy}
+                                    <button type="button" className="quiet-button search-offer" disabled={busy}
                                         onClick={() => retryOffer(false)}>Search again</button>
                                 </section>
                             ) : (
@@ -1270,7 +1349,7 @@ function App() {
                                 {setupStep > 1 && <div className="wizard-nav">
                                     <button type="button" disabled={busy} onClick={() => { setNotice(""); setSetupStep(step => step - 1); }}>← Back</button>
                                     <p className="field-label wizard-step">STEP {setupStep} OF 4</p>
-                                    <span>{setupStep === 2 ? "Walking style" : setupStep === 4 ? "Stops" : walkMode === "loop" ? "Total distance" : walkMode === "distance" ? "Distance" : "Destination"}</span>
+
                                 </div>}
                                 {setupStep === 1 && <p className="field-label wizard-step">STEP 1 OF 4</p>}
                                 {setupStep === 1 && <>
@@ -1285,7 +1364,7 @@ function App() {
                                     <option>Art & culture</option>
                                     <option>Green spaces</option>
                                     <option>Local favorites</option>
-                                    <option>LGBTQI Landmarks</option>
+                                    <option>LGBTQI History</option>
                                     <option>Women's History</option>
                                     <option>Black History</option>
                                     <option>Riots &amp; Protests</option>
@@ -1326,7 +1405,7 @@ function App() {
                                                 }
                                             }}>{label}</button>)}
                                     </div>
-                                    
+
                                 </>}
                                 {setupStep === 3 && <>
                                     <h2>{walkMode === "destination" ? "Where are you walking to?" : walkMode === "loop" ? "How far are you walking?" : "Where does the sidewalk end?"}</h2>
@@ -1382,7 +1461,7 @@ function App() {
                                         <button type="button" aria-pressed={!returnHome} onClick={() => setReturnHome(false)} disabled={busy}>One-way</button>
                                         <button type="button" aria-pressed={returnHome} onClick={() => setReturnHome(true)} disabled={busy}>Round-trip</button>
                                     </div>
-                                    <p>{returnHome ? "Includes returning to your starting position." : "Ends at your final discovery."}</p>
+
                                 </>}
                                 <div className="range-ends">
                                     <span>{unit === "imperial" ? "1 mile" : "1.6 km"}</span>
@@ -1403,7 +1482,7 @@ function App() {
                                 {setupStep !== 2 && <button className="primary-button" type="submit" disabled={busy || restoring ||
                                     (setupStep === 3 && walkMode === "destination" && !destinationAddress.trim()) ||
                                     (setupStep === 1 && themeChoice === CUSTOM_THEME && !customTheme.trim())}>
-                                    {restoring ? "Restoring hunt…" : busy ? "Creating hunt…" : setupStep < 4 ? "Next" : "Start hunt"} <span aria-hidden="true">→</span>
+                                    {restoring ? "Restoring hunt…" : busy ? "Creating game…" : setupStep < 4 ? "Next" : "Start hunt"} <span aria-hidden="true">→</span>
                                 </button>}
                             </form>
                             )}
@@ -1424,9 +1503,6 @@ function App() {
                                 </>
                             ) : activeLocation && (
                                 <>
-                                    {locations.length < stopCount && (
-                                        <p role="status">Found {locations.length} of {stopCount} requested stops. This shorter hunt is ready to play.</p>
-                                    )}
                                     <p className="distance-readout live-proximity" aria-live="off" style={{color: !playerPosition ? "inherit" : activeDistance * 3.28084 <= 50 ? "#24834b" : activeDistance * 3.28084 <= 200 ? "#9b7500" : "#c43c35"}}>
                                         {playerPosition ? `Location ${activeIndex + 1} is ${formatDistance(activeDistance, unit)} ${activeDistance > 0 ? bearingLabel(playerPosition, activeLocation) + " " : ""}from you` : "Waiting for your location"}
                                     </p>
@@ -1438,15 +1514,17 @@ function App() {
                                         </div></div>
                                         <div className="clue-dots" aria-hidden="true">{Array.from({length: totalHints}, (_, i) => <span key={i} className={i === cluePage ? "active" : ""} />)}</div>
                                         {!totalHints ? <p>No clues available for this stop.</p> : <p>{cluePage < visibleHints ? localizeClue(activeLocation.clues.filter(Boolean)[cluePage], unit) : `Unlock within ${formatDistance([1200, 400, 120][cluePage] ?? 120, unit)}.`}</p>}
-                                        <button className="primary-button" type="button" onClick={() => completeStop()} disabled={!isNear}>
-                                            {`Press within ${unit === "imperial" ? "25 ft" : "7.62 m"} of location ${activeIndex + 1}`} <span aria-hidden="true">→</span>
-                                        </button>
+                                        {activeLocation.final_nudge && totalHints > 0 && cluePage + 1 >= totalHints && visibleHints >= totalHints && (
+                                            <div className="final-nudge">
+                                                <button type="button" className="nudge-toggle" onClick={() => setShowNudge(v => !v)}>
+                                                    {showNudge ? "Hide final nudge" : "Need a final nudge?"}
+                                                </button>
+                                                {showNudge && <p className="nudge-text">{localizeClue(activeLocation.final_nudge, unit)}</p>}
+                                            </div>
+                                        )}
+                                        {isNear && <button className="primary-button" type="button" onClick={() => completeStop()}>Press to reveal location details</button>}
                                     </section>
-                                    {isInGpsFallback && (
-                                        <button className="gps-confirm-button" type="button" onClick={() => completeStop(true)}>
-                                            GPS drifting? Confirm I'm here
-                                        </button>
-                                    )}
+
                                 </>
                             )}
                             {notice && <p ref={panelNotice} className="notice" role="status">{notice}</p>}
@@ -1522,19 +1600,13 @@ function App() {
                             <path d="M12 1v4m0 14v4M1 12h4m14 0h4" />
                         </svg>
                     </button>
-                    {phase === "hunt" && (
-                        <div className="map-legend">
-                            <span><i className="legend-dot legend-dot--active" /> CURRENT</span>
-                            <span><i className="legend-dot legend-dot--upcoming" /> UPCOMING</span>
-                            <span><i className="legend-dot legend-dot--found" /> FOUND</span>
-                        </div>
-                    )}
+
                 </section>
             </section>
 
             {phase === "setup" && (busy || restoring) && (
                 <div className="hunt-loading-pill" role="status" aria-live="polite">
-                    {restoring ? "Restoring hunt…" : "Creating hunt…"}
+                    {restoring ? "Restoring hunt…" : expansionMiles == null ? "Creating game…" : `Creating ${expansionMiles} mile game…`}
                 </div>
             )}
 

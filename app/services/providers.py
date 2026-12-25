@@ -15,6 +15,7 @@ LOG = logging.getLogger(__name__)
 AGENT = "GamesAfoot/1.0 (https://games-afoot.vercel.app)"
 POOL = ThreadPoolExecutor(max_workers=8)
 SEARCH = ThreadPoolExecutor(max_workers=4)
+WEBSITE = ThreadPoolExecutor(max_workers=8)
 _lock = Lock()
 _cache = OrderedDict()
 _pending = {}
@@ -75,7 +76,7 @@ def settled(tasks, seconds, ttl=180, pool=POOL):
                 results[key] = value
                 continue
             if key not in _pending:
-                if len(_pending) >= 32:
+                if len(_pending) >= (48 if pool is WEBSITE else 32):
                     continue
                 if pool is SEARCH and has_app_context():
                     _pending[key] = pool.submit(_search_job, db.engine, task)

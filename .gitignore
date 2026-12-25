@@ -32,3 +32,16 @@ dist-ssr
 /build
 
 .neon
+
+# Python virtual environments & bytecode
+venv/
+.venv/
+.venv*/
+__pycache__/
+*.py[cod]
+.pytest_cache/
+.coverage
+
+# Local research & browser artifacts
+.playwright-mcp/
+data/

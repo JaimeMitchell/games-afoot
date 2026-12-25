@@ -30,8 +30,8 @@ WIKIDATA_API_URL = "https://www.wikidata.org/w/api.php"
 ROUTE_CORRIDOR_METERS = 400
 # Search broadly around the simplified path, then check against the full route.
 MAX_STOP_OFFSET_METERS = 120
-GENERATION_SECONDS = 55
-ENRICH_SECONDS = 12
+GENERATION_SECONDS = 14
+ENRICH_SECONDS = 3.5
 _deadline = ContextVar("hunt_deadline", default=float("inf"))
 _used = ContextVar("hunt_used", default=None)
 _clue_calls = ContextVar("hunt_clue_calls", default=None)
@@ -320,7 +320,7 @@ def _overpass_places(
         if not isinstance(tags, dict) or not all(isinstance(v, str) for v in tags.values()):
             continue
         name = (tags.get("name") or tags.get("official_name") or "").strip()
-        if tags.get("access") in {"private", "no"} or _is_defunct_element(tags):
+        if _is_defunct_element(tags):
             continue
         try:
             position = _element_position(element)
@@ -486,7 +486,7 @@ def find_themed_wikipedia_places(
                 "format": "json",
             },
             headers={"User-Agent": USER_AGENT},
-            timeout=(2, 5),
+            timeout=(1.5, 3.0),
         )
         payload = response.json()
         if payload.get("error"):
@@ -550,7 +550,7 @@ def find_themed_wikipedia_places(
     for page in pages.values():
         add_page(page)
 
-    if not quick and (sum(bool(themes.evidence(p, theme)) for p in places) if deep else len(places)) < count:
+    if not quick and _budget(1.5) >= 1.5 and (sum(bool(themes.evidence(p, theme)) for p in places) if deep else len(places)) < count:
         try:
             fallback_response = _wiki_request(
                 WIKIPEDIA_API_URL,
@@ -564,7 +564,7 @@ def find_themed_wikipedia_places(
                     "format": "json",
                 },
                 headers={"User-Agent": USER_AGENT},
-                timeout=(2, 6),
+                timeout=(1.5, 3.0),
             )
             fallback_pages = fallback_response.json().get("query", {}).get("pages", {})
             for page in fallback_pages.values():
@@ -572,7 +572,7 @@ def find_themed_wikipedia_places(
         except (requests.RequestException, ValueError) as error:
             LOGGER.warning("Expanded theme Wikipedia search unavailable: %s", error)
 
-    if not quick and (sum(bool(themes.evidence(p, theme)) for p in places) if deep else len(places)) < count:
+    if not quick and _budget(1.5) >= 1.5 and (sum(bool(themes.evidence(p, theme)) for p in places) if deep else len(places)) < count:
         try:
             geosearch_response = _wiki_request(
                 WIKIPEDIA_API_URL,
@@ -587,7 +587,7 @@ def find_themed_wikipedia_places(
                     "format": "json",
                 },
                 headers={"User-Agent": USER_AGENT},
-                timeout=(2, 6),
+                timeout=(1.5, 3.0),
             )
             geosearch_pages = geosearch_response.json().get("query", {}).get("pages", {})
             for page in geosearch_pages.values():
@@ -704,7 +704,7 @@ def _confirm_standing_in_osm(places):
     for element in payload.get("elements", []):
         tags = element.get("tags", {})
         position = _element_position(element)
-        if position is None or tags.get("access") in {"private", "no"} or _is_defunct_element(tags):
+        if position is None or _is_defunct_element(tags):
             continue
         names = [tags.get(key) for key in ("name", "official_name", "alt_name", "short_name")]
         elements.append((position, [name for name in names if name]))
@@ -1007,6 +1007,7 @@ def _add_wikipedia_extracts(candidates):
 
 def _grounded_facts(place):
     """Everything we actually know about a place from data (never from the AI's memory)."""
+    place = _clue_evidence_view(place)
     tags = place.get("tags") or {}
     facts = []
     for field in ("lgbtq", "lgbt", "women", "men", "community_centre:for", "social_facility:for", "subject"):
@@ -1090,6 +1091,11 @@ def _mask_generated_answer(text, place):
             pattern = _answer_pattern(words, context)
             if len(words) > 1 and words[0].casefold() == "the":
                 pattern = _answer_pattern(words[1:], context)
+            # Consume punctuation belonging to the destination name.
+            suffix = re.search(r"[!?]+$", variant)
+            if suffix:
+                pattern = "(?:" + pattern + ")" + re.escape(suffix[0]) + "?"
+
             # Reuse a common noun only if the source uses it independently.
             noun = words[-1].casefold()
             if len(words) > 1 and re.search(rf"\b(?:the|this|a|an) {re.escape(noun)}\b", context):
@@ -1104,6 +1110,45 @@ def _mask_generated_answer(text, place):
             text = re.sub(pattern, lambda m: "It" if not m.start() else "it", text, flags=re.I)
     if text.endswith("”") and "“" not in text:
         text = text[:-1]
+
+    # Mask documented abbreviated venue names without
+    # removing unrelated personal names or ordinary nouns.
+    title = re.sub(r"\s*\([^)]*\)$", "", place.get("name", ""))
+    words = re.findall(r"[^\W_]+", title)
+
+    if len(words) >= 2:
+        noun = words[-1].casefold()
+
+        if noun in {
+            "theatre", "theater", "motel", "hotel",
+            "museum", "cinema", "club", "hall"
+        }:
+            short = words[-2]
+
+            if len(short) >= 4:
+                pattern = rf"\bthe\s+{re.escape(short)}\b"
+
+                if re.search(pattern, context, re.I):
+                    text = re.sub(
+                        pattern,
+                        lambda m: (
+                            "The " if m.start() == 0 else "the "
+                        ) + noun,
+                        text,
+                        flags=re.I
+                    )
+
+                if len(words) > 2:
+                    pattern = rf"\b{re.escape(short)}\s+{re.escape(words[-1])}\b"
+                    text = re.sub(
+                        pattern,
+                        lambda m: (
+                            "The " if m.start() == 0 else "the "
+                        ) + noun,
+                        text,
+                        flags=re.I
+                    )
+
     return text
 
 
@@ -1180,7 +1225,7 @@ def _groq_write_clues(places, theme, model):
                                       " ".join(hints).casefold())
                 schedule = re.findall(r"\b(?:monday|tuesday|wednesday|thursday|friday|saturday|sunday|\d{1,2}(?::\d{2})?\s*(?:a\.m\.|p\.m\.|am\b|pm\b))", " ".join(hints).casefold())
                 if all(word in facts for word in physical + schedule):
-                    result[places[i]["name"]] = hints
+                    result[_clue_identity(places[i])] = hints
     return result
 
 
@@ -1264,9 +1309,26 @@ _FILLER = re.compile(
     r"inadvertently honors|probable LGBT|possible LGBT|many new york city public parks)\b", re.I)
 
 
+_WEB_BOILERPLATE = re.compile(
+    r"\b(?:member login|shop now|join the club|become a member|"
+    r"read more|click here|skip to main content|cookie preferences|"
+    r"requires javascript|enable javascript|all rights reserved|"
+    r"sign up for (?:our|the) newsletter|follow us on|"
+    r"don.t miss a thing|privacy policy|terms of service|"
+    r"no cover|no exceptions|every \d+(?:st|nd|rd|th) saturday|"
+    r"join the .{0,50} for|"
+    r"we have it all|whether it.s the latest|"
+    r"hosted by .{0,60} feat|world.class queer entertainers|"
+    r"every visit offers|undeniably magnetic|joyful and exuberant close|"
+    r"together, we.ve made|history .{0,70} our history|"
+    r"arrive early and indulge|premium cocktails)\b", re.I)
+
+
 def _usable_hint(text):
     return (isinstance(text, str) and bool(text.strip())
             and not re.search(r"\b(?:amenity|shop|leisure|tourism|historic|building)\s*=", text, re.I)
+            and not _WEB_BOILERPLATE.search(text)
+            and not re.search(r"\b(?:[A-Z]{2,}\s+){4,}[A-Z]{2,}\b", text)
             and not _WORD_GAME.search(text) and not _CONTEXT_DEPENDENT.search(text.strip()))
 
 
@@ -1278,9 +1340,33 @@ def playable_clues(clues):
 
 
 def _complete_hint(text):
+    # Reject malformed presentation, not historical subject matter.
+
+    # Reject transactional website content, not historical subjects.
+    import re as _clue_re
+    if _clue_re.search(
+        r"\b(?:add to cart|buy now|checkout|"
+        r"in stock|out of stock|last one left|"
+        r"free shipping|ships in|fulfillmentship|"
+        r"size\s*s\s*m\s*l|learn more|"
+        r"subscribe now|sign up for our newsletter)\b",
+        str(text), _clue_re.I
+    ):
+        return False
+    if re.search(
+        r"={2,}|skip to (?:main content|primary navigation)"
+        r"|\b(?:suffragist|founder|architect|artist|owner|activist)\s+it\b"
+        r"|\bamenity\s+bar\b"
+        r"|\bprimary gay bar\b",
+        str(text),
+        re.I,
+    ):
+        return False
+
     return (isinstance(text, str) and bool(text.strip())
             and not re.search(r"(?:\b(?:Mr|Mrs|Ms|Dr|Prof|Rev|Sr|Jr)\.?|\b(?:and|or|of|the|with|from|to|by|which|who|a|an)|[,;:–—]|\.\.\.|…)\s*$", text.strip(), re.I)
             and not re.search(r"\b(?:under the name|named after|known as|called|named|nicknamed|in honor of|in memory of)\s+(?:the\s+)?it\b", text, re.I)
+            and not re.search(r"\b(?:owner of it|named after the (?:museum|church|house|theatre|theater)|to house it)\b|,,|^\d{1,2},\s+\d{4}", text, re.I)
             and text.count("(") == text.count(")"))
 
 
@@ -1292,7 +1378,38 @@ def _validated_clues(place, hints, used):
     evidence = _grounded_facts(place) + " " + " ".join(place.get("eras") or [])
     if not evidence.strip():
         return []
+    from .website_research import _TRANSACTIONAL
     for hint in hints:
+        if not isinstance(hint, str):
+            return []
+        if re.search(
+            r"\b(?:get your free linktree|cookie preferences|"
+            r"more from linktree|explore other linktrees|"
+            r"member of linktree|community survey is now live|"
+            r"complimentary high-speed internet|"
+            r"onsite business center|"
+            r"was the editor who published this page)\b",
+            hint, re.I
+        ):
+            return []
+        if re.search(
+            r"\b(?:click here|read our article|"
+            r"come to .{0,60} for your next meeting|"
+            r"pub hours\s*&\s*menu|"
+            r"we invite those from near and far|"
+            r"tell us what you would like to see|"
+            r"volunteer opportunities|"
+            r"instagram,\s*facebook\s*\|\s*linktree)\b",
+            hint, re.I
+        ):
+            return []
+        if _TRANSACTIONAL.search(hint):
+            return []
+        if re.search(
+            r"\$\d+(?:\.\d{2})?\s*(?:in stock|out of stock|add to cart)",
+            hint, re.I
+        ):
+            return []
         if not _usable_hint(hint) or not _complete_hint(hint) or _FILLER.search(hint):
             return []
         if any(year not in evidence for year in re.findall(r"\b[12]\d{3}\b", hint)):
@@ -1303,7 +1420,7 @@ def _validated_clues(place, hints, used):
             return []
         # Mask the complete answer, preserving words shared with events and people.
         text = _hide_address(_mask_generated_answer(hint, place), place)
-        if not _complete_hint(text):
+        if not _usable_hint(text) or not _complete_hint(text):
             return []
         key = " ".join(re.findall(r"[^\W_]+", text.casefold()))
         if any(SequenceMatcher(None, key, old).ratio() > 0.82 for old in keys):
@@ -1315,7 +1432,10 @@ def _validated_clues(place, hints, used):
     terms = set(re.findall(r"[^\W_]{4,}", evidence.casefold())) - {
         "this", "that", "with", "from", "have", "were", "their", "they", "which", "there",
     }
-    if not terms.intersection(re.findall(r"[^\W_]+", clues[0].casefold())):
+    if not any(
+        terms.intersection(re.findall(r"[^\W_]+", clue.casefold()))
+        for clue in clues
+    ):
         return []
     used.update(keys)
     return clues
@@ -1374,8 +1494,15 @@ def _distinct_facts(lines):
     for line in lines:
         words = {w for w in themes.tokens(line) if len(w) >= 4}
         words -= {"this", "that", "with", "from", "were", "here", "site", "building", "their"}
-        if any(len(words & old) >= 4 and len(words & old) >= .6 * min(len(words), len(old))
-               for old in details):
+        words = {
+            {"historical": "historic", "theatre": "theater"}.get(w, w)
+            for w in words
+        }
+        if any(
+            len(words & old) >= 4
+            and len(words & old) >= .6 * min(len(words), len(old))
+            for old in details
+        ):
             return False
         details.append(words)
     return True
@@ -1384,7 +1511,7 @@ def _distinct_facts(lines):
 def _profile_clues(place, theme, used):
     """Use the publisher's narrative. Tags can aid discovery only."""
     account = place.get("overview") or ""
-    if not account or re.search(r"\b(?:probable|possible|speculative) LGBT|inadvertently honors", account, re.I):
+    if not account:
         return []
     options = []
     for index, raw in enumerate(_sentence_fragments(account)):
@@ -1557,10 +1684,24 @@ def _green_space_clues(place, used):
 
 def _short_record_clues(place, theme, used):
     """Combine independent source facts without inventing missing details."""
+    place = _clue_evidence_view(place)
     tags = place.get("tags") or {}
     facts = []
-    for source in (place.get("overview"), place.get("summary"), place.get("description"),
-                   place.get("wikidata_description"), tags.get("description"), tags.get("inscription")):
+    sources = (
+        place.get("overview"),
+        place.get("documentary_evidence"),
+        *(entry.get("summary")
+          for entry in (place.get("evidence_sources") or [])
+          if isinstance(entry, dict)
+          and entry.get("kind") == "full_article"),
+        place.get("summary"),
+        place.get("description"),
+        place.get("wikidata_description"),
+        tags.get("description"),
+        tags.get("inscription"),
+        *themes.retained_text(place)
+    )
+    for source in dict.fromkeys(source for source in sources if source):
         if not source:
             continue
         for line in _sentence_fragments(source):
@@ -1586,34 +1727,63 @@ def _short_record_clues(place, theme, used):
                               ("wheelchair", "The venue is recorded as accessible to wheelchair users.")):
             if tags.get(key) == "yes":
                 facts.append(sentence)
-    for triple in combinations(list(dict.fromkeys(facts))[:(12 if theme.casefold() == "local favorites" else 8)], 3):
+    facts = list(dict.fromkeys(facts))
+    facts.sort(
+        key=lambda fact: (
+            themes.evidence({"name": "", "summary": fact}, theme),
+            _story_value(fact)
+        ),
+        reverse=True
+    )
+    for triple in combinations(facts[:16], 3):
         clues = _themed_clues(place, list(triple), used, theme)
         if clues:
             return clues
     return []
 
 
-def _source_clues(place, theme, used):
+def _fact_pipeline_clues(place, theme, used):
+    """Build 3 verified, distinct clues via structured fact extraction & validation."""
+    from . import fact_pipeline
+
+    result = fact_pipeline.build_verified_clues(place, theme=theme, used=used)
+    if result["status"] != "complete_verified":
+        return []
+    trial = set(used)
+    clues = _themed_clues(place, result["clues"], trial, theme)
+    if len(clues) == 3:
+        used.update(trial)
+        return clues
+    return []
+
+
+def _source_clues_uncached(place, theme, used):
     """Use only complete sentences from this stop when model retries fail."""
+    place = _clue_evidence_view(place)
     tags = place.get("tags") or {}
-    if place.get("register") and not place.get("overview"):
-        clues = _register_clues(place, theme, used)
-        if clues:
-            return clues
     if place.get("heritage_url"):
         clues = _profile_clues(place, theme, used)
-        if clues or not place.get("overview") or re.search(
-                r"\b(?:probable|possible|speculative) LGBT|inadvertently honors", place["overview"], re.I):
+        if clues or not place.get("overview"):
             return clues
         # A short archive account can still contain three independent facts.
         place = dict(place, summary="", tags={}, aliases=[*place.get("aliases", []),
                      place["name"].removesuffix(" & Annex")])
+    if (
+        place.get("historical_evidence")
+        or place.get("passages")
+        or place.get("attributed_evidence")
+        or place.get("documentary_evidence")
+    ):
+        clues = _fact_pipeline_clues(place, theme, used)
+        if clues:
+            return clues
     sources = ((place["overview"],) if place.get("account_url") else
-               (place.get("overview"), place.get("summary"), tags.get("description")))
+               (place.get("overview"), place.get("summary"), tags.get("description"),
+                *themes.retained_text(place)))
     sentences = list(dict.fromkeys(
         sentence for source in sources if source
         for sentence in build_clues(place, source)
-        if 6 <= len(sentence.split()) <= 40 and len(sentence) <= 260 and _usable_hint(sentence)
+        if 6 <= len(sentence.split()) <= 40 and len(sentence) <= 260 and _usable_hint(sentence) and _complete_hint(sentence)
         and not re.search(r"[,;]\.|^It [A-Z]|^It,|^(?:They|Their|These|He|She|His|Her|Nearby)\b", sentence)
         and not re.search(r"\b(?:was and was|named in memory of it|that is now it|known as it|named after it)\b", sentence, re.I)
         and sentence.count("(") == sentence.count(")")
@@ -1627,6 +1797,10 @@ def _source_clues(place, theme, used):
                 return clues
         if place.get("heritage_url") or place.get("account_url"):
             return []
+        if place.get("register"):
+            clues = _register_clues(place, theme, used)
+            if clues:
+                return clues
         return _short_record_clues(place, theme, used)
 
     # Prefer the site's opening account over tangential background later in the article.
@@ -1643,7 +1817,21 @@ def _source_clues(place, theme, used):
     secrets.SystemRandom().shuffle(sentences)
     sentences.sort(key=priority, reverse=True)
     # Try other documented details if the first choice repeats a used hint.
-    triples = list(combinations(sentences[:7], 3))
+    triples = list(combinations(sentences[:16], 3))
+
+    # Cache thematic evidence for each individual sentence.
+    # Do not exclude locations or historical subjects.
+    custom_theme = (
+        theme.casefold() not in THEME_TAGS
+        and themes.groups(theme)
+    )
+
+    sentence_relevance = {
+        sentence: themes.evidence(
+            {"name": "", "summary": sentence}, theme
+        )
+        for sentence in sentences[:16]
+    }
     # Preserve the highest-ranked lead while varying equally strong supporting facts.
     secrets.SystemRandom().shuffle(triples)
     triples.sort(key=lambda t: (priority(t[0]), sum(map(_story_value, t))), reverse=True)
@@ -1662,6 +1850,12 @@ def _source_clues(place, theme, used):
             if clues:
                 return clues
     for triple in triples:
+        if custom_theme and not any(
+            sentence_relevance.get(hint, 0)
+            for hint in triple
+        ):
+            continue
+
         first, *rest = triple
         hints = [first, *sorted(rest, key=position.get)]
         if not _distinct_facts(hints):
@@ -1669,7 +1863,15 @@ def _source_clues(place, theme, used):
         clues = _themed_clues(place, hints, used, theme)
         if clues:
             return clues
-    return []
+    if place.get("register"):
+        return _register_clues(place, theme, used)
+    clues = _fact_pipeline_clues(place, theme, used)
+    if clues:
+        return clues
+    clues = _documentary_sentence_clues(place, theme, used)
+    if clues:
+        return clues
+    return _short_record_clues(place, theme, used)
 
 
 def _clue_identity(place):
@@ -1681,7 +1883,7 @@ def _clue_identity(place):
 def _clue_cache_key(place, theme):
     import hashlib
     payload = json.dumps([theme.casefold(), _clue_identity(place), _grounded_facts(place)], ensure_ascii=False)
-    return "clues-v4:" + hashlib.sha256(payload.encode()).hexdigest()
+    return "clues-v17:" + hashlib.sha256(payload.encode()).hexdigest()
 
 
 def _write_round(places, theme):
@@ -1689,7 +1891,13 @@ def _write_round(places, theme):
     if used is None:
         used = set()
     ready = {}
-    cache_keys = {_clue_identity(p): _clue_cache_key(p, theme) for p in places}
+    import hashlib
+    cache_keys = {
+        _clue_identity(p): hashlib.sha256(
+            ("documentary-v17:" + str(_clue_cache_key(p, theme))).encode()
+        ).hexdigest()
+        for p in places
+    }
     hits = source_cache.exchange(cache_keys.values(), deadline=time.monotonic() + min(.5, _budget(1)))
     # Use cached validated clues first, then source text. Keep archive accounts extractive.
     pending = []
@@ -1699,11 +1907,13 @@ def _write_round(places, theme):
         if not clues:
             clues = _source_clues(p, theme, used)
         if clues:
-            ready[p["name"]] = clues
+            ready[_clue_identity(p)] = clues
         elif not p.get("heritage_url"):
             pending.append(p)
     from . import hosted_ai
-    if pending and (hosted_ai.configured() or os.environ.get("GROQ_API_KEY")):
+    if pending and (
+        hosted_ai.configured() or os.environ.get("GROQ_API_KEY")
+    ):
         for model in GROQ_MODELS:
             if _budget(CLUE_SECONDS) <= 0:
                 break
@@ -1718,23 +1928,24 @@ def _write_round(places, theme):
             data = settled({job: lambda batch=batch, m=model: _groq_write_clues(batch, theme, m)},
                            seconds, ttl=0).get(job) or {}
             for p in pending:
-                clues = _themed_clues(p, data.get(p["name"]), used, theme)
+                clues = _themed_clues(p, data.get(_clue_identity(p)), used, theme)
                 if clues:
-                    ready[p["name"]] = clues
-            pending = [p for p in pending if p["name"] not in ready]
+                    ready[_clue_identity(p)] = clues
+            pending = [p for p in pending if _clue_identity(p) not in ready]
             pending.sort(key=lambda p: p in batch)
             if not pending:
                 break
     if not ready:
         raise InsufficientCoverage("We couldn't verify enough details for a full set of clues. Please try again.")
-    updates = {cache_keys[_clue_identity(p)]: {"clues": ready[p["name"]]}
-               for p in places if p["name"] in ready}
+    updates = {cache_keys[_clue_identity(p)]: {"clues": ready[_clue_identity(p)]}
+               for p in places if _clue_identity(p) in ready}
     if updates:
         source_cache.exchange(updates=updates, deadline=time.monotonic() + min(.5, _budget(1)))
-    return [_finish_place(p, ready[p["name"]]) for p in places if p["name"] in ready]
+    return [_finish_place(p, ready[_clue_identity(p)]) for p in places if _clue_identity(p) in ready]
 
 
 def _finish_place(place, clues):
+    place = _clue_evidence_view(place)
     name = place["name"]
     story = ""
     account = place.get("overview") or place.get("summary")
@@ -1774,8 +1985,8 @@ def _finish_place(place, clues):
     }
 
 
-SOURCE_SECONDS = 22
-CLUE_SECONDS = 18
+SOURCE_SECONDS = 7
+CLUE_SECONDS = 3
 PRESET_TERMS = {
     "hidden history": (
         r"histor\w*|heritage|memorial|monument|museum|landmark|plaque|riots?|protests?|"
@@ -1790,6 +2001,23 @@ PRESET_TERMS = {
 
 
 def _relevant(place, theme):
+    # Identify administrative pages, not sites located within them.
+    administrative = (
+        r"(?:city|town|village|municipality|hamlet|borough|"
+        r"county|neighbou?rhood|census.designated place)"
+    )
+
+    for field in ("description", "summary", "wikidata_description"):
+        text = str(place.get(field) or "").strip()
+
+        if re.search(
+            r"^(?:[^.!?]{1,200}?\bis (?:a|an|the) )?"
+            + administrative
+            + r"\s+(?:in|of|and|located in)\b",
+            text, re.I
+        ):
+            return False
+
     tags = place.get("tags") or {}
     if _is_defunct_element(tags):
         return False
@@ -1965,6 +2193,24 @@ def _fill(pool, count, route, theme, prepared=()):
                 pending.remove(key)
         if not pending:
             break
+        # Retry retained documentary evidence before removing candidates.
+        for candidate in batch:
+            key = selection.stop_key(candidate)
+            if key not in pending or _budget(1) <= 0:
+                continue
+            clues = _source_clues(candidate, theme, set())
+            if clues:
+                ready[key] = _finish_place(candidate, clues)
+                pending.remove(key)
+
+        LOGGER.warning(
+            "Clue preparation: attempted=%d accepted=%d rejected=%d",
+            len(batch), len(batch) - len(pending), len(pending)
+        )
+
+        if not pending:
+            break
+
         available = [p for p in available if selection.stop_key(p) not in pending]
 
     valid = [p for p in available if selection.stop_key(p) in ready]
@@ -2064,7 +2310,7 @@ def _generate_places(latitude, longitude, distance_miles, count, game_type, rout
     local = []
     catalog_leads = []
     catalog_records = catalog.nearby(origin, radius, route, limit)
-    if custom:
+    if custom or os.getenv("CATALOG_ONLY") != "1":
         extra = catalog.nearby(origin, radius, route, limit, research=True)
         catalog_records = list({(p.get("name"), p.get("latitude"), p.get("longitude")): p for p in catalog_records + extra}.values())
     for record in catalog_records:
@@ -2125,8 +2371,77 @@ def _generate_places(latitude, longitude, distance_miles, count, game_type, rout
     # Independent text discovery uses only public locality names, never player GPS.
     from . import discovery_fallback
     # Existing catalog coverage does not establish completeness.
+    source_deadline = time.monotonic() + _budget(SOURCE_SECONDS)
     tasks[("independent-geographic-wikipedia", region)] = (
-        lambda: discovery_fallback.geographic_wikipedia(origin, radius))
+        lambda d=source_deadline: discovery_fallback.geographic_wikipedia(origin, radius, deadline=d))
+    from . import wikidata_evidence
+
+    tasks[("independent-geographic-wikidata", region)] = (
+        lambda: wikidata_evidence.enrich_records(
+            wikidata_evidence.geographic_discovery(
+                *origin, radius=min(radius, 20000)
+            ),
+            max_entities=50,
+        )
+    )
+
+
+    # Nationwide discovery: no preconfigured cities or local datasets.
+    from . import overture_discovery
+    from . import website_research
+
+    def discover_overture(center):
+        from scripts.import_overture import normalize
+
+        records = overture_discovery.discover(
+            *center,
+            radius=min(20000, limit if route else radius),
+            budget=12,
+        )
+
+        normalized = []
+
+        for record in records:
+            website = website_research.website_url(record)
+            if website:
+                record["website"] = website
+
+            try:
+                item = normalize(record)
+            except (AssertionError, KeyError, TypeError, ValueError):
+                continue
+            if not item:
+                continue
+
+            data = dict(item["data"])
+            data.update(
+                latitude=item["latitude"],
+                longitude=item["longitude"],
+                public_id=item["id"],
+                distance=record["distance"],
+                source="overture",
+            )
+
+            normalized.append(data)
+
+        return overture_discovery.research_batch(
+            normalized,
+            theme,
+            count,
+            priority=discovery_fallback.research_priority,
+            limit=60,
+        )
+
+    overture_centers = (
+        _sample_route_coordinates(route, max_points=3)
+        if route else [origin]
+    )
+
+    for index, center in enumerate(overture_centers):
+        tasks[("overture-live", region, index)] = (
+            lambda center=center: discover_overture(center)
+        )
+
     area = discovery_fallback.locality(catalog_records)
     queries = discovery_fallback.subject_queries(theme)
 
@@ -2144,19 +2459,21 @@ def _generate_places(latitude, longitude, distance_miles, count, game_type, rout
             )
 
         tasks[("independent-wiki_search", region, index)] = (
-            lambda provider=search_local:
+            lambda provider=search_local, d=source_deadline:
                 discovery_fallback.search_queries(
-                    provider, queries, area))
-    if area and (custom or key == "local favorites"):
+                    provider, queries, area, deadline=d, spacing=0.15))
+    if custom or key == "local favorites":
         nearby_records = sorted(local + catalog_leads, key=lambda p: p["distance"])
-        tasks[("ai-leads", region)] = lambda: discovery_fallback.ai_leads(
-            theme, area, nearby_records, timeout=8)
+        tasks[("ai-leads", region)] = lambda: discovery_fallback.regional_ai_leads(
+            theme, catalog_records + nearby_records, origin, timeout=8)
     discovery = SOURCE_SECONDS
     results = settled(tasks, _budget(discovery), ttl=0)
+    from .geographic_integrity import reconcile_results
+    results = reconcile_results(results)
     # Persist only public provider records inside the requested geographic area.
     public_rows = [record for source, rows in results.items()
                    if (source[0].startswith("independent-")
-                       or source[0] == "ai-leads")
+                       or source[0] in ("ai-leads", "overture-live"))
                    for record in (rows or [])
                    if _live_candidate(record, origin, radius, route, limit) is not None]
     if public_rows:
@@ -2199,13 +2516,55 @@ def _generate_places(latitude, longitude, distance_miles, count, game_type, rout
     suggested_names = {p.get("name") for p in suggested}
     research = selection.merge(profiles + nearby_local + pool + leads, _distance_meters)
     research.sort(key=lambda p: (-discovery_fallback.research_priority(p, key), p["name"] not in suggested_names,
-                                not bool(p.get("website") or (p.get("tags") or {}).get("website")),
+                                not bool(website_research.website_url(p)),
                                 p["distance"]))
-    discovery_fallback.enrich_article_records(research, budget=6, max_pages=6)
+    for p in research:
+        p["_research_suggested"] = p["name"] in suggested_names
+
+    # Resolve linked articles without changing public place identities.
+    linked = [
+        p for p in research
+        if p.get("source") == "wikidata"
+        and any(
+            isinstance(e, dict) and e.get("wikipedia_title")
+            for e in p.get("evidence_sources", [])
+        )
+        and not any(
+            isinstance(e, dict) and e.get("kind") == "full_article"
+            for e in p.get("evidence_sources", [])
+        )
+    ][:50]
+
+    if linked and _budget(2.0) >= 1.5:
+        from . import wikidata_evidence
+        resolved = wikidata_evidence.resolve_article_ids(linked)
+
+        for original, enriched in zip(linked, resolved):
+            if enriched.get("wikipedia_page_id"):
+                original["wikipedia_page_id"] = enriched["wikipedia_page_id"]
+
+    # Recover article identities for mapped leads lacking documentary context.
+    # Work on copies so a late provider cannot mutate the active generation.
+    if _budget(2.0) >= 1.5:
+        import copy
+        named = [p for p in research if not p.get("summary") and not p.get("documentary_evidence")][:20]
+        copies = copy.deepcopy(named)
+        def recover():
+            discovery_fallback.recover_named_articles(copies)
+            return copies
+        recovered = settled({("named-articles", object()): recover}, _budget(1.5), ttl=0)
+        for rows in recovered.values():
+            for original, updated in zip(named, rows):
+                original.update(updated)
+    discovery_fallback.enrich_article_records(
+        research, budget=_budget(2.5), max_pages=6, theme=key
+    )
     contextual_rows = [
         p for p in research
-        if p.get('source') == 'wikipedia'
-        and str(p.get('public_id', '')).startswith('wikipedia/')
+        if p.get('source') in ('wikipedia', 'wikidata')
+        and str(p.get('public_id', '')).startswith(
+            ('wikipedia/', 'wikidata/')
+        )
         and p.get('latitude') is not None
         and p.get('longitude') is not None
         and any(
@@ -2216,7 +2575,28 @@ def _generate_places(latitude, longitude, distance_miles, count, game_type, rout
     ]
     if contextual_rows:
         discovery_fallback.persist(contextual_rows)
-    _enrich(research[:120])
+    # Prioritize documented thematic leads and records
+    # with independently researchable public websites.
+    # Keep every record in the discovery pool.
+    def enrichment_priority(p):
+        return (
+            bool(themes.evidence(p, key)),
+            discovery_fallback.research_priority(p, key),
+            bool(website_research.website_url(p)),
+            -p["distance"],
+        )
+
+    research.sort(key=enrichment_priority, reverse=True)
+    # Website-bearing leads must not be crowded out by records without
+    # a researchable URL. Keep the existing article/profile allocation.
+    website_leads = [p for p in research if website_research.website_url(p)]
+    enrichment_pool = list({id(p): p for p in research[:40] + website_leads[:12]}.values())
+    _enrich(enrichment_pool)
+    website_rows = [p for p in research if p.get("public_id") and p.get("source")
+                    and p.get("latitude") is not None and p.get("longitude") is not None
+                    and p.get("website_evidence") and p.get("website_evidence_url")]
+    if website_rows:
+        discovery_fallback.persist(website_rows)
     candidates.extend(p for p in research if _relevant(p, key))
     candidates.extend(p for p in leads if _relevant(p, key))
     candidates.extend(p for p in profiles if p.get("overview") and _relevant(p, key))
@@ -2246,7 +2626,7 @@ def _generate_places(latitude, longitude, distance_miles, count, game_type, rout
     for place in candidates:
         place["_score"] = rank(place) + secrets.randbelow(1500) / 100
     pool = (sorted(candidates, key=lambda p: p["distance"])[:60] if selection.round_trip_budget.get() is not None
-            else sorted(candidates, key=lambda p: (not p["_repeat"], p["_score"]), reverse=True)[:count * 3])
+            else sorted(candidates, key=lambda p: (not p["_repeat"], p["_score"]), reverse=True)[:max(36, count * 6)])
     prepared = {selection.stop_key(p) for p in ready}
     pool.extend(p for p in candidates if selection.stop_key(p) in prepared and p not in pool)
     try:
@@ -2319,3 +2699,160 @@ def geocode_address(address):
     if len(matches) > 1 or (name and f" {words(name)} " not in f" {words(address)} "):
         return {"matches": matches}
     return {"latitude": matches[0]["latitude"], "longitude": matches[0]["longitude"]}
+
+
+def _clue_evidence_view(place):
+    """Create a temporary clue-safe view without altering stored evidence."""
+    from .website_research import _TRANSACTIONAL
+    import re
+
+    def clean(value):
+        if not isinstance(value, str):
+            return value
+        return " ".join(
+            sentence.strip()
+            for sentence in re.split(r"(?<=[.!?])\s+|\n+", value)
+            if sentence.strip()
+            and not _TRANSACTIONAL.search(sentence)
+            and not _WEB_BOILERPLATE.search(sentence)
+        )
+
+    def copy_record(record):
+        result = dict(record)
+        for field in (
+            "summary", "description", "overview",
+            "website_evidence", "documentary_evidence", "text"
+        ):
+            if field in result:
+                result[field] = clean(result[field])
+
+        if isinstance(result.get("historical_evidence"), list):
+            result["historical_evidence"] = [
+                dict(item, passage=clean(item.get("passage")))
+                for item in result["historical_evidence"]
+                if isinstance(item, dict)
+            ]
+
+        if isinstance(result.get("evidence_sources"), list):
+            result["evidence_sources"] = [
+                copy_record(item) if isinstance(item, dict) else item
+                for item in result["evidence_sources"]
+            ]
+
+        return result
+
+    return copy_record(place)
+
+
+def _documentary_sentence_clues(place, theme, used):
+    """Construct clues from intact documentary sentences."""
+    import re
+    from itertools import combinations
+    from .website_research import _TRANSACTIONAL
+
+    place = _clue_evidence_view(place)
+
+    sources = [
+        place.get("documentary_evidence"),
+        place.get("overview"),
+        place.get("summary"),
+        *themes.retained_text(place)
+    ]
+
+    facts = []
+
+    for source in dict.fromkeys(
+        text for text in sources if isinstance(text, str) and text
+    ):
+        source = re.sub(r"(?m)^\s*=+.*?=+\s*$", "", source)
+
+        for sentence in re.split(r"(?<=[.!?])\s+|\n+", source):
+            sentence = re.sub(r"\s+", " ", sentence).strip()
+
+            if not 8 <= len(sentence.split()) <= 50:
+                continue
+
+            if len(sentence) > 320:
+                continue
+
+            if _TRANSACTIONAL.search(sentence):
+                continue
+
+            if re.search(
+                r"\b(?:read more|click here|registration fee|"
+                r"merch is now live|download league basics|"
+                r"registration closes|subscribe now)\b|https?://",
+                sentence, re.I
+            ):
+                continue
+
+            clue = _mask_generated_answer(sentence, place).strip()
+
+            if not _usable_hint(clue) or not _complete_hint(clue):
+                continue
+
+            if clue not in facts:
+                facts.append(clue)
+
+    facts.sort(
+        key=lambda clue: (
+            themes.evidence({"name": "", "summary": clue}, theme),
+            bool(re.search(r"\b(?:18|19|20)\d{2}\b", clue)),
+            len(clue.split())
+        ),
+        reverse=True
+    )
+
+    # Avoid testing hundreds of combinations when no
+    # candidate sentence establishes the requested theme.
+    if theme.casefold() not in THEME_TAGS and themes.groups(theme):
+        if not any(
+            themes.evidence({"name": "", "summary": fact}, theme)
+            for fact in facts[:16]
+        ):
+            return []
+
+    for triple in combinations(facts[:16], 3):
+        trial = set(used)
+        clues = _themed_clues(place=place, hints=list(triple), used=trial, theme=theme)
+
+        if len(clues) == 3:
+            used.update(trial)
+            return clues
+
+    return []
+
+
+# Evidence is reused only within one clue-generation operation.
+# No cross-game or player-specific cache is retained.
+from contextvars import ContextVar as _EvidenceContextVar
+
+_evidence_context = _EvidenceContextVar(
+    "clue_evidence_context", default=None
+)
+
+_grounded_facts_uncached = _grounded_facts
+
+
+def _grounded_facts(place):
+    cache = _evidence_context.get()
+    if cache is None:
+        return _grounded_facts_uncached(place)
+
+    key = id(place)
+    entry = cache.get(key)
+
+    if entry is not None and entry[0] is place:
+        return entry[1]
+
+    facts = _grounded_facts_uncached(place)
+    cache[key] = (place, facts)
+    return facts
+
+
+def _source_clues(place, theme, used):
+    token = _evidence_context.set({})
+    try:
+        return _source_clues_uncached(place, theme, used)
+    finally:
+        _evidence_context.reset(token)

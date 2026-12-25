@@ -7,3 +7,5 @@ requests
 openai
 
 python-dotenv
+psycopg[binary]==3.3.11
+overturemaps==2.2.0

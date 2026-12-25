@@ -42,7 +42,7 @@ def public_evidence(record):
         "source", "public_id", "url", "website",
         "heritage_url", "account_url", "summary",
         "description", "overview", "website_evidence",
-        "website_evidence_url", "attribution", "license"
+        "website_evidence_url", "documentary_evidence", "websites", "attribution", "license"
     )
     rows = list(record.get("evidence_sources") or [])
     item = {k: record[k] for k in fields if record.get(k)}
@@ -52,9 +52,28 @@ def public_evidence(record):
 
 
 def merge(records, distance):
+    import math
+    from collections import defaultdict
+    from itertools import product
+
     kept = []
     index = {}
+    spatial = defaultdict(list)
+
+    def cell(record):
+        lat, lon = map(math.radians, point(record))
+        radius = 6371000
+        size = 310
+        return (
+            math.floor(radius * math.cos(lat) * math.cos(lon) / size),
+            math.floor(radius * math.cos(lat) * math.sin(lon) / size),
+            math.floor(radius * math.sin(lat) / size),
+        )
+
+    offsets = tuple(product((-1, 0, 1), repeat=3))
+
     for p in records:
+        location_cell = cell(p)
         ids = identities(p)
         tags = p.get("tags") or {}
         if tags.get("wikidata"):
@@ -62,8 +81,24 @@ def merge(records, distance):
         matches = sorted({i for key in ids for i in index.get(key, [])})
         i = next((i for i in matches if distance(point(kept[i]), point(p)) <= 75), None)
         if i is None:
+            nearby_indices = sorted(
+                j
+                for dx, dy, dz in offsets
+                for j in spatial.get((
+                    location_cell[0] + dx,
+                    location_cell[1] + dy,
+                    location_cell[2] + dz
+                ), ())
+            )
+            i = next((
+                j for j in nearby_indices
+                if distance(point(kept[j]), point(p)) <= 300
+                and documented_same_building(kept[j], p)
+            ), None)
+        if i is None:
             i = len(kept)
             kept.append(dict(p, tags=dict(tags), aliases=list(p.get("aliases", []))))
+            spatial[location_cell].append(i)
         else:
             target = kept[i]
             evidence = public_evidence(target)
@@ -79,6 +114,15 @@ def merge(records, distance):
             for field in ("website", "account_url", "url"):
                 if not target.get(field) and p.get(field):
                     target[field] = p[field]
+            # Preserve alternate public URLs when the richer record is merged.
+            urls = []
+            for record in (target, p):
+                values = record.get("websites") or []
+                if isinstance(values, str):
+                    values = [values]
+                urls.extend(v for v in values if isinstance(v, str))
+            if urls:
+                target["websites"] = list(dict.fromkeys(urls))
             for field in ("topics", "eras", "categories"):
                 target[field] = list(dict.fromkeys((target.get(field) or []) + (p.get(field) or [])))
         for key in ids:
@@ -236,3 +280,70 @@ def choose_round_trip(pool, count, distance, budget):
     import logging
     logging.getLogger(__name__).warning("Total-distance selection: candidates=%d individually_reachable=%d requested=%d selected=%d budget_m=%.1f selected_route_m=%.1f", len(order), sum(matrix[0][i] + finish[i] <= maximum for i in range(1, len(points))), count, len(best), maximum, (sum(matrix[a][b] for a, b in zip((0,) + best, best + ((0,) if return_home else ()))) if best else 0))
     return [order[i-1] for i in best]
+
+
+
+from functools import lru_cache as _identity_cache
+import re as _identity_re
+
+_HISTORY_PHRASES = (
+    "built to house",
+    "to house",
+    "formerly housed",
+    "formerly known as",
+    "originally housed",
+    "originally known as",
+    "previously occupied by",
+)
+
+
+@_identity_cache(maxsize=8192)
+def _normalized_identity(value):
+    return " ".join(
+        _identity_re.findall(r"[^\W_]+", value.casefold())
+    )
+
+
+@_identity_cache(maxsize=8192)
+def _historical_document(summary, description, overview):
+    text = " " + _normalized_identity(
+        " ".join((summary, description, overview))
+    ) + " "
+
+    if not any(
+        " " + phrase + " " in text
+        for phrase in _HISTORY_PHRASES
+    ):
+        return ""
+
+    return text
+
+
+def documented_same_building(a, b):
+    """Require explicit documentary evidence of shared premises."""
+    for current, former in ((a, b), (b, a)):
+        text = _historical_document(*(
+            str(current.get(field) or "")
+            for field in ("summary", "description", "overview")
+        ))
+
+        if not text:
+            continue
+
+        name = _normalized_identity(
+            str(former.get("name", ""))
+        )
+
+        if len(name.split()) < 2:
+            continue
+
+        for phrase in _HISTORY_PHRASES:
+            prefix = " " + phrase + " "
+
+            if (
+                prefix + name + " " in text
+                or prefix + "the " + name + " " in text
+            ):
+                return True
+
+    return False

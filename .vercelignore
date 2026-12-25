@@ -6,3 +6,9 @@ reports/
 *.pyc
 .env
 .env.*
+.venv/
+.venv*/
+.coverage
+.pytest_cache/
+data/
+tests/

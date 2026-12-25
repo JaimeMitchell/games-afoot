@@ -17,12 +17,12 @@ class Text(HTMLParser):
         if tag in ('script','style','nav','footer','header','noscript','svg'):
             self.skip += 1
         if tag in ('p','div','article','section','h1','h2','li','br'):
-            self.parts.append(' ')
+            self.parts.append('\n')
     def handle_endtag(self, tag):
         if tag in ('script','style','nav','footer','header','noscript','svg'):
             self.skip = max(0,self.skip-1)
         if tag in ('p','div','article','section','li'):
-            self.parts.append(' ')
+            self.parts.append('\n')
     def handle_data(self, data):
         if not self.skip:
             self.parts.append(data)
@@ -40,7 +40,7 @@ class PublicHTTPS(http.client.HTTPSConnection):
             raw.close()
             raise
 
-def fetch(url):
+def fetch(url, *, raw=False):
     if not url.startswith(('http://','https://')):
         url = 'https://' + url
     for _ in range(3):
@@ -56,41 +56,416 @@ def fetch(url):
                 continue
             if r.status != 200 or 'text/html' not in r.getheader('Content-Type',''):
                 return ''
-            parser=Text(); parser.feed(r.read(250000).decode('utf-8','replace'))
-            return re.sub(r'\s+',' ',''.join(parser.parts)).strip()[:9000]
+            html = r.read(250000).decode('utf-8','replace')
+            if raw:
+                return html
+            parser=Text(); parser.feed(html)
+            return '\n'.join(re.sub(r'\s+', ' ', line).strip() for line in ''.join(parser.parts).splitlines() if line.strip())[:9000]
         finally:
             conn.close()
     return ''
 
-def research(url, name):
-    # Require a recognizable venue name in the source; never use AI memory as evidence.
-    for candidate in (urljoin(url.rstrip('/')+'/', 'about'), url):
-        try:
-            text=fetch(candidate)
-        except (OSError, ValueError, http.client.HTTPException):
+
+_TRANSACTIONAL = re.compile(
+    r"\b(?:add to cart|buy now|checkout|in stock|"
+    r"out of stock|free shipping|ships in|last one left|"
+    r"subscribe now|select quantity|ships within)\b",
+    re.I
+)
+
+_DOCUMENTARY = re.compile(
+    r"\b(?:founded|established|opened|built|designed|"
+    r"organized|formed|created|formerly|originally|"
+    r"historic|history|heritage|activism|advocacy|"
+    r"community|movement|liberation|served|"
+    r"operated|occupied|renamed|relocated|"
+    r"preserved|restored|since|dedicated)\b",
+    re.I
+)
+
+def documentary_text(text, name):
+    if not text or name.casefold() not in text.casefold():
+        return ""
+
+    sentences = re.split(r"(?<=[.!?])\s+|\n+", text)
+    retained = []
+
+    for sentence in sentences:
+        sentence = sentence.strip()
+        words = sentence.split()
+
+        if not 7 <= len(words) <= 100:
             continue
-        if name.casefold() in text.casefold() and len(text.split()) >= 35:
-            return {'website_evidence':text, 'website_evidence_url':candidate}
-    return {}
+        if _TRANSACTIONAL.search(sentence):
+            continue
+        if not _DOCUMENTARY.search(sentence):
+            continue
+        if sentence not in retained:
+            retained.append(sentence)
+
+    return " ".join(retained)[:6000]
+
+
+def research(url, name):
+    from concurrent.futures import ThreadPoolExecutor, wait
+
+    root = urlsplit(url)
+    base = root.scheme + "://" + root.netloc
+
+    candidates = list(dict.fromkeys([
+        urljoin(base, "/about"),
+        urljoin(base, "/history"),
+        urljoin(base, "/about-us"),
+        url
+    ]))
+
+    def evaluate(candidate):
+        try:
+            text = fetch(candidate)
+        except (OSError, ValueError, http.client.HTTPException):
+            return None
+
+        if not text or name.casefold() not in text.casefold():
+            return None
+
+        if len(text.split()) < 35:
+            return None
+
+        evidence = documentary_text(text, name)
+
+        if not evidence and not (
+            _DOCUMENTARY.search(text)
+            and not _TRANSACTIONAL.search(text)
+        ):
+            return None
+
+        sentences = re.split(r"(?<=[.!?])\s+|\n+", evidence)
+        sentences = [x for x in sentences if x.strip()]
+
+        score = (
+            len(sentences),
+            len(set(re.findall(r"\b(?:18|19|20)\d{2}\b", evidence))),
+            len(evidence.split())
+        )
+
+        return score, {
+            "website_evidence": text,
+            "documentary_evidence": evidence,
+            "website_evidence_url": candidate
+        }
+
+    executor = ThreadPoolExecutor(max_workers=4)
+
+    try:
+        jobs = [executor.submit(evaluate, u) for u in candidates]
+        done, pending = wait(jobs, timeout=3)
+
+        results = []
+
+        for i, job in enumerate(jobs):
+            if job not in done:
+                continue
+            result = job.result()
+            if result:
+                score, record = result
+                results.append((score, -i, record))
+
+        if results:
+            return max(results, key=lambda x: (x[0], x[1]))[2]
+
+        return {}
+
+    finally:
+        executor.shutdown(wait=False, cancel_futures=True)
+
+
+def website_url(place):
+    tags = place.get("tags") or {}
+    values = [
+        place.get("website"),
+        tags.get("website"),
+        tags.get("contact:website"),
+    ]
+    websites = place.get("websites") or []
+    if isinstance(websites, str):
+        websites = [websites]
+    if isinstance(websites, (list, tuple)):
+        values.extend(websites)
+
+    for value in values:
+        if not isinstance(value, str):
+            continue
+        value = value.strip()
+        if not value or len(value) >= 400:
+            continue
+        if "://" not in value:
+            value = "https://" + value
+        try:
+            parsed = urlsplit(value)
+            if (
+                parsed.scheme in ("http", "https")
+                and parsed.hostname
+                and "." in parsed.hostname
+                and not parsed.username
+                and not parsed.password
+                and parsed.port in (None, 80, 443)
+            ):
+                return value
+        except ValueError:
+            continue
+    return None
+
+
+
+def _valid_research_record(value):
+    return (
+        isinstance(value, dict)
+        and isinstance(value.get("documentary_evidence"), str)
+        and bool(value["documentary_evidence"].strip())
+    )
+
 
 def enrich(pool, settled, cache, end):
+    from .providers import WEBSITE
     targets={}
     for p in pool:
         tags=p.get('tags') or {}
-        url=p.get('website') or tags.get('website') or tags.get('contact:website')
+        url=website_url(p)
         if isinstance(url,str) and 0<len(url)<400:
             if not url.startswith(('http://','https://')): url='https://'+url
-            key='website-v1:'+url+'|'+p['name']
+            key='website-v10:'+url+'|'+p['name']
             if len(key)<=512: targets.setdefault(key,(url,[]))[1].append(p)
     targets=dict(list(targets.items())[:24])
     if not targets or time.monotonic()>=end: return
     hits=cache.exchange(targets,deadline=min(end,time.monotonic()+.5))
+    hits = {
+        k: v for k, v in hits.items()
+        if k in targets and _valid_research_record(v)
+    } if isinstance(hits, dict) else {}
+
     jobs={k:lambda u=u,n=rows[0]['name']:research(u,n) for k,(u,rows) in targets.items() if k not in hits}
-    updates=settled(jobs,max(0,min(4,end-time.monotonic())),ttl=0) if jobs else {}
-    updates={k:v for k,v in updates.items() if v}
+    website_end = min(end, time.monotonic() + 5)
+
+    updates = settled(
+        jobs, max(0, min(3.5, website_end-time.monotonic())),
+        ttl=0, pool=WEBSITE
+    ) if jobs else {}
+
+    updates = {
+        k: v for k, v in updates.items()
+        if k in targets and _valid_research_record(v)
+    } if isinstance(updates, dict) else {}
+
+    remaining = website_end - time.monotonic()
+
+    if remaining > .5:
+        secondary = {
+            k: lambda u=u, n=rows[0]['name']: research_linked_history(u,n)
+            for k,(u,rows) in targets.items()
+            if k not in hits and k not in updates
+        }
+
+        secondary = dict(list(secondary.items())[:4])
+
+        linked = settled(
+            secondary,
+            max(0, website_end-time.monotonic()),
+            ttl=0, pool=WEBSITE
+        ) if secondary else {}
+
+        for k, records in (
+            linked.items() if isinstance(linked, dict) else ()
+        ):
+            if k not in targets:
+                continue
+            if isinstance(records, dict):
+                records = [records]
+            if not isinstance(records, (list, tuple)):
+                continue
+            records = [
+                record for record in records
+                if _valid_research_record(record)
+            ]
+            if not records:
+                continue
+
+            updates[k] = max(
+                records,
+                key=lambda record: len(
+                    record.get('documentary_evidence', '').split()
+                )
+            )
     if updates: cache.exchange(updates=updates,deadline=end)
     for k,v in {**hits,**updates}.items():
         for p in targets[k][1]:
             p.update(v)
             # Preserve archive accounts; append public website text to existing summary.
-            p['summary']=' '.join(filter(None,(p.get('summary'),v.get('website_evidence'))))
+            p['summary']='\n'.join(filter(None,(p.get('summary'),v.get('documentary_evidence'))))
+
+
+
+
+def historical_links(html, url, limit=4):
+    """Discover actual same-host documentary links."""
+    from html.parser import HTMLParser
+    from urllib.parse import urljoin, urlsplit, urldefrag
+
+    class Links(HTMLParser):
+        def __init__(self):
+            super().__init__()
+            self.links = []
+            self.current = None
+            self.words = []
+
+        def handle_starttag(self, tag, attrs):
+            if tag == "a":
+                self.current = dict(attrs).get("href")
+                self.words = []
+
+        def handle_data(self, data):
+            if self.current:
+                self.words.append(data)
+
+        def handle_endtag(self, tag):
+            if tag == "a" and self.current:
+                self.links.append((
+                    self.current, " ".join(self.words)
+                ))
+                self.current = None
+
+    parser = Links()
+    parser.feed(html)
+
+    origin = urlsplit(url)
+    found = {}
+
+    for href, label in parser.links:
+        candidate = urldefrag(urljoin(url, href))[0]
+        parts = urlsplit(candidate)
+
+        if (
+            parts.scheme not in ("http", "https")
+            or parts.hostname != origin.hostname
+            or parts.username or parts.password
+            or parts.port not in (None, 80, 443)
+            or parts.query
+            or candidate == url
+        ):
+            continue
+
+        text = label + " " + parts.path.replace("-", " ")
+
+        score = sum(
+            bool(re.search(pattern, text, re.I))
+            for pattern in (
+                r"\bhistory\b",
+                r"\bheritage\b",
+                r"\barchives?\b",
+                r"\bour story\b",
+                r"\bfounding\b",
+                r"\banniversary\b",
+                r"\babout\b",
+                r"\btimeline\b",
+                r"\bmilestones?\b",
+                r"\blegacy\b",
+            )
+        )
+
+        if score:
+            historical = bool(re.search(
+                r"\b(?:history|heritage|archives?|timeline|"
+                r"founding|anniversary|legacy|milestones?)\b",
+                text, re.I
+            ))
+
+            administrative = bool(re.search(
+                r"\b(?:leadership|board members|job descriptions?|"
+                r"officers|committee assignments|membership forms?)\b",
+                text, re.I
+            ))
+
+            score += 10 * historical
+            score -= 3 * administrative
+
+            found[candidate] = max(
+                score, found.get(candidate, -100)
+            )
+
+    return sorted(
+        found, key=lambda u: (-found[u], u)
+    )[:limit]
+
+
+def research_linked_history(url, name):
+    """Research actual documentary links with bounded concurrency."""
+    from concurrent.futures import ThreadPoolExecutor, wait
+    import time
+
+    started = time.monotonic()
+
+    try:
+        html = fetch(url, raw=True)
+        candidates = historical_links(html, url, limit=4)
+    except (OSError, ValueError, http.client.HTTPException):
+        return []
+
+    def evaluate(candidate):
+        try:
+            text = fetch(candidate)
+            evidence = documentary_text(text, name)
+
+            if not evidence:
+                return None
+
+            sentences = re.split(r"(?<=[.!?])\s+|\n+", evidence)
+
+            if not any(
+                re.search(
+                    r"\b(?:founded|established|organized|formed|"
+                    r"opened|built|formerly|originally|"
+                    r"relocated|renamed|preserved|restored|"
+                    r"since|history|advocacy|activism|liberation)\b",
+                    sentence, re.I
+                )
+                for sentence in sentences
+            ):
+                return None
+
+            return {
+                "website_evidence": text,
+                "documentary_evidence": evidence,
+                "website_evidence_url": candidate
+            }
+        except (OSError, ValueError, http.client.HTTPException):
+            return None
+
+    remaining = max(0, 6 - (time.monotonic() - started))
+
+    if not candidates or not remaining:
+        return []
+
+    executor = ThreadPoolExecutor(max_workers=4)
+
+    try:
+        jobs = [executor.submit(evaluate, u) for u in candidates]
+        done, pending = wait(jobs, timeout=remaining)
+
+        results = []
+        seen = set()
+
+        for job in jobs:
+            if job not in done:
+                continue
+
+            result = job.result()
+
+            if result:
+                evidence = result["documentary_evidence"]
+                if evidence not in seen:
+                    seen.add(evidence)
+                    results.append(result)
+
+        return results
+
+    finally:
+        executor.shutdown(wait=False, cancel_futures=True)

@@ -621,6 +621,9 @@ details[open] .card-kicker::after { transform: rotate(225deg); }
 .clue-nav { display: flex; align-items: center; gap: 6px; }
 .clue-nav button { background: transparent; border: 0; color: var(--signal-dark); font-size: 22px; cursor: pointer; padding: 2px 6px; }
 .clue-nav button:disabled { opacity: .35; }
+.final-nudge { margin-top: 10px; padding-top: 8px; border-top: 1px dashed var(--line-strong); }
+.nudge-toggle { background: transparent; border: 0; color: var(--signal-dark); font-size: 13px; font-weight: 600; padding: 2px 0; cursor: pointer; text-decoration: underline; }
+.nudge-text { margin-top: 6px; font-size: 14px; font-style: italic; }
 .clue-dots { display: flex; justify-content: center; gap: 5px; color: var(--signal-dark); font-size: 11px; }
 .single-clue .primary-button { margin-top: 8px; }
 
@@ -706,3 +709,19 @@ details[open] .card-kicker::after { transform: rotate(225deg); }
     .active-hunt-panel .hunt-content { align-self: start; max-height: 65%; }
     .active-hunt-panel:has(.expanded) + .map-panel { visibility: visible; }
 }
+
+/* Requested compact controls; no change to map artwork. */
+.setup-content[hidden] { display: none !important; }
+.partial-offer button { border-radius: 999px; text-align: center; justify-content: center; color: white; min-height: 44px; }
+.partial-offer .expand-offer { background: #42654e; }
+.partial-offer .search-offer { background: #9d382a; }
+.timer-toggle { background: transparent; border: 0; padding: 4px; min-height: 44px; cursor: pointer; }
+.hunt-loading-pill { width: max-content; }
+.active-hunt-panel .hunt-content, .setup-panel .setup-content { max-height: none; overflow: visible; }
+@media (max-width: 760px), (max-width: 960px) and (pointer: coarse) {
+    .active-hunt-panel .hunt-content, .setup-panel .setup-content { max-height: none; }
+}
+
+/* Center the timer between the existing controls. */
+.hunt-toolbar-end { flex: 1 1 auto; justify-content: space-between; }
+.hunt-toolbar-end .hunt-timer { flex: 1 1 auto; text-align: center; }

@@ -14,7 +14,7 @@ from app.models.source import CatalogPlace, db
 
 BORO = dict(M="Manhattan", B="Brooklyn", X="the Bronx", Q="Queens", R="Staten Island",
             MN="Manhattan", BK="Brooklyn", BX="the Bronx", QN="Queens", SI="Staten Island")
-EXCLUDE = re.compile(r"\b(houses?|residences?|apartments?|homes?|private|restricted|cemetery|"
+EXCLUDE = re.compile(r"\b("
                      r"ruins|archeological|archaeological|wreck|demolished|destroyed|school|prison|"
                      r"hospital|military|farm|plantation|ranch|burial|cave|mine|offshore)\b", re.I)
 PUBLIC = re.compile(r"\b(museums?|libraries|library|parks?|theat(?:er|re)s?|cinema|gallery|art|"
@@ -152,17 +152,9 @@ def wiki_records(folder, excluded):
             if name in excluded:
                 continue
             label = name + " " + detail
-            if EXCLUDE.search(label) or re.search(r"\b(demolished|former building|defunct|event|index|proposed|planned|unbuilt)\b", label, re.I):
-                continue
-            if not (PUBLIC.search(label) or re.search(r"\b(buildings?|sculpture|basilica|palace|bust|monument|plaza|cat[eé]dral)\b", label, re.I)):
-                continue
-            if re.search(r"\b(?:radio station|hall of fame|television station|former|defunct|destroyed|demolished|torn down|razed|dismantled|burned down|permanently closed)\b", label, re.I):
+            if EXCLUDE.search(label) or re.search(r"\b(event|index|proposed|planned|unbuilt)\b", label, re.I):
                 continue
             story = site["summary"]
-            if re.search(r"\b(?:demolished|razed|torn down|burned down|permanently closed|ceased operations)\b", story, re.I):
-                continue
-            if re.search(r"^[^.]{1,150}\bwas (?:a|an|the)\b", story, re.I):
-                continue
             if not site["summary"]:
                 continue
             if re.search(r"\b(1[0-9]{3}|20[0-2][0-9])\b", site["summary"]):
