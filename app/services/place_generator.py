@@ -1149,6 +1149,17 @@ def _mask_generated_answer(text, place):
                         flags=re.I
                     )
 
+    # Conceal a distinctive venue brand when it names an interior space.
+    if len(words) == 2 and words[-1].casefold() in {"bar", "pub", "lounge", "club"}:
+        short = words[0]
+        if len(short) >= 4 and short.casefold() not in {
+            "local", "corner", "central", "public", "union", "grand",
+            "royal", "main", "city", "sports", "wine", "coffee"
+        }:
+            text = re.sub(
+                rf"\b{re.escape(short)}\s+(?=ballroom\b|lounge\b|stage\b|room\b)",
+                "", text, flags=re.I,
+            )
     return text
 
 
