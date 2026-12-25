@@ -37,6 +37,20 @@ def identities(p):
     return result
 
 
+def public_evidence(record):
+    fields = (
+        "source", "public_id", "url", "website",
+        "heritage_url", "account_url", "summary",
+        "description", "overview", "website_evidence",
+        "website_evidence_url", "attribution", "license"
+    )
+    rows = list(record.get("evidence_sources") or [])
+    item = {k: record[k] for k in fields if record.get(k)}
+    if item and item not in rows:
+        rows.append(item)
+    return rows
+
+
 def merge(records, distance):
     kept = []
     index = {}
@@ -52,10 +66,18 @@ def merge(records, distance):
             kept.append(dict(p, tags=dict(tags), aliases=list(p.get("aliases", []))))
         else:
             target = kept[i]
+            evidence = public_evidence(target)
+            for item in public_evidence(p):
+                if item not in evidence:
+                    evidence.append(item)
+            target["evidence_sources"] = evidence
             target["aliases"] = sorted((source_names(target) | source_names(p)) - {target["name"]})
             target["tags"].update({k: v for k, v in tags.items() if not target["tags"].get(k)})
             for field in ("summary", "description", "overview", "heritage_url", "kind", "wikidata_description"):
                 if len(p.get(field) or "") > len(target.get(field) or ""):
+                    target[field] = p[field]
+            for field in ("website", "account_url", "url"):
+                if not target.get(field) and p.get(field):
                     target[field] = p[field]
             for field in ("topics", "eras", "categories"):
                 target[field] = list(dict.fromkeys((target.get(field) or []) + (p.get(field) or [])))

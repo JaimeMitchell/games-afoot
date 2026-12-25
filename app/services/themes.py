@@ -71,11 +71,28 @@ def discovery_terms(theme):
     return words
 
 
+def retained_text(place):
+    """Return unique historical text retained from public sources."""
+    texts = []
+    for source in place.get("evidence_sources") or []:
+        if not isinstance(source, dict):
+            continue
+        for field in ("summary", "description", "overview",
+                      "website_evidence"):
+            value = source.get(field)
+            if isinstance(value, str) and value.strip():
+                value = value.strip()
+                if value not in texts:
+                    texts.append(value)
+    return texts
+
+
 def evidence(place, theme):
     """Count exact subject matches without treating addresses or access as history."""
     tags = place.get("tags") or {}
     title = re.sub(r"\b\w+ (street|avenue|road|lane|boulevard)\b", "", place["name"], flags=re.I)
     details = [place.get(k) or "" for k in ("kind", "description", "summary", "overview", "wikidata_description")]
+    details.extend(retained_text(place))
     details.extend(place.get("categories") or [])
     details.extend(place.get("topics") or [])
     for k in ("historic", "heritage", "tourism", "leisure", "natural", "amenity", "artwork_type",

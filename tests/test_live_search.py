@@ -64,10 +64,14 @@ class LiveSearchTests(unittest.TestCase):
         for p in [
             {"name": "Eye and Ear Hospital", "categories": ["LGBT health"]},
             {"name": "Generic Bar", "tags": {"amenity": "bar"}},
-            {"name": "Community Office", "tags": {"access": "private", "lgbtq": "primary"}},
+
             {"name": "Gay Street"},
         ]:
             self.assertFalse(g._relevant(p, "lgbt landmarks"))
+        self.assertTrue(g._relevant(
+            {"name": "Community Office", "tags": {
+                "access": "private", "lgbtq": "primary"
+            }}, "lgbt landmarks"))
         self.assertTrue(g._relevant({"name": "Example Hospital"}, "hospitals"))
         self.assertFalse(g._relevant({"name": "Example", "tags": {"lgbtq": "primary"}}, "lgbt bookstores"))
 

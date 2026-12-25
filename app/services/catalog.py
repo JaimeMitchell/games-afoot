@@ -41,7 +41,7 @@ def _bundled(low, high, ranges):
                 conn.execute(sql + " LIMIT ?", [*params, LIMIT])]
 
 
-def nearby(origin, radius, route, limit):
+def nearby(origin, radius, route, limit, *, research=False):
     if not has_app_context():
         return []
     points = route or [origin]
@@ -51,7 +51,9 @@ def nearby(origin, radius, route, limit):
     offsets = [(p[1]-origin[1]+180) % 360-180 for p in points]
     left, right = origin[1]+min(offsets)-dx, origin[1]+max(offsets)+dx
     ranges = [] if right-left >= 360 else [(left+i, right+i) for i in (-360, 0, 360)]
-    query = select(Place.data).where(Place.playable, Place.latitude.between(low, high))
+    query = select(Place.data).where(Place.latitude.between(low, high))
+    if not research:
+        query = query.where(Place.playable)
     if ranges:
         query = query.where(or_(*(Place.longitude.between(a, b) for a, b in ranges)))
     try:

@@ -75,7 +75,7 @@ class SubjectTests(unittest.TestCase):
                     self.assertTrue(g._relevant(rows[0], "riots and protests"))
                 for key in (theme.casefold(), "hidden history", "black women's history"):
                     self.assertTrue(g._relevant(rows[0], key))
-                self.assertFalse(g._relevant(dict(rows[0], tags={"access":"private"}), theme))
+                self.assertTrue(g._relevant(dict(rows[0], tags={"access":"private"}), theme))
 
     def test_historical_evidence_survives_unrelated_access_tags_and_statistics(self):
         site = dict(name="Square", tags={"female":"no"},

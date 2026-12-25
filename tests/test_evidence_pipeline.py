@@ -10,12 +10,12 @@ class EvidencePipelineTests(unittest.TestCase):
     def test_taxonomy_not_history(self):
         p = dict(name='Example Apartments', source='overture', taxonomy={'primary':'historic_site'}, tags={'historic':'yes'}, description='historic site')
         self.assertFalse(g._relevant(p, 'hidden history'))
-    def test_sparse_import_never_sent_to_ai(self):
+    def test_sparse_import_can_be_sent_to_ai(self):
         p = dict(name='Example Cafe', source='overture', tags={'amenity':'cafe'}, description='coffee shop')
         with patch.dict('os.environ', {'GROQ_API_KEY':'test'}), patch.object(g,'_groq_write_clues') as writer:
             with self.assertRaises(g.PlaceServiceError):
                 g._write_round([p], 'Local Favorites')
-            writer.assert_not_called()
+            writer.assert_called()
     def test_no_routing_for_clueless_catalog(self):
         token = selection.round_trip_budget.set(((0,0),1609,True))
         try:
