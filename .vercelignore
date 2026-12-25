@@ -10,5 +10,5 @@ reports/
 .venv*/
 .coverage
 .pytest_cache/
-data/
+/data/
 tests/

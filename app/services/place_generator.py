@@ -1324,10 +1324,20 @@ _WEB_BOILERPLATE = re.compile(
     r"arrive early and indulge|premium cocktails)\b", re.I)
 
 
+def _publication_copy_safe(text):
+    """Shared presentation guard for fresh, cached and persisted hints."""
+    from . import fact_pipeline
+    return isinstance(text, str) and not (
+        fact_pipeline._FIRST_PERSON_RE.search(text)
+        or fact_pipeline._PROMO_RE.search(text)
+    )
+
+
 def _usable_hint(text):
     return (isinstance(text, str) and bool(text.strip())
             and not re.search(r"\b(?:amenity|shop|leisure|tourism|historic|building)\s*=", text, re.I)
             and not _WEB_BOILERPLATE.search(text)
+            and _publication_copy_safe(text)
             and not re.search(r"\b(?:[A-Z]{2,}\s+){4,}[A-Z]{2,}\b", text)
             and not _WORD_GAME.search(text) and not _CONTEXT_DEPENDENT.search(text.strip()))
 
@@ -1769,7 +1779,8 @@ def _source_clues_uncached(place, theme, used):
         place = dict(place, summary="", tags={}, aliases=[*place.get("aliases", []),
                      place["name"].removesuffix(" & Annex")])
     if (
-        place.get("historical_evidence")
+        place.get("account_url")
+        or place.get("historical_evidence")
         or place.get("passages")
         or place.get("attributed_evidence")
         or place.get("documentary_evidence")
@@ -1883,7 +1894,7 @@ def _clue_identity(place):
 def _clue_cache_key(place, theme):
     import hashlib
     payload = json.dumps([theme.casefold(), _clue_identity(place), _grounded_facts(place)], ensure_ascii=False)
-    return "clues-v17:" + hashlib.sha256(payload.encode()).hexdigest()
+    return "clues-v18:" + hashlib.sha256(payload.encode()).hexdigest()
 
 
 def _write_round(places, theme):
@@ -1894,7 +1905,7 @@ def _write_round(places, theme):
     import hashlib
     cache_keys = {
         _clue_identity(p): hashlib.sha256(
-            ("documentary-v17:" + str(_clue_cache_key(p, theme))).encode()
+            ("documentary-v18:" + str(_clue_cache_key(p, theme))).encode()
         ).hexdigest()
         for p in places
     }
