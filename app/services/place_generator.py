@@ -1082,7 +1082,7 @@ def _answer_pattern(words, context):
 def _mask_generated_answer(text, place):
     """Hide the record's own names and documented short forms, preserving punctuation."""
     text = re.sub(
-        r"^\s*About\s*[|—–]\s*About\s+",
+        r"^\s*About\s*[|—–]\s*(?:it\s+)?About\s+",
         "", text, flags=re.I,
     )
     context = " ".join(place.get(k) or "" for k in ("overview", "summary", "description"))
@@ -1462,6 +1462,11 @@ def _validated_clues(place, hints, used):
         if len(key.split()) < 6 or len(text) > 320 or key in used or key in keys:
             return []
         keys.add(key)
+        text = text.strip()
+        if text:
+            text = text[0].upper() + text[1:]
+            if not text.endswith((".", "!", "?")):
+                text += "."
         clues.append(text)
     terms = set(re.findall(r"[^\W_]{4,}", evidence.casefold())) - {
         "this", "that", "with", "from", "have", "were", "their", "they", "which", "there",
@@ -1929,7 +1934,7 @@ def _write_round(places, theme):
     import hashlib
     cache_keys = {
         _clue_identity(p): hashlib.sha256(
-            ("documentary-v19:" + str(_clue_cache_key(p, theme))).encode()
+            ("documentary-v20:" + str(_clue_cache_key(p, theme))).encode()
         ).hexdigest()
         for p in places
     }
