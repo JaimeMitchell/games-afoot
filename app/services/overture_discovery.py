@@ -18,10 +18,7 @@ def distance(lat, lon, y, x):
 
 
 def discover(lat, lon, radius=1609.344, budget=15):
-    from overturemaps.core import (
-        record_batch_reader, StacIndexWarning
-    )
-    from shapely import from_wkb
+    from .overture_duckdb import read_places, decode_point
 
     if not (
         math.isfinite(lat)
@@ -64,86 +61,52 @@ def discover(lat, lon, radius=1609.344, budget=15):
         if time.monotonic() >= end:
             break
 
-        # Never fall back to an unbounded global file scan.
-        with warnings.catch_warnings():
-            warnings.simplefilter("error", StacIndexWarning)
+        for raw in read_places(bbox, end):
+            if time.monotonic() >= end:
+                break
 
-            reader = record_batch_reader(
-                "place",
-                bbox=bbox,
-                connect_timeout=3,
-                request_timeout=5,
-                stac=True
+            name = (raw.get("names") or {}).get("primary")
+            identifier = raw.get("id")
+            sources = raw.get("sources") or []
+
+            if not identifier or not name or not sources:
+                continue
+
+            if not all(s.get("license") for s in sources):
+                continue
+
+            try:
+                y, x = decode_point(raw["geometry"])
+            except (TypeError, ValueError, AttributeError):
+                continue
+
+            if not math.isfinite(y) or not math.isfinite(x):
+                continue
+
+            meters = distance(lat, lon, y, x)
+            if meters > radius:
+                continue
+
+            category = (
+                (raw.get("taxonomy") or {}).get("primary")
+                or raw.get("basic_category")
+                or ""
             )
 
-        if reader is None:
-            continue
+            raw.pop("geometry", None)
+            raw.pop("names", None)
 
-        try:
-            for batch in reader:
-                if time.monotonic() >= end:
-                    break
+            raw.update(
+                name=name,
+                latitude=y,
+                longitude=x,
+                source="overture",
+                public_id="overture/" + identifier,
+                description=category.replace("_", " "),
+                distance=meters
+            )
 
-                columns = [
-                    "id", "geometry", "names", "websites",
-                    "addresses", "confidence", "taxonomy",
-                    "basic_category", "operating_status",
-                    "sources"
-                ]
-
-                available = [
-                    c for c in columns
-                    if c in batch.schema.names
-                ]
-
-                for raw in batch.select(available).to_pylist():
-                    name = (raw.get("names") or {}).get("primary")
-                    identifier = raw.get("id")
-                    sources = raw.get("sources") or []
-
-                    if not identifier or not name or not sources:
-                        continue
-
-                    if not all(s.get("license") for s in sources):
-                        continue
-
-                    try:
-                        point = from_wkb(raw["geometry"])
-                        if point.geom_type != "Point" or point.is_empty:
-                            continue
-                        y, x = point.y, point.x
-                    except (TypeError, ValueError, AttributeError):
-                        continue
-
-                    if not math.isfinite(y) or not math.isfinite(x):
-                        continue
-
-                    meters = distance(lat, lon, y, x)
-                    if meters > radius:
-                        continue
-
-                    category = (
-                        (raw.get("taxonomy") or {}).get("primary")
-                        or raw.get("basic_category")
-                        or ""
-                    )
-
-                    raw.pop("geometry", None)
-                    raw.pop("names", None)
-
-                    raw.update(
-                        name=name,
-                        latitude=y,
-                        longitude=x,
-                        source="overture",
-                        public_id="overture/" + identifier,
-                        description=category.replace("_", " "),
-                        distance=meters
-                    )
-
-                    results[identifier] = raw
-        finally:
-            reader.close()
+            results[identifier] = raw
 
     return sorted(
         results.values(),
