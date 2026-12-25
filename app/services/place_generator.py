@@ -1334,6 +1334,8 @@ def _publication_copy_safe(text):
 
 
 def _usable_hint(text):
+    if re.search(r"\b(?:site designed by|site built by|website designed by|website built by|stay informed|get updates about)\b", str(text or ""), re.I):
+        return False
     return (isinstance(text, str) and bool(text.strip())
             and not re.search(r"\b(?:amenity|shop|leisure|tourism|historic|building)\s*=", text, re.I)
             and not _WEB_BOILERPLATE.search(text)
