@@ -48,11 +48,8 @@
 
 * { box-sizing: border-box; }
 
-body {
-    margin: 0;
-    min-height: 100vh;
-    background: var(--paper);
-}
+html, body, #root { height: 100%; overflow: hidden; }
+body { margin: 0; background: var(--paper); }
 
 button, input, select { font: inherit; }
 button { cursor: pointer; }
@@ -62,10 +59,14 @@ a { color: inherit; text-decoration: none; }
 
 .app-shell {
     --panel-width: 400px;
-    position: relative;
+    /* A pinch can move the visible area inside the layout viewport on desktop too. */
+    position: fixed;
+    inset: var(--view-top, 0) auto auto var(--view-left, 0);
+    width: var(--view-width, 100%);
     height: 100vh;
+    height: var(--view-height, 100dvh);
     min-height: 0;
-    height: 100dvh;
+    container-type: size;
     overflow: hidden;
 }
 
@@ -79,7 +80,7 @@ a { color: inherit; text-decoration: none; }
 .wordmark {
     display: block;
     flex: none;
-    width: var(--panel-width);
+    width: 100%;
     padding: 10px 10px 3px;
 }
 .wordmark img { display: block; width: 100%; max-width: 100%; aspect-ratio: 2152 / 412; object-fit: contain; }
@@ -109,6 +110,7 @@ a { color: inherit; text-decoration: none; }
 .panel-toggle, .map-notice { display: none; }
 .topbar-actions {
     display: flex;
+    flex: none;
     flex-wrap: wrap;
     align-items: center;
     justify-content: space-between;
@@ -150,6 +152,7 @@ a { color: inherit; text-decoration: none; }
     bottom: 14px;
     z-index: 800;
     width: var(--panel-width);
+    max-width: calc(100% - 28px);
     display: flex;
     flex-direction: column;
     border-radius: 12px;
@@ -157,7 +160,7 @@ a { color: inherit; text-decoration: none; }
     background: var(--paper);
     box-shadow: var(--shadow-float);
 }
-.control-body { overflow: auto; overflow-wrap: anywhere; }
+.control-body { min-height: 0; overflow: auto; overscroll-behavior: contain; overflow-wrap: anywhere; }
 .setup-content, .hunt-content { padding: 18px; }
 .setup-form > .field-label:first-child { margin-top: 0; }
 .eyebrow { color: var(--muted); margin: 0 0 28px; }
@@ -460,6 +463,14 @@ details[open] .card-kicker::after { transform: rotate(225deg); }
     .app-shell { --panel-width: 440px; }
 }
 
+/* Give the controls more room on very large desktops and zoomed-out pages. */
+@container (min-width: 2100px) and (min-height: 1100px) {
+    .side-panel, .map-panel .leaflet-bottom { zoom: 1.25; }
+}
+@container (min-width: 2800px) and (min-height: 1450px) {
+    .side-panel, .map-panel .leaflet-bottom { zoom: 1.5; }
+}
+
 .field-label, .eyebrow, .gps-link, .range-ends, .summary-tag, .progress-heading small,
 .distance-badge, .locked-clue p b, .revealed-clue p b, .next-clue-note,
 .arrival-card small, .score-card > span, summary.card-kicker {
@@ -482,17 +493,9 @@ details[open] .card-kicker::after { transform: rotate(225deg); }
 .modal-backdrop { grid-template: minmax(0, 1fr) / minmax(0, 1fr); overflow-wrap: anywhere; }
 
 @media (max-width: 760px), (max-width: 960px) and (pointer: coarse) {
-    body { min-height: 100dvh; }
-    .app-shell {
-        position: fixed;
-        inset: var(--view-top, 0) auto auto var(--view-left, 0);
-        width: var(--view-width, 100%);
-        height: var(--view-height, 100dvh);
-    }
     .app-shell {
         display: flex;
         flex-direction: column;
-        container-type: size;
         padding: env(safe-area-inset-top) max(8px, env(safe-area-inset-right)) env(safe-area-inset-bottom) max(8px, env(safe-area-inset-left));
         background: #eef7f9;
         --ink: #013756;
@@ -616,7 +619,7 @@ details[open] .card-kicker::after { transform: rotate(225deg); }
 .live-proximity { text-align: center; font: 600 13px var(--sans, inherit); margin: 8px 0; }
 .single-clue { padding: 12px; }
 .clue-nav { display: flex; align-items: center; gap: 6px; }
-.clue-nav button { background: transparent; border: 0; color: var(--signal-dark); font-size: 22px; cursor: pointer; padding: 2px 6px; }
+.clue-nav button { min-width: 44px; min-height: 44px; background: transparent; border: 0; color: var(--signal-dark); font-size: 22px; cursor: pointer; padding: 2px 6px; }
 .clue-nav button:disabled { opacity: .35; }
 .final-nudge { margin-top: 10px; padding-top: 8px; border-top: 1px dashed var(--line-strong); }
 .nudge-toggle { background: transparent; border: 0; color: var(--signal-dark); font-size: 13px; font-weight: 600; padding: 2px 0; cursor: pointer; text-decoration: underline; }
@@ -652,7 +655,7 @@ details[open] .card-kicker::after { transform: rotate(225deg); }
 .single-clue .primary-button:disabled { background: white; color: var(--signal-dark); }
 .single-clue .primary-button:hover:not(:disabled) { background: var(--map-wash); }
 @media (max-width: 760px), (max-width: 960px) and (pointer: coarse) {
-    .topbar-actions:has(.hunt-toolbar-end) { flex-wrap: nowrap; gap: 4px; }
+    .topbar-actions:has(.hunt-toolbar-end) { gap: 4px; }
     .topbar-actions:has(.hunt-toolbar-end) > button { flex: 0 1 auto; font-size: .8rem; padding: 4px; }
     .hunt-toolbar-end { gap: 4px; }
     .hunt-toolbar-end .clock-out { font-size: .8rem; padding: 4px 7px; }
@@ -703,8 +706,21 @@ details[open] .card-kicker::after { transform: rotate(225deg); }
 .active-hunt-panel { bottom: auto; max-height: calc(100% - 28px); }
 @media (max-width: 760px), (max-width: 960px) and (pointer: coarse) {
     .active-hunt-panel { max-height: none; }
-    .active-hunt-panel .hunt-content { align-self: start; max-height: 65%; }
+    .active-hunt-panel .hunt-content { align-self: start; max-height: calc(100% - 200px); }
     .active-hunt-panel:has(.expanded) + .map-panel { visibility: visible; }
+
+    /* Reserve space for the map buttons below the card, or beside it in landscape. */
+    @container (min-width: 480px) and (max-height: 680px) {
+        .control-body.expanded { justify-self: start; width: min(420px, 100% - 76px); }
+        .active-hunt-panel .hunt-content { max-height: 100%; }
+    }
+    @container (max-width: 479px) and (max-height: 700px) {
+        .map-panel .leaflet-control-zoom { display: flex; }
+        .map-panel .leaflet-control-zoom a { border-radius: 0; border-bottom: 0; }
+        .map-panel .leaflet-control-zoom a + a { border-left: 1px solid var(--line-strong); }
+        .map-panel .leaflet-control-zoom + .leaflet-control { clear: none; }
+        .active-hunt-panel .hunt-content { max-height: min(100%, max(140px, 100% - 100px)); }
+    }
 }
 
 /* Requested compact controls; no change to map artwork. */
@@ -714,10 +730,6 @@ details[open] .card-kicker::after { transform: rotate(225deg); }
 .partial-offer .search-offer { background: #9d382a; }
 .timer-toggle { background: transparent; border: 0; padding: 4px; min-height: 44px; cursor: pointer; }
 .hunt-loading-pill { width: max-content; }
-.active-hunt-panel .hunt-content, .setup-panel .setup-content { max-height: none; overflow: visible; }
-@media (max-width: 760px), (max-width: 960px) and (pointer: coarse) {
-    .active-hunt-panel .hunt-content, .setup-panel .setup-content { max-height: none; }
-}
 
 /* Center the timer between the existing controls. */
 .hunt-toolbar-end { flex: 1 1 auto; justify-content: space-between; }

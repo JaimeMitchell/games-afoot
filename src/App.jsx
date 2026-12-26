@@ -1,4 +1,4 @@
-import { useEffect, useMemo, useRef, useState } from "react";
+import { useEffect, useLayoutEffect, useMemo, useRef, useState } from "react";
 import { createPortal } from "react-dom";
 import {
     MapContainer,
@@ -189,6 +189,40 @@ function MapRecenter({ position, routeCoordinates, focusPoints, focusKey }) {
         const observer = new ResizeObserver(() => map.invalidateSize());
         observer.observe(map.getContainer());
         return () => observer.disconnect();
+    }, [map]);
+
+    // Safari trackpads send gesture events instead of Leaflet's wheel/touch events.
+    // Only handle pinches begun on the map. Keep browser zoom available elsewhere.
+    useEffect(() => {
+        const canvas = map.getContainer();
+        let startZoom;
+        let anchor;
+        const start = event => {
+            if (!window.matchMedia("(pointer: fine)").matches || event.target.closest?.(".leaflet-control")) return;
+            event.preventDefault();
+            startZoom = map.getZoom();
+            anchor = Number.isFinite(event.clientX) && Number.isFinite(event.clientY)
+                ? map.mouseEventToContainerPoint(event) : map.getSize().divideBy(2);
+        };
+        const change = event => {
+            if (!anchor) return;
+            event.preventDefault();
+            if (!(event.scale > 0)) return;
+            const zoom = Math.round(map.getScaleZoom(event.scale, startZoom));
+            if (zoom !== map.getZoom()) map.setZoomAround(anchor, zoom, { animate: false });
+        };
+        const end = event => {
+            if (anchor) event.preventDefault();
+            anchor = null;
+        };
+        canvas.addEventListener("gesturestart", start, { passive: false });
+        canvas.addEventListener("gesturechange", change, { passive: false });
+        canvas.addEventListener("gestureend", end, { passive: false });
+        return () => {
+            canvas.removeEventListener("gesturestart", start);
+            canvas.removeEventListener("gesturechange", change);
+            canvas.removeEventListener("gestureend", end);
+        };
     }, [map]);
 
     useEffect(() => {
@@ -1278,22 +1312,36 @@ function App() {
     }, [phase, isComplete, activeIndex, huntId, offer, notice]);
 
     // Keep controls within the visible area during pinch zoom and keyboard use.
-    useEffect(() => {
+    useLayoutEffect(() => {
         const viewport = window.visualViewport;
         if (!viewport) return;
+        const style = shell.current.style;
+        let frame;
         const update = () => {
-            const style = shell.current.style;
+            // WebKit can briefly report a zero-sized viewport while restoring a tab.
+            if (viewport.width <= 0 || viewport.height <= 0) return;
             style.setProperty("--view-width", `${viewport.width}px`);
             style.setProperty("--view-height", `${viewport.height}px`);
             style.setProperty("--view-left", `${viewport.offsetLeft}px`);
             style.setProperty("--view-top", `${viewport.offsetTop}px`);
         };
+        const schedule = () => {
+            cancelAnimationFrame(frame);
+            frame = requestAnimationFrame(update);
+        };
         update();
-        viewport.addEventListener("resize", update);
-        viewport.addEventListener("scroll", update);
+        viewport.addEventListener("resize", schedule);
+        viewport.addEventListener("scroll", schedule);
+        window.addEventListener("resize", schedule);
+        window.addEventListener("pageshow", schedule);
+        document.addEventListener("visibilitychange", schedule);
         return () => {
-            viewport.removeEventListener("resize", update);
-            viewport.removeEventListener("scroll", update);
+            cancelAnimationFrame(frame);
+            viewport.removeEventListener("resize", schedule);
+            viewport.removeEventListener("scroll", schedule);
+            window.removeEventListener("resize", schedule);
+            window.removeEventListener("pageshow", schedule);
+            document.removeEventListener("visibilitychange", schedule);
         };
     }, []);
 

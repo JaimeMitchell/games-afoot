@@ -1,9 +1,9 @@
 # Games Afoot
 
-A privacy-conscious walking hunt: the Flask API finds named public places in
-OpenStreetMap, adds available Wikipedia history, and saves each hunt and its
-stops in PostgreSQL. The React + Vite client renders the walk with Leaflet.
-Configure Groq for clue writing. DM Sans is loaded from Google Fonts.
+Games Afoot is a mobile map-based walking game where players follow progressive, story-driven clues blending local history and observable street-level details to discover real-world spots within a neighborhood search circle, a specific walking distance from their start location, or a designated destination. 
+
+The Flask API finds named public places in
+OpenStreetMap, adds available Wikipedia history, and saves each hunt and its stops in PostgreSQL. The React + Vite client renders the walk with Leaflet. Groq for clue writing. DM Sans is loaded from Google Fonts.
 
 ## App
 
