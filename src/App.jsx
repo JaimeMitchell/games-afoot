@@ -1,4 +1,5 @@
 import { useEffect, useMemo, useRef, useState } from "react";
+import { createPortal } from "react-dom";
 import {
     MapContainer,
     Marker,
@@ -206,8 +207,23 @@ function MapRecenter({ position, routeCoordinates, focusPoints, focusKey }) {
     return null;
 }
 
-function MapLocate({ position, tick }) {
+function MapLocate({ position, tick, onLocate }) {
     const map = useMap();
+    const [container] = useState(() => L.DomUtil.create("div"));
+
+    useEffect(() => {
+        const control = L.control({ position: "bottomright" });
+        control.onAdd = () => container;
+        L.DomEvent.disableClickPropagation(container);
+        L.DomEvent.disableScrollPropagation(container);
+        control.addTo(map);
+        // Bottom-corner controls are prepended: zoom stays above Locate me.
+        map.zoomControl.setPosition("bottomright");
+        return () => {
+            control.remove();
+            L.DomEvent.off(container);
+        };
+    }, [map, container]);
     const latestPosition = useRef(position);
     latestPosition.current = position;
 
@@ -217,7 +233,16 @@ function MapLocate({ position, tick }) {
         }
     }, [map, tick]);
 
-    return null;
+    return createPortal(
+        <button className="locate-button" type="button" onClick={onLocate} aria-label="Locate me" title="Locate me">
+            <svg width="24" height="24" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="2" aria-hidden="true">
+                <circle cx="12" cy="12" r="7" />
+                <circle cx="12" cy="12" r="2" fill="currentColor" />
+                <path d="M12 1v4m0 14v4M1 12h4m14 0h4" />
+            </svg>
+        </button>,
+        container
+    );
 }
 
 const MOBILE_ICONS = "(max-width: 680px), (pointer: coarse)";
@@ -1535,7 +1560,9 @@ function App() {
                 <section className="map-panel" aria-label="Hunt map">
                     <MapContainer center={center ?? [0, 0]} zoom={center ? 14 : 1} scrollWheelZoom>
                         <TileLayer
-                            attribution='&copy; <a href="https://www.openstreetmap.org/copyright">OpenStreetMap</a>'
+                            attribution={'&copy; <a href="https://www.openstreetmap.org/copyright">OpenStreetMap</a>'
+                                + ' | <a href="https://docs.google.com/presentation/d/17tfWwRug8U32i0TLUFIHNbNAzagNj_vN9t6MdwvAA4s/edit?slide=id.p#slide=id.p" target="_blank" rel="noopener noreferrer">Origin Story</a>'
+                                + ' | <a href="https://adadevelopersacademy.org" target="_blank" rel="noopener noreferrer">Designed at ADA</a>'}
                             url="https://{s}.tile.openstreetmap.org/{z}/{x}/{y}.png"
                         />
                         <MapRecenter
@@ -1544,7 +1571,7 @@ function App() {
                             focusPoints={focusPoints}
                             focusKey={focusKey}
                         />
-                        <MapLocate position={playerPosition} tick={locateTick} />
+                        <MapLocate position={playerPosition} tick={locateTick} onLocate={() => locateMe()} />
                         <MapRouteBounds routeCoordinates={routeCoordinates} />
                         {(routeCoordinates || locations.length > 0) && (
                             <FootprintTrail
@@ -1593,13 +1620,6 @@ function App() {
                         })}
                     </MapContainer>
                     {notice && !panelOpen && <p className="map-notice notice" role="status">{notice}</p>}
-                    <button className="locate-button" type="button" onClick={() => locateMe()} aria-label="Locate me" title="Locate me">
-                        <svg width="24" height="24" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="2" aria-hidden="true">
-                            <circle cx="12" cy="12" r="7" />
-                            <circle cx="12" cy="12" r="2" fill="currentColor" />
-                            <path d="M12 1v4m0 14v4M1 12h4m14 0h4" />
-                        </svg>
-                    </button>
 
                 </section>
             </section>

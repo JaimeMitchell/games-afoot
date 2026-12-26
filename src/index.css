@@ -249,8 +249,10 @@ select {
 .notice { color: var(--ink); background: var(--map-wash); padding: 10px 12px; font-size: 12px; line-height: 1.5; margin: 13px 0 0; border-left: 3px solid var(--signal); border-radius: 12px; }
 .map-panel { position: absolute; inset: 0; overflow: hidden; background: var(--map-wash); }
 .map-panel .leaflet-container { height: 100%; min-height: 0; width: 100%; z-index: 0; background: var(--map-wash); }
-.leaflet-top.leaflet-left { left: auto; right: 0; }
-.leaflet-top.leaflet-left .leaflet-control { margin-left: 0; margin-right: 14px; margin-top: 104px; }
+.map-panel .leaflet-bottom.leaflet-right { max-width: 100%; }
+.map-panel .leaflet-bottom.leaflet-right .leaflet-control:not(.leaflet-control-attribution) { margin-right: 14px; }
+.map-panel .leaflet-control-attribution { max-width: 100%; text-align: right; }
+.map-panel .leaflet-control-attribution a { white-space: nowrap; }
 .leaflet-control-zoom a,
 .leaflet-control-attribution {
     border-color: var(--ink) !important;
@@ -259,10 +261,6 @@ select {
 }
 .map-panel .leaflet-bar a { width: 44px; height: 44px; line-height: 44px; }
 .locate-button {
-    position: absolute;
-    right: 14px;
-    bottom: 92px;
-    z-index: 500;
     display: grid;
     place-items: center;
     width: 48px;
@@ -566,8 +564,8 @@ details[open] .card-kicker::after { transform: rotate(225deg); }
     .setup-content, .hunt-content { padding: 14px; }
     .hunt-content h1 { font-size: 1.375rem; }
     .field-label, .range-row, .primary-button { margin-top: 12px; }
-    .locate-button { right: 10px; top: 112px; }
-    .leaflet-top.leaflet-left .leaflet-control { margin: 10px 10px 0 0; }
+    .map-panel .leaflet-bottom.leaflet-right .leaflet-control:not(.leaflet-control-attribution) { margin-right: 10px; }
+    .map-panel .leaflet-control-attribution { font-size: 11px; }
     .map-legend { left: 6px; right: 6px; bottom: 26px; justify-content: space-around; gap: 4px; padding: 8px 4px; pointer-events: none; }
     .hunt-content > .eyebrow { float: right; margin: 6px 0 0 6px; }
     .hunt-summary { flex-wrap: wrap; margin-bottom: 8px; }
@@ -584,7 +582,6 @@ details[open] .card-kicker::after { transform: rotate(225deg); }
 @container (max-height: 460px) {
     .topbar { display: none; }
     .map-legend { display: none; }
-    .locate-button { left: 10px; top: 10px; }
 }
 @container (max-width: 270px) {
     .topbar-actions { max-height: 40cqh; overflow: auto; }
