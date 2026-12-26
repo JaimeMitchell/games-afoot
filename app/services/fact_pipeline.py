@@ -1092,7 +1092,8 @@ def compose_final_nudge_for_location(
     years: list[int] = []
     for clue in clues or []:
         if isinstance(clue, str):
-            years.extend(int(y) for y in _EXACT_YEAR_RE.findall(clue))
+            # A localized range such as [[m:1925]] is not a historical date.
+            years.extend(int(y) for y in _EXACT_YEAR_RE.findall(re.sub(r"\[\[m:\d+\]\]", "", clue)))
     earliest = min(years) if years else None
 
     raw_loc = (place.get("site_location") or "").split(",")[0].strip()

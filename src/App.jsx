@@ -3,6 +3,7 @@ import { createPortal } from "react-dom";
 import {
     MapContainer,
     Marker,
+    Popup,
     TileLayer,
     Tooltip,
     useMap,
@@ -155,6 +156,15 @@ function distanceBetween(from, to) {
 // Clues carry distances as [[m:350]] so they follow the MI/KM toggle.
 function localizeClue(text, unit) {
     return String(text).replace(/\[\[m:(\d+)\]\]/g, (_, meters) => formatDistance(Number(meters), unit));
+}
+
+function FoundStopLink({ location }) {
+    // Never open arbitrary URLs from source prose or reveal an upcoming stop.
+    const article = location.description.match(/https:\/\/en\.wikipedia\.org\/(?:\?curid=\d+|wiki\/[\w%().~-]+)$/)?.[0];
+    const search = "https://en.wikipedia.org/w/index.php?search=" + encodeURIComponent(location.name);
+    return <a href={article || search} target="_blank" rel="noopener noreferrer" style={{ textDecoration: "underline" }}>
+        {location.name} · {article ? "Wikipedia" : "Search Wikipedia"}
+    </a>;
 }
 
 function normalizeLocations(payload) {
@@ -1570,6 +1580,7 @@ function App() {
                                         <strong>{score}</strong>
                                         <small>{visited.length} stops found</small>
                                     </div>
+                                    {locations.map(location => <p key={location.id}><FoundStopLink location={location} /></p>)}
                                     <button className="primary-button" type="button" disabled={busy} onClick={resetHunt}>
                                         New Hunt <span aria-hidden="true">→</span>
                                     </button>
@@ -1652,6 +1663,7 @@ function App() {
                                         icon={stopIcon("Found", index + 1)}
                                     >
                                         <Tooltip>{location.name}</Tooltip>
+                                        <Popup><FoundStopLink location={location} /></Popup>
                                     </Marker>
                                 );
                             }

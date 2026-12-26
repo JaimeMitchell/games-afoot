@@ -1,0 +1,326 @@
+[
+  {
+    "name": "African Meeting House",
+    "wikipedia_title": "African Meeting House",
+    "latitude": 42.3599833,
+    "longitude": -71.0654806,
+    "kind": "church",
+    "accounts": [
+      {
+        "url": "https://www.nps.gov/places/african-meeting-house.htm",
+        "summary": "Free African American residents built this place of worship on Beacon Hill in 1806. Its walls also sheltered a school and meetings where advocates of abolition and women's rights spoke, among them Maria Stewart and Frederick Douglass."
+      }
+    ]
+  },
+  {
+    "name": "Abiel Smith School",
+    "wikipedia_title": "Abiel Smith School",
+    "latitude": 42.36001,
+    "longitude": -71.06515,
+    "kind": "school",
+    "accounts": [
+      {
+        "url": "https://www.nps.gov/places/abiel-smith-school.htm",
+        "summary": "In 1835 Black children on Beacon Hill gained a building designed expressly for their public school. Adults came in the evenings to practice arithmetic and penmanship. Inadequate funding and crowded classrooms helped spur the Black community's campaign for equal education."
+      }
+    ]
+  },
+  {
+    "name": "Robert Gould Shaw Memorial",
+    "wikipedia_title": "Robert Gould Shaw Memorial",
+    "latitude": 42.3575,
+    "longitude": -71.0635,
+    "kind": "memorial",
+    "accounts": [
+      {
+        "url": "https://www.nps.gov/articles/the-robert-gould-shaw-memorial.htm",
+        "summary": "In this bronze relief the Black soldiers of the 54th Massachusetts march on foot beside their mounted colonel. Sculptor Augustus Saint-Gaudens made around forty studies of individual heads, hiring Black men he met near his studio to pose for him."
+      }
+    ]
+  },
+  {
+    "name": "The Embrace",
+    "wikipedia_title": "The Embrace",
+    "latitude": 42.35494,
+    "longitude": -71.06436,
+    "kind": "sculpture",
+    "accounts": [
+      {
+        "url": "https://www.boston.gov/departments/arts-and-culture/project/embrace-and-1965-freedom-plaza-hank-willis-thomas-and-mass",
+        "summary": "Hank Willis Thomas honored Coretta Scott King and Martin Luther King Jr. with a sculpture surrounded by a circle of stone. Diamond patterns underfoot echo African American quilting traditions. The plaza also honors 69 local civil rights leaders."
+      }
+    ]
+  },
+  {
+    "name": "Boston City Hall",
+    "wikipedia_title": "Boston City Hall",
+    "latitude": 42.36028,
+    "longitude": -71.05806,
+    "kind": "city_hall",
+    "accounts": [
+      {
+        "url": "https://www.boston.gov/news/mayor-michelle-wu-announces-city-bostons-lift-every-voice-event-celebrating-black-history",
+        "summary": "Boston's 2025 Black History Month program put a brunch honoring Black veterans on the second floor of this building. One floor above, the city scheduled an exhibition of Haitian American artists to celebrate three decades of the Haitian Artists Assembly of Massachusetts."
+      },
+      {
+        "url": "https://content.boston.gov/sites/default/files/file/2026/06/Plan%20for%20a%20Safe%2C%20Healthy%20%26%20Active%20Summer%20%E2%80%9826.pdf#page=16",
+        "summary": "The city chose the plaza just outside this building for a Pride flag raising on June 1, 2026. The afternoon program paired that celebration with a job and resource fair connecting LGBTQ+ residents with employers and local organizations."
+      },
+      {
+        "url": "https://content.boston.gov/news/council-adopts-resolution-honoring-womens-history-month",
+        "summary": "The city council recognized Women's History Month with a resolution tracing local organizing across generations. It honored Lucy Stone's work for women's rights, the poetry of Phillis Wheatley and the civil rights leadership of Melnea Cass alongside the work of neighborhood organizers."
+      }
+    ]
+  },
+  {
+    "name": "Charles Street Meeting House",
+    "wikipedia_title": "Charles Street Meeting House",
+    "latitude": 42.3579,
+    "longitude": -71.0706,
+    "kind": "church",
+    "accounts": [
+      {
+        "url": "https://www.nps.gov/articles/000/radical-thinkers-at-csmh.htm",
+        "summary": "Once divided by segregated pews, this building became home to an African Methodist Episcopal congregation. In 1895 Black women from across the country held a special session here to form the National Federation of Afro-American Women and unite local clubs."
+      },
+      {
+        "url": "https://www.nps.gov/articles/000/radical-thinkers-at-csmh.htm",
+        "summary": "In 1970 this congregation hosted Boston's first gay dance at a time when bars barred same-sex couples from dancing together. The minister, Randall Gibson, had joined two years earlier and welcomed gay, lesbian and bisexual neighbors into the congregation."
+      }
+    ]
+  },
+  {
+    "name": "Faneuil Hall",
+    "wikipedia_title": "Faneuil Hall",
+    "latitude": 42.36,
+    "longitude": -71.05611,
+    "kind": "meeting_hall",
+    "accounts": [
+      {
+        "url": "https://www.bwht.org/explore/protest-meetings-and-faneuil-hall/",
+        "summary": "On the centennial of the Boston Tea Party, women's suffrage advocates threw a tea party of their own in this hall. They pointed out that a century after the famous protest, women still paid taxes without a vote."
+      },
+      {
+        "url": "https://www.nps.gov/articles/000/faneuil-hall-and-boston-vigilance-committees.htm",
+        "summary": "This hall served as an organizing point for Boston's Underground Railroad network. When federal officials pursued freedom seekers, abolitionists gathered here to protest arrests and press local authorities to resist enforcing the fugitive slave laws."
+      },
+      {
+        "url": "https://do515i283h6zh.cloudfront.net/",
+        "summary": "Starting in the 1970s, gay and lesbian Bostonians revived the tradition of town meetings in this hall. At one such meeting in 1987, activist Larry Kramer challenged listeners to press political leaders for action on AIDS."
+      }
+    ]
+  },
+  {
+    "name": "Old South Meeting House",
+    "wikipedia_title": "Old South Meeting House",
+    "latitude": 42.35694,
+    "longitude": -71.05861,
+    "kind": "meeting_hall",
+    "accounts": [
+      {
+        "url": "https://www.bwht.org/explore/old-south-meeting-house/",
+        "summary": "African American poet Phillis Wheatley belonged to this congregation, which remembers her life in a permanent exhibition. A century after the Revolutionary era, women bought the threatened building to save it from demolition. Mary Tileston Hemenway contributed more than half the money needed."
+      }
+    ]
+  },
+  {
+    "name": "Old State House",
+    "wikipedia_title": "Old State House (Boston)",
+    "latitude": 42.35875,
+    "longitude": -71.05747,
+    "kind": "museum",
+    "accounts": [
+      {
+        "url": "https://www.nps.gov/people/crispus-attucks.htm",
+        "summary": "Crispus Attucks, a sailor of African and Indigenous ancestry, died when British soldiers fired into a crowd outside this building in 1770. Black residents of Boston commemorated his death for generations before William Monroe Trotter and other activists won official recognition for March 5."
+      }
+    ]
+  },
+  {
+    "name": "John Adams Courthouse",
+    "wikipedia_title": "John Adams Courthouse",
+    "latitude": 42.3590972,
+    "longitude": -71.06125,
+    "kind": "courthouse",
+    "accounts": [
+      {
+        "url": "https://www.nps.gov/places/pemberton-square-courthouse.htm",
+        "summary": "In February 1919, twenty-three suffragists faced trial here after protesting during President Woodrow Wilson's visit to Boston. Supporters packed the courtroom, and the judge moved the hearings to a smaller room. Several women chose jail over paying a fine."
+      }
+    ]
+  },
+  {
+    "name": "Scollay Square and Government Center marker",
+    "wikipedia_title": "Scollay Square",
+    "coordinate_source": "https://www.hmdb.org/m.asp?m=215814",
+    "latitude": 42.3593833,
+    "longitude": -71.0594833,
+    "kind": "marker",
+    "accounts": [
+      {
+        "url": "https://do515i283h6zh.cloudfront.net/",
+        "summary": "Before urban renewal replaced this entertainment district with government buildings, queer Bostonians gathered in its bars and theaters. Burlesque audiences saw performers now known as drag kings and queens. A mosaic in the nearby subway station preserves the old square's name."
+      }
+    ]
+  },
+  {
+    "name": "Old West Church",
+    "wikipedia_title": "Old West Church (Boston)",
+    "latitude": 42.3614417,
+    "longitude": -71.0642111,
+    "kind": "church",
+    "accounts": [
+      {
+        "url": "https://www.nps.gov/places/old-west-church.htm",
+        "summary": "In the 1970s the Metropolitan Community Church brought gay, lesbian and bisexual Christians here for worship and choir practice. The congregation also opened its doors to activists who held the first meetings of the legal group Gay and Lesbian Advocates and Defenders."
+      }
+    ]
+  },
+  {
+    "name": "Tremont Temple",
+    "wikipedia_title": "Tremont Temple",
+    "latitude": 42.3575,
+    "longitude": -71.06083,
+    "kind": "church",
+    "accounts": [
+      {
+        "url": "https://www.bwht.org/explore/tremont-temple-women-lecturers/",
+        "summary": "Mary Rice Livermore spoke about women's suffrage in an earlier building on this site in 1869. Forty years later British suffragette Emmeline Pankhurst took the platform here, bringing another country's campaign for the vote to a Boston audience."
+      }
+    ]
+  },
+  {
+    "name": "Brewer Fountain",
+    "wikipedia_title": "Brewer Fountain",
+    "latitude": 42.35619,
+    "longitude": -71.0631,
+    "kind": "fountain",
+    "accounts": [
+      {
+        "url": "https://working-mass.com/2026/09/29/red-umbrellas-first-sex-worker-pride-march-organized-in-boston-history/",
+        "summary": "Red umbrellas marked the gathering point for Boston's first Sex Worker Pride march in September 2026. Sex workers and allies listened to speakers about labor rights and safety at this fountain before setting off from the Common toward a cabaret."
+      }
+    ]
+  },
+  {
+    "name": "Jacques Cabaret",
+    "wikipedia_title": "Jacques Cabaret",
+    "latitude": 42.34999,
+    "longitude": -71.06745,
+    "kind": "bar",
+    "accounts": [
+      {
+        "url": "https://www.meetboston.com/things-to-do/sightseeing-and-tours/walking-tours/boston-equality-trail/",
+        "summary": "Boston's first Gay Pride march began outside this bar in 1971 with a protest over the treatment of lesbian patrons. The marchers wanted a woman behind the bar and a say in which records filled the jukebox."
+      }
+    ]
+  },
+  {
+    "name": "Cathedral Church of St. Paul",
+    "wikipedia_title": "Cathedral Church of St. Paul (Boston)",
+    "latitude": 42.35583,
+    "longitude": -71.0624556,
+    "kind": "church",
+    "accounts": [
+      {
+        "url": "https://www.meetboston.com/things-to-do/sightseeing-and-tours/walking-tours/boston-equality-trail/",
+        "summary": "In 1971 Gay Pride marchers stopped outside this cathedral to challenge homophobia in churches. In later years the cathedral held public healing services for people with AIDS and welcomed gatherings for the Transgender Day of Remembrance."
+      }
+    ]
+  },
+  {
+    "name": "Arlington Street Church",
+    "wikipedia_title": "Arlington Street Church",
+    "latitude": 42.352056,
+    "longitude": -71.071083,
+    "kind": "church",
+    "accounts": [
+      {
+        "url": "https://www.meetboston.com/things-to-do/sightseeing-and-tours/walking-tours/boston-equality-trail/",
+        "summary": "In 1973 a same-sex couple celebrated a marriage ceremony in this church decades before Massachusetts recognized such marriages. The building also offered a meeting place to the Homophile Union of Boston and the Boston Gay Men's Chorus."
+      }
+    ]
+  },
+  {
+    "name": "Massachusetts State House",
+    "wikipedia_title": "Massachusetts State House",
+    "latitude": 42.358167,
+    "longitude": -71.063694,
+    "kind": "capitol",
+    "accounts": [
+      {
+        "url": "https://www.meetboston.com/things-to-do/sightseeing-and-tours/walking-tours/boston-equality-trail/",
+        "summary": "Gay Pride marchers came to the legislature in 1971 to demand civil rights protections and the repeal of laws against same-sex intimacy. Three years later voters elected Elaine Noble, an openly gay legislator, to serve here."
+      },
+      {
+        "url": "https://www.wbur.org/news/2022/05/03/massachusetts-rally-support-roe-wade",
+        "summary": "On May 3, 2022, abortion rights demonstrators rallied outside the state legislature after a leaked draft opinion put the future of Roe v. Wade in doubt. Protesters carrying signs then set out on a march around Boston Common."
+      }
+    ]
+  },
+  {
+    "name": "Parkman Bandstand",
+    "wikipedia_title": "Parkman Bandstand",
+    "latitude": 42.354332,
+    "longitude": -71.065498,
+    "kind": "bandstand",
+    "accounts": [
+      {
+        "url": "https://www.wbur.org/news/2022/05/14/abortion-rights-rallies-in-boston-expected-in-solidarity-with-nationwide-protests",
+        "summary": "On May 14, 2022, abortion rights supporters brought music, chants and handmade signs to Boston Common for a national day of action. Senator Ed Markey and Massachusetts Attorney General Maura Healey addressed the crowd from this outdoor stage."
+      }
+    ]
+  },
+  {
+    "name": "Hynes Convention Center",
+    "wikipedia_title": "Hynes Convention Center",
+    "latitude": 42.3475,
+    "longitude": -71.08417,
+    "kind": "convention_center",
+    "accounts": [
+      {
+        "url": "https://bolaurentpapers.org/archive/aap-statement-1996/index.html",
+        "summary": "On October 26, 1996, the Intersex Society of North America picketed a national gathering of pediatricians at this convention center. The American Academy of Pediatrics declined a meeting with the demonstrators but gave a written statement to reporters covering the protest."
+      }
+    ]
+  },
+  {
+    "name": "Hibernian Hall",
+    "wikipedia_title": "Hibernian Hall (Boston, Massachusetts)",
+    "latitude": 42.32861,
+    "longitude": -71.0825,
+    "kind": "theater",
+    "accounts": [
+      {
+        "url": "https://www.madison-park.org/what-we-do/arts-culture/hibernian-hall/friends-of-hibernian-hall/",
+        "summary": "In Roxbury, a restored two-story ballroom with sweeping arched windows hosts Castle of Our Skins, a classical ensemble celebrating Black artistry. The hall opened in 1913 as a social club for Irish immigrants and now brings theater, music and dance to the neighborhood."
+      }
+    ]
+  },
+  {
+    "name": "Former site of Ramrod and Machine",
+    "coordinate_source": "https://www.gaybarmaps.com/bars/massachusetts/boston",
+    "latitude": 42.344798,
+    "longitude": -71.096324,
+    "kind": "former_nightclub",
+    "accounts": [
+      {
+        "url": "https://www.wbur.org/news/2020/09/30/saying-goodbye-to-queer-spots-machine-ramrod-fenway",
+        "summary": "Two former queer venues shared this Fenway address. A gay leather bar moved into the first floor in 1981, and a nightclub opened downstairs in 1998. The basement hosted Dyke Nights, drag performances and even a wedding reception."
+      }
+    ]
+  },
+  {
+    "name": "Boston Women's Memorial",
+    "wikipedia_title": "Boston Women's Memorial",
+    "latitude": 42.35052,
+    "longitude": -71.08329,
+    "kind": "memorial",
+    "accounts": [
+      {
+        "url": "https://www.boston.gov/departments/womens-advancement/boston-womens-memorial",
+        "summary": "Meredith Bergmann brought three women from different chapters of Boston history together on one stretch of the Commonwealth Avenue Mall. The sculptures honor African American poet Phillis Wheatley, suffragist Lucy Stone and letter writer Abigail Adams."
+      }
+    ]
+  }
+]

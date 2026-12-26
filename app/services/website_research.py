@@ -7,6 +7,7 @@ import re
 import time
 from html.parser import HTMLParser
 from urllib.parse import urlsplit, urljoin
+from . import themes
 
 class Text(HTMLParser):
     def __init__(self):
@@ -94,6 +95,18 @@ _CURRENT_CULTURE = re.compile(
     r"educational programs?|public programs?)\b", re.I
 )
 
+_ACTIVITY = re.compile(
+    r"\b(?:hosts?|features?|exhibits?|presents?|performs?|stages?|teaches?|"
+    r"organizes?|organises?|convenes?|offers?|runs?|provides?|supports?|"
+    r"gathers?|meets?|celebrates?|sponsors?|serves?|advocates?|mentors?|"
+    r"showcases?|funds?|distributes?|operates?|leads?|owns?|led|owned)\b", re.I
+)
+
+
+def _community_activity(sentence):
+    return bool(_ACTIVITY.search(sentence) and themes.describes_community(sentence))
+
+
 def documentary_text(text, name):
     if not text or name.casefold() not in text.casefold():
         return ""
@@ -105,16 +118,30 @@ def documentary_text(text, name):
         sentence = sentence.strip()
         words = sentence.split()
 
-        if not 7 <= len(words) <= 100:
+        if not 5 <= len(words) <= 100:
             continue
         if _TRANSACTIONAL.search(sentence):
             continue
-        if not (_DOCUMENTARY.search(sentence) or _CURRENT_CULTURE.search(sentence)):
+        if not (_DOCUMENTARY.search(sentence) or _CURRENT_CULTURE.search(sentence)
+                or _community_activity(sentence)):
             continue
         if sentence not in retained:
             retained.append(sentence)
 
     return " ".join(retained)[:6000]
+
+
+def _with_other_accounts(primary, records):
+    """Keep distinct accounts from the same bounded lookup for other themes."""
+    seen = {primary["documentary_evidence"]}
+    others = []
+    for record in records:
+        evidence = record["documentary_evidence"]
+        url = record.get("website_evidence_url")
+        if evidence not in seen and url:
+            others.append({"documentary_evidence": evidence, "website_evidence_url": url})
+            seen.add(evidence)
+    return {**primary, "evidence_sources": others} if others else primary
 
 
 def research(url, name):
@@ -139,25 +166,14 @@ def research(url, name):
         if not text or name.casefold() not in text.casefold():
             return None
 
-        if len(text.split()) < 35:
-            return None
-
         evidence = documentary_text(text, name)
-
-        if not evidence and not (
-            (_DOCUMENTARY.search(text) or _CURRENT_CULTURE.search(text))
-            and not _TRANSACTIONAL.search(text)
-        ):
+        if not evidence:
             return None
 
         sentences = re.split(r"(?<=[.!?])\s+|\n+", evidence)
         sentences = [x for x in sentences if x.strip()]
 
-        score = (
-            len(sentences),
-            len(set(re.findall(r"\b(?:18|19|20)\d{2}\b", evidence))),
-            len(evidence.split())
-        )
+        score = (any(themes.describes_community(s) for s in sentences), len(sentences), len(evidence.split()))
 
         return score, {
             "website_evidence": text,
@@ -182,7 +198,8 @@ def research(url, name):
                 results.append((score, -i, record))
 
         if results:
-            return max(results, key=lambda x: (x[0], x[1]))[2]
+            best = max(results, key=lambda x: (x[0], x[1]))[2]
+            return _with_other_accounts(best, (record for _, _, record in results))
 
         return {}
 
@@ -244,7 +261,7 @@ def enrich(pool, settled, cache, end):
         url=website_url(p)
         if isinstance(url,str) and 0<len(url)<400:
             if not url.startswith(('http://','https://')): url='https://'+url
-            key='website-v11:'+url+'|'+p['name']
+            key='website-v12:'+url+'|'+p['name']
             if len(key)<=512: targets.setdefault(key,(url,[]))[1].append(p)
     targets=dict(list(targets.items())[:24])
     if not targets or time.monotonic()>=end: return
@@ -300,16 +317,15 @@ def enrich(pool, settled, cache, end):
             if not records:
                 continue
 
-            updates[k] = max(
-                records,
-                key=lambda record: len(
-                    record.get('documentary_evidence', '').split()
-                )
-            )
+            best = max(records, key=lambda record: len(record["documentary_evidence"].split()))
+            updates[k] = _with_other_accounts(best, records)
     if updates: cache.exchange(updates=updates,deadline=end)
     for k,v in {**hits,**updates}.items():
         for p in targets[k][1]:
+            previous = list(p.get("evidence_sources") or [])
             p.update(v)
+            if v.get("evidence_sources"):
+                p["evidence_sources"] = previous + [s for s in v["evidence_sources"] if s not in previous]
             # Preserve archive accounts; append public website text to existing summary.
             p['summary']='\n'.join(filter(None,(p.get('summary'),v.get('documentary_evidence'))))
 
@@ -438,7 +454,7 @@ def research_linked_history(url, name):
                     r"relocated|renamed|preserved|restored|"
                     r"since|history|advocacy|activism|liberation)\b",
                     sentence, re.I
-                ) or _CURRENT_CULTURE.search(sentence)
+                ) or _CURRENT_CULTURE.search(sentence) or _community_activity(sentence)
                 for sentence in sentences
             ):
                 return None

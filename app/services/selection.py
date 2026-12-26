@@ -108,10 +108,17 @@ def merge(records, distance):
             target["evidence_sources"] = evidence
             target["aliases"] = sorted((source_names(target) | source_names(p)) - {target["name"]})
             target["tags"].update({k: v for k, v in tags.items() if not target["tags"].get(k)})
-            for field in ("summary", "description", "overview", "heritage_url", "kind", "wikidata_description"):
+            # A longer registry entry must not replace the account while
+            # leaving its attribution attached to a different story.
+            account = p.get("overview") or p.get("summary")
+            if not target.get("account_url") and p.get("account_url") and account:
+                target.update(overview=account, account_url=p["account_url"])
+            elif not target.get("account_url") and len(p.get("overview") or "") > len(target.get("overview") or ""):
+                target["overview"] = p["overview"]
+            for field in ("summary", "description", "heritage_url", "kind", "wikidata_description"):
                 if len(p.get(field) or "") > len(target.get(field) or ""):
                     target[field] = p[field]
-            for field in ("website", "account_url", "url"):
+            for field in ("website", "account_url", "wikipedia_title", "url"):
                 if not target.get(field) and p.get(field):
                     target[field] = p[field]
             # Preserve alternate public URLs when the richer record is merged.
@@ -139,6 +146,10 @@ def score(p, theme, facts, limit, radius):
                   + .25 * bool(p.get("eras") or tags.get("start_date") or re.search(r"\b[12]\d{3}", facts))
                   + .25 * bool(p.get("topics") or p.get("categories") or tags.get("artist_name")))
     evidence = min(1, len(facts) / 450)
+    # A documented community connection earns the same credit regardless
+    # of narrative length, year or formal landmark designation.
+    if themes.documentary_community_match(p, theme):
+        history = evidence = 1.0
     cost = p["distance"] / radius if p["route_distance"] is None else p["route_distance"] / limit
     p["_kind"] = p.get("kind") or next((tags[k] for k in ("amenity", "tourism", "historic", "leisure") if tags.get(k)), "other")
     p["_score"] = 35 * relevance + 25 * history + 20 * evidence + 15 * max(0, 1 - cost)

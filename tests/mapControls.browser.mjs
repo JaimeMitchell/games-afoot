@@ -117,6 +117,7 @@ for (const [engine, executablePath] of [[webkit, process.env.WEBKIT_PATH], [chro
         assert.ok((await desktop.locator(".wizard-options button").first().boundingBox()).height >= 75);
         await desktop.close();
         const phone = await loadHunt(browser, true);
+        assert.equal(await phone.locator('a[href*="wikipedia.org"]').count(), 0);
         await phone.locator('[aria-label="Next clue"]').click();
         await phone.locator('[aria-label="Next clue"]').click();
         await phone.locator(".nudge-toggle").click();
@@ -130,6 +131,18 @@ for (const [engine, executablePath] of [[webkit, process.env.WEBKIT_PATH], [chro
             await phone.locator(".leaflet-control-zoom-out").tap();
             await phone.locator(".panel-toggle").tap();
         }
+        await phone.route("**/progress", route => route.fulfill({ json: {
+            hunt, stops: [
+                { ...stops[0], description: "Public account · https://en.wikipedia.org/?curid=123" },
+                { ...stops[1], description: "https://example.net/?curid=555" },
+            ],
+            progress: { completed_stop_ids: [0, 1], current_stop_index: 1, score: 200, unlocked_clue_level: 3 },
+        } }));
+        await phone.reload();
+        await phone.locator(".score-card").waitFor();
+        assert.deepEqual(await phone.locator(".hunt-content a").evaluateAll(nodes => nodes.map(a => a.href)), [
+            "https://en.wikipedia.org/?curid=123", "https://en.wikipedia.org/w/index.php?search=Hall%201",
+        ]);
         await phone.close();
         console.log(engine.name(), "passed");
     } finally {

@@ -287,3 +287,91 @@ class StopRecoveryTests(unittest.TestCase):
         self.assertNotIn("Foxhall", message)
         self.assertIn("Kozy Tavern", message)
         self.assertFalse(self.store)
+
+
+class VerifiedGeoFallbackTests(unittest.TestCase):
+    def setUp(self):
+        from app.services import place_generator as g, hosted_ai
+        self.g = g
+        self.enterContext(patch.dict("os.environ", {"CATALOG_ONLY": "0", "GAMES_AFOOT_ARTICLE_CLUES": "1"}))
+        self.enterContext(patch.object(g.source_cache, "exchange", return_value={}))
+        self.enterContext(patch.object(g, "_enrich"))
+        self.enterContext(patch("app.services.discovery_fallback.enrich_article_records"))
+        self.enterContext(patch("app.services.discovery_fallback.persist"))
+        self.model = self.enterContext(patch.object(hosted_ai, "complete", return_value={}))
+
+    def test_outage_keeps_sparse_stops_without_using_unverified_leads(self):
+        g = self.g
+        sparse = dict(name="Old Orchard", latitude=41.935, longitude=-73.998, tags={"leisure": "park"})
+        unrelated = dict(sparse, name="Allied Hardware", tags={}, latitude=41.937)
+        outside = dict(sparse, name="Distant park", latitude=43)
+        def settled(jobs, *a, **kw):
+            return {k: run() for k, run in jobs.items() if k[0] == "article-clues"}
+        with patch.object(g.catalog, "nearby", return_value=[sparse, unrelated, outside]), patch.object(g, "settled", settled):
+            stops = g.generate_places(41.93, -74, 1, 3, "Green Spaces")
+        self.assertEqual([p["name"] for p in stops], ["Old Orchard"])
+        self.model.assert_not_called()
+        self.assertIn("search=Old%20Orchard", stops[0]["description"])
+        self.check_clues(stops[0])
+
+    def check_clues(self, stop):
+        clues = stop["clues"]
+        self.assertEqual(len(set(clues)), 3)
+        self.assertTrue(clues[0].endswith("?"))
+        self.assertNotIn(stop["name"], " ".join(clues))
+        self.assertEqual(self.g.playable_clues(clues), clues)
+        self.assertTrue(all(5 <= len(c.split()) <= 40 for c in clues))
+        self.assertTrue(all(self.g._complete_hint(c) for c in clues))
+
+    def test_mixed_batch_preserves_good_clues_and_rescues_rejected_answer(self):
+        g = self.g
+        first = dict(KINGSTON, tags={"historic": "yes"}, wikipedia_page_id=123)
+        second = dict(first, name="Cantine Family Cemetery", tags={"historic": "yes"}, latitude=41.935,
+                      wikipedia_page_id=None, _kind="cemetery")
+        self.model.side_effect = [
+            {"clues": [{"id": 0, "hints": HINTS}, {"id": 1, "hints": ["Cantine."] * 3}]}, {},
+        ]
+        with patch.object(g.catalog, "nearby", return_value=[first, second]), patch.object(
+                g, "settled", side_effect=lambda jobs, *a, **kw: {k: f() for k, f in jobs.items()}):
+            stops = g.generate_places(41.93, -74, 1, 2, "Hidden History")
+        self.assertEqual([p["name"] for p in stops], [first["name"], second["name"]])
+        self.assertEqual(stops[0]["clues"], [h["clue"] for h in HINTS])
+        self.assertTrue(stops[0]["description"].endswith("?curid=123"))
+        self.check_clues(stops[1])
+        self.assertNotIn("Cantine", " ".join(stops[1]["clues"]))
+        self.assertEqual(self.model.call_count, 2)
+
+    def test_spent_call_limit_still_fills_verified_loop_without_network_inference(self):
+        from app.services import selection
+        from routing_fixture import walking_fixture
+        g = self.g
+        for var, value in [(g._article_mode, True), (g._clue_calls, 3), (g._used, set()),
+                           (selection.round_trip_budget, ((0, 0), 1500, {}, True))]:
+            self.addCleanup(var.reset, var.set(value))
+        original = [dict(KINGSTON, name=f"Hall {i}", latitude=0, longitude=i / 1000, _score=1,
+                         _kind="hall") for i in range(1, 7)]
+        pool = [g._live_candidate(row, (0, 0), 1500, None, 0) for row in original]
+        with patch.object(selection, "walking_matrix", side_effect=walking_fixture):
+            stops = g._fill(pool, 6, None, "Hidden History")
+        self.assertCountEqual([s["name"] for s in stops], [p["name"] for p in original])
+        self.assertEqual(len({s["clues"][0] for s in stops}), 6)
+        for stop in stops:
+            self.check_clues(stop)
+            self.assertIn("east", stop["clues"][1])
+        self.model.assert_not_called()
+
+    def test_range_cannot_become_an_invented_historical_year(self):
+        from app.services.fact_pipeline import compose_final_nudge_for_location
+        place = dict(KINGSTON, _compass=45, distance=1925, _kind="bar")
+        clues = article_clues.geo_clues(place, set())
+        self.assertIn("[[m:1925]]", clues[1])
+        self.assertIn("N 41° 56.02′, W 73° 59.81′", clues[2])
+        self.assertIsNone(compose_final_nudge_for_location(place["name"], "", clues))
+
+    def test_wiki_links_never_trust_unrelated_hosts_or_ambiguous_ids(self):
+        link = self.g._wiki_link
+        place = {"name": "A & B", "url": "https://example.net/?curid=123"}
+        self.assertEqual(link(place), "https://en.wikipedia.org/w/index.php?search=A%20%26%20B")
+        self.assertTrue(link(dict(place, tags={"wikipedia": "en:City Hall"})).endswith("/wiki/City_Hall"))
+        sources = [{"public_id": "wikipedia/123"}, {"wikipedia_page_id": 456}]
+        self.assertEqual(link(dict(place, evidence_sources=sources)), link(place))

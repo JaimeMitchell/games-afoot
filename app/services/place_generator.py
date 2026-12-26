@@ -8,6 +8,7 @@ import time
 from contextvars import ContextVar
 from difflib import SequenceMatcher
 from itertools import combinations, islice
+from urllib.parse import quote, unquote
 
 import requests
 
@@ -18,8 +19,6 @@ from .providers import AGENT, check_response, lookup, reserve, settled
 LOGGER = logging.getLogger(__name__)
 USER_AGENT = AGENT
 NOMINATIM_URL = "https://nominatim.openstreetmap.org"
-GROQ_BASE_URL = "https://api.groq.com/openai/v1"
-GROQ_MODELS = ("openai/gpt-oss-120b", "openai/gpt-oss-20b")
 OVERPASS_URL = "https://overpass-api.de/api/interpreter"
 OVERPASS_FALLBACK_URLS = (
     "https://overpass.openstreetmap.fr/api/interpreter",
@@ -70,6 +69,10 @@ def _map_filters(theme):
         for field in ("lgbt", "lgbtq", "women", "men"):
             if field in themes.terms(theme):
                 schema[field] = ()
+        for subject in themes.community_subjects(theme):
+            if subject in ("women", "black"):
+                for suffix in ("owned", "led"):
+                    schema[f"{subject}_{suffix}"] = ("yes",)
         terms = themes.map_discovery_patterns(theme)
         if terms:
             # Only normalized tokens and a controlled phrase separator enter the regexp.
@@ -429,6 +432,7 @@ def find_wikipedia_places(latitude, longitude, radius_meters, count):
             "longitude": position[1],
             "tags": {},
             "distance": distance,
+            "wikipedia_page_id": page.get("pageid"),
             "summary": (page.get("extract") or "").strip(),
             "description": (page.get("description") or "").strip(),
         })
@@ -462,8 +466,7 @@ def find_themed_wikipedia_places(
     if (quick or deep) and themes.groups(theme):
         phrases = themes.discovery_phrases(theme)
         if phrases:
-            words = sorted(themes.terms(theme))
-            terms = "(" + " OR ".join(dict.fromkeys(words + ['"' + p + '"' for p in phrases])) + ")"
+            terms = " OR ".join('"' + p + '"' for p in phrases)
         else:
             terms = " ".join("(" + " OR ".join(sorted(group)) + ")" for group in themes.groups(theme))
         if exact:
@@ -557,6 +560,7 @@ def find_themed_wikipedia_places(
             "summary": extract,
             "description": description,
             "page_id": page.get("pageid"),
+            "wikipedia_page_id": page.get("pageid"),
         })
 
     for page in pages.values():
@@ -831,23 +835,6 @@ def build_clues(place, summary):
     return deeper_sentences
 
 
-def _groq_client():
-    api_key = os.environ.get("GROQ_API_KEY")
-    if not api_key:
-        return None
-    try:
-        from openai import OpenAI
-    except ImportError:
-        LOGGER.warning("The openai package is not installed")
-        return None
-    return OpenAI(
-        api_key=api_key,
-        base_url=GROQ_BASE_URL,
-        timeout=10,
-        max_retries=0,
-    )
-
-
 def _place_fit(position, origin, radius_meters, route_coordinates, limit=MAX_STOP_OFFSET_METERS):
     """Return (distance_from_start, route_distance, route_progress), or None when outside the play area."""
     distance = _distance_meters(origin, position)
@@ -1047,26 +1034,6 @@ def _grounded_facts(place):
     return re.sub(r"\s+", " ", " ".join(facts)).strip()
 
 
-def _groq_json(client, model, prompt):
-    completion = client.chat.completions.create(
-        model=model,
-        messages=[
-            {
-                "role": "system",
-                "content": (
-                    "You are a careful local-history researcher. You only state facts you are "
-                    "sure of, including histories documented by the communities themselves."
-                ),
-            },
-            {"role": "user", "content": prompt},
-        ],
-        response_format={"type": "json_object"},
-        extra_body={"reasoning_effort": "low"},
-    )
-    content = completion.choices[0].message.content
-    return json.loads(content)
-
-
 def _answer_pattern(words, context):
     parts = []
     for word in words:
@@ -1186,10 +1153,9 @@ def _mask_generated_answer(text, place):
     return text
 
 
-def _groq_write_clues(places, theme, model):
+def _groq_write_clues(places, theme):
     from . import hosted_ai
-    client = _groq_client()
-    if not client and not hosted_ai.configured():
+    if not hosted_ai.configured():
         return {}
     records = [
         dict(id=i, answer=p["name"], kind=_candidate_kind(p), facts=_grounded_facts(p)[:4000],
@@ -1234,17 +1200,7 @@ def _groq_write_clues(places, theme, model):
         'Return JSON {"clues":[{"id":0,"hints":["...","...","..."]}]}.\n'
         + json.dumps(dict(theme=theme, stops=records), ensure_ascii=False)
     )
-    try:
-        if hosted_ai.configured():
-            payload = hosted_ai.complete(prompt, timeout=_budget(CLUE_SECONDS))
-        else:
-            reserve(model)
-            payload = _groq_json(client, model, prompt)
-    except Exception as error:
-        if getattr(error, "status_code", None) == 429:
-            from .providers import cooldown
-            cooldown(model, getattr(error, "response", None))
-        raise
+    payload = hosted_ai.complete(prompt, timeout=_budget(CLUE_SECONDS))
     result = {}
     for row in payload.get("clues", []):
         if not isinstance(row, dict):
@@ -2010,7 +1966,7 @@ def _write_articles(places, theme):
         if record["article"]:
             payload = json.dumps([_clue_identity(places[i]), theme.casefold(), record["article"]])
             keys[i] = "riddle-v1:" + hashlib.sha256(payload.encode()).hexdigest()
-    hits = source_cache.exchange(keys.values(), deadline=time.monotonic() + _budget(.5))
+    hits = source_cache.exchange(keys.values(), deadline=time.monotonic() + _budget(.5)) if keys else {}
     ready, updates = {}, {}
     for i, key in keys.items():
         cached = hits.get(key)
@@ -2020,7 +1976,7 @@ def _write_articles(places, theme):
                 ready[i] = clues
                 used.update(map(article_clues.norm, clues))
 
-    # Recover the chosen stop before discarding it or waiting on live discovery.
+    # Retry only missing article clues before switching to geography.
     # A new source passage may still rescue a failed stop later in this hunt.
     pending = [i for i in keys if i not in ready and (failed is None or keys[i] not in failed)]
     for retry in (False, True):
@@ -2066,10 +2022,8 @@ def _write_round(places, theme):
         elif not p.get("heritage_url"):
             pending.append(p)
     from . import hosted_ai
-    if pending and (
-        hosted_ai.configured() or os.environ.get("GROQ_API_KEY")
-    ):
-        for model in GROQ_MODELS:
+    if pending and hosted_ai.configured():
+        for _ in range(2):
             if _budget(CLUE_SECONDS) <= 0:
                 break
             calls = _clue_calls.get()
@@ -2080,7 +2034,7 @@ def _write_round(places, theme):
             batch = pending[:6]
             seconds = _budget(CLUE_SECONDS)
             job = ("clues", object())
-            data = settled({job: lambda batch=batch, m=model: _groq_write_clues(batch, theme, m)},
+            data = settled({job: lambda batch=batch: _groq_write_clues(batch, theme)},
                            seconds, ttl=0).get(job) or {}
             for p in pending:
                 clues = _themed_clues(p, data.get(_clue_identity(p)), used, theme)
@@ -2099,6 +2053,31 @@ def _write_round(places, theme):
     return [_finish_place(p, ready[_clue_identity(p)]) for p in places if _clue_identity(p) in ready]
 
 
+def _wiki_link(place):
+    """Use an unambiguous article identity or explicitly offer a Wikipedia search."""
+    wiki = "https://en.wikipedia.org/wiki/"
+    ids, titles = set(), set()
+    for row in [place, *(place.get("evidence_sources") or [])]:
+        if not isinstance(row, dict):
+            continue
+        for key, prefix in (("wikipedia_page_id", ""), ("public_id", "wikipedia/"),
+                            ("url", "https://en.wikipedia.org/?curid=")):
+            value = str(row.get(key) or "")
+            if value.startswith(prefix) and re.fullmatch(r"[1-9][0-9]{0,11}", value[len(prefix):]):
+                ids.add(value[len(prefix):])
+        url = str(row.get("url") or "")
+        tag = str((row.get("tags") or {}).get("wikipedia") or "")
+        for title in (row.get("wikipedia_title"), tag[3:] if tag.startswith("en:") else "",
+                      unquote(url.removeprefix(wiki)) if url.startswith(wiki) else ""):
+            if isinstance(title, str) and title.strip() and not re.search(r"[:/#?]", title):
+                titles.add(title.strip().replace(" ", "_"))
+    if len(ids) == 1:
+        return "https://en.wikipedia.org/?curid=" + ids.pop()
+    if not ids and len(titles) == 1:
+        return wiki + quote(titles.pop(), safe="")
+    return "https://en.wikipedia.org/w/index.php?search=" + quote(place["name"], safe="")
+
+
 def _finish_place(place, clues):
     place = _clue_evidence_view(place)
     name = place["name"]
@@ -2112,25 +2091,29 @@ def _finish_place(place, clues):
         story = " ".join(clues) + " · OpenStreetMap contributors"
     story = story or place.get("wikidata_description") or place.get("description") or ""
     source = place.get("source")
-    if place.get("register") and not place.get("overview"):
+    if place.get("register") and place.get("site_location") and not place.get("overview"):
         story = " ".join(clues[:2]) + " · " + place["site_location"]
         if place.get("url"):
             story += " · " + place["url"]
     elif place.get("account_url"):
         story += f" · {place['account_url']}"
     elif source == "wikipedia":
-        story += f" Adapted from Wikipedia contributors (CC BY-SA 4.0) · {place['url']}"
+        story += f" Adapted from Wikipedia contributors (CC BY-SA 4.0) · {place.get('url') or _wiki_link(place)}"
     elif source == "places_search":
         story += " · Google Maps · " + place.get("url", "")
-    elif source == "venue":
+    elif source == "venue" and place.get("url") and place.get("reference"):
         story += f" · {place['url']} · {place['reference']}"
-    elif source == "unesco":
+    elif source == "unesco" and place.get("url"):
         story += f" UNESCO World Heritage Centre · {place['url']}"
-    elif source == "lgbt":
+    elif source == "lgbt" and place.get("heritage_url"):
         story += f" NYC LGBT Historic Sites Project · {place['heritage_url']}"
     elif source in ("greenthumb", "lpc", "parks", "nrhp"):
         story += " · " + {"greenthumb": "NYC GreenThumb", "lpc": "NYC Landmarks Preservation Commission",
                           "parks": "NYC Parks", "nrhp": "National Register of Historic Places"}[source]
+    if "_compass" in place or _article_mode.get():
+        link = _wiki_link(place)
+        if not story.endswith(link):
+            story = f"{story} · {link}" if story else link
     return {
         "name": name,
         "latitude": str(place["latitude"]),
@@ -2300,22 +2283,53 @@ def _enrich(pool):
 
 
 def _article_candidates(pool, theme, prepared=()):
-    # Don't spend a walking slot or an inference request on a bare map label.
+    # Sparse verified records can use a compass riddle after enrichment.
     candidates = []
     for p in pool:
         if selection.stop_key(p) in prepared:
             candidates.append(p)
             continue
         account = article_clues.article(p, themes.retained_text(p), theme)
-        if not account:
+        if not account and "_compass" not in p:
             continue
         # A city, a proposed city, or a photograph is not a walkable stop.
         if _administrative_page(p) or re.search(
                 r"\b(?:proposed city|prize.winning photograph|internet phenomenon)\b",
                 p.get("description") or "", re.I):
             continue
-        candidates.append(dict(p, _clue_article=account))
+        candidate = dict(p, _clue_article=account)
+        # A venue's current programming and its history can be published on
+        # separate pages. Keep the reveal tied to the passage used for clues.
+        if account and themes.broad_community(theme):
+            for source in [p, *(p.get("evidence_sources") or ())]:
+                if not isinstance(source, dict):
+                    continue
+                url = source.get("website_evidence_url")
+                if isinstance(url, str) and url.startswith(("https://", "http://")) and any(
+                    account in (source.get(field) or "") for field in ("documentary_evidence", "website_evidence")
+                ):
+                    candidate.update(overview=account, account_url=url)
+                    break
+        candidates.append(candidate)
     return candidates
+
+
+def _write_selected(batch, theme):
+    """Keep the verified walking plan when article, cache or inference yields only a subset."""
+    try:
+        written = _write_round(batch, theme)
+    except PlaceServiceError:
+        written = []
+    # Only _live_candidate establishes a valid origin-relative bearing. Keep
+    # these hunt-specific clues out of the shared article cache.
+    complete = {selection.stop_key(stop) for stop in written}
+    used = _used.get()
+    if used is None:
+        used = set()
+    for place in batch:
+        if "_compass" in place and selection.stop_key(place) not in complete:
+            written.append(_finish_place(place, article_clues.geo_clues(place, used)))
+    return written
 
 
 def _fill(pool, count, route, theme, prepared=(), reserves=()):
@@ -2326,7 +2340,7 @@ def _fill(pool, count, route, theme, prepared=(), reserves=()):
         # Select a feasible walking loop BEFORE spending inference on clues.
         # Reuse the walking matrix and successful clues when replacing a stop.
         for attempt in range(6):
-            if not available or _budget(1) <= 0 or _article_calls_spent():
+            if not available or (_budget(1) <= 0 and not _article_mode.get()):
                 break
             # Preserve the shortest feasible full loop among already written stops.
             valid = [p for p in available if selection.stop_key(p) in ready]
@@ -2345,10 +2359,7 @@ def _fill(pool, count, route, theme, prepared=(), reserves=()):
             batch = [p for p in chosen if selection.stop_key(p) not in ready]
             if not batch:
                 break
-            try:
-                written = _write_round(batch, theme)
-            except PlaceServiceError:
-                written = []
+            written = _write_selected(batch, theme)
             allowed = {selection.stop_key(p) for p in batch}
             ready.update({selection.stop_key(p): p for p in written
                           if selection.stop_key(p) in allowed})
@@ -2375,15 +2386,12 @@ def _fill(pool, count, route, theme, prepared=(), reserves=()):
         return [ready[selection.stop_key(p)] for p in chosen]
     available = list(pool)
     ready = {selection.stop_key(p): p for p in prepared}
-    while available and _budget(1) > 0 and not _article_calls_spent():
+    while available and (_budget(1) > 0 or _article_mode.get()):
         chosen = selection.choose(available, count, route, _distance_meters, ready)
         batch = [p for p in chosen if selection.stop_key(p) not in ready]
         if not batch:
             break
-        try:
-            written = _write_round(batch, theme)
-        except PlaceServiceError:
-            written = []
+        written = _write_selected(batch, theme)
         pending = {selection.stop_key(p) for p in batch}
         for stop in written:
             key = selection.stop_key(stop)
@@ -2440,13 +2448,19 @@ def _live_candidate(place, origin, radius, route, limit):
     fit = _place_fit((lat, lon), origin, radius, route, limit)
     if not fit:
         return None
-    return dict(place, name=name, distance=fit[0], route_distance=fit[1], route_progress=fit[2])
+    start, end = math.radians(origin[0]), math.radians(lat)
+    delta = math.radians(lon - origin[1])
+    bearing = math.atan2(math.sin(delta) * math.cos(end),
+                         math.cos(start) * math.sin(end) - math.sin(start) * math.cos(end) * math.cos(delta))
+    return dict(place, name=name, distance=fit[0], route_distance=fit[1], route_progress=fit[2],
+                _compass=math.degrees(bearing) % 360)
 
 
 def _catalog_stops(local, count, route, theme):
-    """Select again if a record lacks three distinct, grounded hints."""
+    """Use catalog evidence first, allowing live research for sparse records."""
     if _article_mode.get():
-        local = _article_candidates(local, theme)
+        # Give sparse catalog records their normal live research pass first.
+        local = [p for p in _article_candidates(local, theme) if p.get("_clue_article")]
         if not local:
             return []
         if selection.round_trip_budget.get() is not None:
@@ -2457,12 +2471,20 @@ def _catalog_stops(local, count, route, theme):
             return _fill(local[:60], count, route, theme, reserves=local[60:])
         except InsufficientCoverage:
             return []
+    offline = (os.getenv("CATALOG_ONLY") or "").strip() == "1"
+
+    def catalog_clues(place):
+        clues = _source_clues(place, theme, used)
+        if not clues and "_compass" in place and offline:
+            return article_clues.geo_clues(place, used)
+        return clues
+
     if selection.round_trip_budget.get() is not None:
         used, ready, valid = set(), {}, []
         for place in sorted(local, key=lambda p: p["distance"]):
             if _budget(1) <= 0 or len(valid) >= 60:
                 break
-            clues = _source_clues(place, theme, used)
+            clues = catalog_clues(place)
             if clues:
                 ready[selection.stop_key(place)] = _finish_place(place, clues)
                 valid.append(place)
@@ -2480,7 +2502,7 @@ def _catalog_stops(local, count, route, theme):
             key = selection.stop_key(place)
             if key in ready:
                 continue
-            clues = _source_clues(place, theme, used)
+            clues = catalog_clues(place)
             if clues:
                 ready[key] = _finish_place(place, clues)
             else:
@@ -2522,7 +2544,8 @@ def _generate_places(latitude, longitude, distance_miles, count, game_type, rout
     local = []
     catalog_leads = []
     catalog_records = catalog.nearby(origin, radius, route, limit)
-    if custom or os.getenv("CATALOG_ONLY") != "1":
+    offline = (os.getenv("CATALOG_ONLY") or "").strip() == "1"
+    if custom or not offline:
         extra = catalog.nearby(origin, radius, route, limit, research=True)
         # Deduplicate the overlapping queries without discarding a different
         # publisher's account at exactly the same coordinates.
@@ -2546,7 +2569,8 @@ def _generate_places(latitude, longitude, distance_miles, count, game_type, rout
             catalog_leads.append(place)
     LOGGER.warning("Catalog audit: theme=%r raw=%d eligible=%d", key, len(catalog_records), len(local))
     pending_profiles = [p for p in local if p.get("heritage_url") and not p.get("overview")]
-    local = [p for p in local if p not in pending_profiles]
+    if not offline:
+        local = [p for p in local if p not in pending_profiles]
     if _article_mode.get() and local:
         # A matching map entry may identify the theme while a different
         # catalog entry for the same stop holds its narrative. Only the
@@ -2559,7 +2583,6 @@ def _generate_places(latitude, longitude, distance_miles, count, game_type, rout
     for place in local:
         place["_score"] = rank(place) + secrets.randbelow(2500) / 100
     local.sort(key=lambda p: (not p["_repeat"], p["_score"]), reverse=True)
-    offline = os.getenv("CATALOG_ONLY") == "1"
     if local or offline:
         # Give accounts priority over registry entries with only administrative facts.
         narrative = sorted(local, key=lambda p: p.get("source") in ("nrhp", "lpc") and not p.get("overview"))
@@ -2568,10 +2591,6 @@ def _generate_places(latitude, longitude, distance_miles, count, game_type, rout
             return ready
         if offline:
             raise InsufficientCoverage("No verified stops nearby. Try a larger radius or another theme.")
-        if _article_calls_spent():
-            if ready:
-                return ready
-            raise InsufficientCoverage("Clue writing was unavailable. Please try again.")
 
     wanted = 48
     tasks = {
@@ -2722,7 +2741,7 @@ def _generate_places(latitude, longitude, distance_miles, count, game_type, rout
         discovery_fallback.persist(public_rows)
     candidates = []
     unclassified = list(catalog_leads)
-    profiles = pending_profiles
+    profiles = list(pending_profiles)
     for source in tasks:
         for record in results.get(source) or []:
             place = _live_candidate(record, origin, radius, route, limit)
@@ -2856,10 +2875,14 @@ def _generate_places(latitude, longitude, distance_miles, count, game_type, rout
     candidates.extend(p for p in research if _relevant(p, key))
     candidates.extend(p for p in leads if _relevant(p, key))
     candidates.extend(p for p in profiles if p.get("overview") and _relevant(p, key))
+    if _article_mode.get():
+        # These catalog profiles already passed the theme and geometry checks.
+        # A slow archive must not erase a stop from the final selection.
+        candidates.extend(pending_profiles)
     LOGGER.warning("Discovery audit: theme=%r catalog_raw=%d catalog_eligible=%d live_eligible=%d unclassified=%d provider_missing=%s",
                    key, len(catalog_records), len(local), len(candidates), len(unclassified),
                    [k[0] for k in tasks if k not in results])
-    if ready and not candidates:
+    if ready and not candidates and not _article_mode.get():
         return ready
     if selection.round_trip_budget.get() is not None:
         LOGGER.warning("Round-trip discovery: catalog=%d live=%d prepared=%d sources=%s", len(local), len(candidates), len(ready), [(k[0], len(results.get(k) or [])) for k in tasks])
@@ -2909,9 +2932,8 @@ def _generate_places(latitude, longitude, distance_miles, count, game_type, rout
 def generate_places(latitude, longitude, distance_miles, count, game_type, route_coordinates=None, expanded=False, previous_names=()):
     from . import hosted_ai
     article_mode = (
-        os.getenv("CATALOG_ONLY") != "1"
-        and os.getenv("GAMES_AFOOT_ARTICLE_CLUES", "1") != "0"
-        and bool(hosted_ai.providers())
+        (os.getenv("CATALOG_ONLY") or "").strip() != "1"
+        and (os.getenv("GAMES_AFOOT_ARTICLE_CLUES") or "").strip() != "0"
     )
     mode = _article_mode.set(article_mode)
     # Keep a bounded composition allowance, including when a caller/test

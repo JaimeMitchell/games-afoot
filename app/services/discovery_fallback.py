@@ -695,6 +695,10 @@ def research_priority(place, theme):
     import re
     from . import themes
 
+    # A documented connection takes precedence over the maximum lead
+    # score (80 for source and term hits plus up to 9 for venue type).
+    if themes.documentary_community_match(place, theme):
+        return 90
     score = 10 * _original_research_priority(place, theme)
 
     tags = place.get("tags") or {}

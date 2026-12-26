@@ -110,9 +110,6 @@ class LiveSearchTests(unittest.TestCase):
 
 class DynamicRoundTests(unittest.TestCase):
     def setUp(self):
-        self.enterContext(patch(
-            "app.services.hosted_ai.configured", return_value=False
-        ))
         self.place = dict(name="Example Playhouse", latitude=10.003, longitude=20,
                           tags={"historic": "building", "start_date": "1932",
                                 "description": "Cooperative theatre founded by textile workers."})
@@ -121,9 +118,8 @@ class DynamicRoundTests(unittest.TestCase):
                       "Which local theatre traces its roots to a workers’ cooperative?"]
 
     @patch.dict("os.environ", {"GROQ_API_KEY": "test"})
-    @patch.object(g, "_groq_client")
-    @patch.object(g, "_groq_json")
-    def test_retry_rejects_word_games_and_duplicate_clues(self, request, client):
+    @patch("app.services.hosted_ai.complete")
+    def test_retry_rejects_word_games_and_duplicate_clues(self, request):
         for bad in ["Count ten characters ignoring spaces and punctuation.", self.hints[1]]:
             request.reset_mock()
             request.side_effect = [
@@ -132,8 +128,8 @@ class DynamicRoundTests(unittest.TestCase):
             ]
             stop = g._write_round([self.place], "Labor history")[0]
             self.assertEqual(request.call_count, 2)
-            self.assertEqual([c.args[1] for c in request.call_args_list], list(g.GROQ_MODELS))
-            self.assertIn("textile workers", request.call_args.args[2])
+            self.assertTrue(all(c.kwargs["timeout"] <= g.CLUE_SECONDS for c in request.call_args_list))
+            self.assertIn("textile workers", request.call_args.args[0])
             self.assertIn("1932", stop["clues"][0])
             self.assertEqual(len(set(stop["clues"])), 3)
 

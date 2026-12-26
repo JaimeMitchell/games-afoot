@@ -5,9 +5,9 @@ import unicodedata
 
 # Alternate forms broaden discovery. Each requested subject must still match.
 FORMS = {
-    "women": "women woman female females feminism feminist feminists suffragist suffragists suffragette suffragettes suffrage womanist womanism",
+    "women": "women woman female females feminism feminisms feminist feminists suffragist suffragists suffragette suffragettes suffrage womanist womanism",
     "men": "men man male males",
-    "lgbt": "lgbt lgbtq lgbtqi lgbtqia queer gay gays lesbian lesbians bisexual bisexuals transgender intersex homophile transsexual transvestite dyke dykes bisexuality homosexuality lesbianism asexual pansexual nonbinary genderqueer genderfluid",
+    "lgbt": "lgbt lgbtq lgbtqi lgbtqia lgbtqia2s glbt queer gay gays lesbian lesbians bisexual bisexuals transgender intersex homophile transsexual transvestite dyke dykes bisexuality homosexuality lesbianism asexual pansexual nonbinary genderqueer genderfluid",
     "lesbian": "lesbian lesbians dyke dykes lesbianism",
     "gay": "gay gays",
     "transgender": "transgender",
@@ -19,6 +19,7 @@ FORMS = {
     "art": "art arts artist artists artwork",
     "labor": "labor labour union unions worker workers",
 }
+_LGBT_LABELS = {"lgbt", "lgbtq", "lgbtqi", "lgbtqia", "lgbtqia2s", "glbt", "queer"}
 # Avoid stripping short subjects, cultural terms, or types of places.
 FILLER = set("a an the of in and for to history historic historical landmarks landmark sites site places spots locations hunt tour walk".split())
 
@@ -35,7 +36,7 @@ def groups(theme):
         if word in FILLER:
             continue
         # Check for LGBT synonyms and unify
-        if word in ("queer", "lgbt", "lgbtq", "lgbtqi", "lgbtqia"):
+        if word in _LGBT_LABELS:
             word = "lgbt"
         # Check for Women synonyms and unify
         if word in ("woman", "women", "female", "females", "feminism", "feminist", "suffragist", "suffragette"):
@@ -76,36 +77,49 @@ def discovery_terms(theme):
 # not thematic evidence requirements. Mere category proximity is never enough.
 _SHARED_CULTURE = (
     r"\b(?:sex[- ]work(?:ers?|er[- ]led)?|sex[- ]workers?[’']? rights|"
-    r"prostitutes?[’']? rights|sex[- ]worker advocacy|sexual liberation|"
-    r"reproductive (?:rights|justice|freedom)|intersectional feminism|"
-    r"women[’']?s rights)\b"
+    r"prostitutes?[’']? rights|sexual liberation|"
+    r"reproductive (?:rights|justice|freedom)|intersectional feminis(?:m|ts?)|"
+    r"women[’']?s[- ]rights|rights of women)\b"
 )
 _COMMUNITY_PATTERNS = {
     "women": re.compile(
-        _SHARED_CULTURE + r"|\b(?:lesbians?|lesbianism|dykes? (?:march|history|culture|community|activism)|"
+        _SHARED_CULTURE + r"|\b(?:lesbians?|lesbianism|dykes? (?:march|history|culture|community|activism|nights?)|"
         r"wom[ae]n(?:[’']s)?[- ](?:suffrage|rights|liberation|history|voters|movement|equality)|"
-        r"suffragists?|suffragettes?|equal rights amendment|"
-        r"(?:founded|organized|established|led) by women|abortion rights|abortion access|"
+        r"suffragists?|suffragettes?|equal rights amendment|riot grrrls?|metoo|me too movement|"
+        r"(?:founded|organized|established|led) by women|abortion (?:rights|access|funds?)|"
+        r"access to (?:safe |legal )?abortion|birth[- ]control|contraceptive access|"
+        r"reproductive (?:health care|healthcare|autonomy)|"
         r"domestic violence advocacy|gender equality|women[’']s liberation)\b", re.I
     ),
     "lgbt": re.compile(
         _SHARED_CULTURE + r"|\b(?:gay liberation|same[- ]sex|non[- ]binary|"
-        r"trans (?:community|culture|history|rights|people|women|men|activists?|organizers?|pride)|"
-        r"(?:leather|bdsm|s/m|kink) (?:community|culture|club|bar|movement|scene|history|activism)|"
+        r"trans[- ](?:community|communities|culture|history|rights|people|women|men|youth|"
+        r"artists?|activists?|organizers?|pride|visibility|liberation|led|owned|advocacy|health|"
+        r"day of (?:remembrance|visibility))|"
+        r"bdsm|(?:workshops?|panels?|discussions?) (?:on|about) kink|"
+        r"(?:leather|s/m|kink)[- ](?:community|communities|culture|clubs?|bars?|"
+        r"movement|scene|history|activism|pride|nights?|socials?|workshops?|meetups?|events?|"
+        r"education|festivals?|gatherings?|contests?)|leathermen|leatherwomen|"
         r"drag (?:community|culture|performers?|balls?|shows?|history)|"
         r"homophile movement|aids activism|aids memorial)\b", re.I
     ),
     "black": re.compile(
-        r"\b(?:african[ -]americans?|afro[ -](?:american|caribbean|latino|latina)|"
+        r"\b(?:african[ -]americans?|afro[ -]?(?:americans?|caribbean|latin[oaex]s?)|"
         r"african diaspora|afrofuturism|juneteenth|harlem renaissance|blacks|"
+        r"naacp|historically black (?:colleges?|universit(?:y|ies)|institutions?|schools?|"
+        r"neighborhoods?|districts?|towns?|communities|congregations?)|hbcus?|african methodist episcopal|"
+        r"national association for the advancement of colored people|national urban league|"
         r"underground railroad|enslaved africans?|african slavery|"
-        r"historically black (?:colleges?|universit(?:y|ies)|institutions?)|"
         r"(?:american |u\.s\. )?civil rights movement|southern christian leadership conference|"
         r"racial segregation|racial equality|jim crow|racial integration|"
         r"black[- ](?:owned|led|operated|bank|business(?:es)?|citizens|history|people|women|men|"
+        r"neighbors?|youth|children|educators?|teachers?|voters?|veterans?|workers?|"
+        r"creators?|authors?|poets?|filmmakers?|performers?|designers?|chefs?|"
+        r"activism|feminism|liberation|power movement|mutual aid|excellence|joy|"
+        r"theat(?:er|re)|music|cultural|festivals?|entrepreneurship|wall street|"
         r"lesbians?|gays?|queer|trans|transgender|bisexuals?|abolitionists?|suffragists?|"
         r"suffragettes?|entrepreneurs?|organizers?|community|communities|residents|families|"
-        r"artists?|arts|culture|leaders?|activists?|americans?|civil rights|freedom|feminists?|"
+        r"artists?|artistry|arts|culture|leaders?|activists?|americans?|civil rights|freedom|feminists?|"
         r"panthers?|lives matter|heritage|church|soldiers?|musicians?|writers?|"
         r"creatives?|professionals?|students?|organisations?|organizations?|dance|film|hip[- ]hop|jazz))\b", re.I
     ),
@@ -116,9 +130,9 @@ _COMMUNITY_PATTERNS = {
 # of a long sequence that might exceed the generation deadline.
 COMMUNITY_QUERY_GROUPS = {
     "women": (
-        ("women's history", "women's culture", "women's rights", "feminist", "intersectional feminism", "women's liberation", "reproductive rights", "lesbian", "sex worker"),
-        ("women's suffrage", "suffragist", "equal rights amendment", "first-wave feminism", "second-wave feminism", "third-wave feminism", "fourth-wave feminism"),
-        ("reproductive justice", "abortion rights", "reproductive freedom", "women's health"),
+        ("women's history", "women", "women's rights", "feminism", "intersectional feminism", "women's liberation", "suffrage", "reproductive rights", "lesbian", "sex worker"),
+        ("women's suffrage", "suffragist", "equal rights amendment", "first-wave feminism", "second-wave feminism", "third-wave feminism", "fourth-wave feminism", "riot grrrl", "MeToo"),
+        ("reproductive justice", "abortion rights", "reproductive freedom", "birth control", "women's health"),
         ("lesbian history", "dyke march", "lesbian community", "Black feminist"),
         ("sex worker rights", "sex workers", "sexual liberation", "sex work history"),
         ("YWCA", "women's club", "women's center", "women's shelter"),
@@ -126,7 +140,7 @@ COMMUNITY_QUERY_GROUPS = {
         ("intersectional feminism", "women's activism", "women's community", "womanist"),
     ),
     "lgbt": (
-        ("LGBT history", "LGBTQ", "queer", "lesbian", "gay", "bisexual", "transgender", "intersex", "Pride", "sexual liberation", "sex worker"),
+        ("LGBTQ", "LGBT", "queer", "lesbian", "gay", "bisexual", "transgender", "intersex", "kink", "BDSM", "leather community", "sexual liberation", "sex worker", "women's rights", "intersectional feminism"),
         ("gay bar", "queer nightlife", "drag", "ballroom culture", "gay club"),
         ("lesbian", "dyke march", "lesbian bar", "lesbian activism"),
         ("transgender", "trans rights", "intersex", "nonbinary", "bisexual", "genderqueer"),
@@ -136,16 +150,17 @@ COMMUNITY_QUERY_GROUPS = {
         ("AIDS memorial", "AIDS activism", "homophile", "queer arts", "queer cultural center"),
     ),
     "black": (
-        ("African American", "Black history", "Black culture", "Black community", "Black-owned", "Black Lives Matter", "Black arts", "Black women", "Juneteenth"),
+        ("African American", "Black history", "Black culture", "Black community", "Black-owned", "Black Lives Matter", "Black arts", "Black women", "Juneteenth", "NAACP", "Black-led", "Black artists"),
         ("Black history", "Underground Railroad", "abolitionist", "African diaspora"),
         ("civil rights", "NAACP", "Black freedom", "racial justice", "Black Lives Matter"),
         ("Black women", "Black feminism", "Black lesbian", "Black queer", "Black trans"),
         ("AME church", "Black church", "Black community center", "Black organization"),
         ("Black-owned", "Black-owned business", "Black entrepreneurs", "Black-led"),
         ("Black artists", "Black music", "Black theater", "Afrofuturism", "Black arts", "Black jazz", "Black hip-hop", "Black film"),
-        ("Juneteenth", "historically Black college", "Black activism", "African American culture"),
+        ("Juneteenth", "historically Black college", "Black activism", "African American culture", "Black youth", "Black mutual aid"),
     ),
 }
+
 
 def community_subjects(theme):
     """Return broad communities relevant to discovery, not eligibility."""
@@ -169,7 +184,7 @@ def broad_community(theme):
         return "black"
     if words and words <= set(FORMS["women"].split()):
         return "women"
-    if words and words <= {"lgbt", "lgbtq", "lgbtqi", "lgbtqia", "queer"}:
+    if words and words <= _LGBT_LABELS:
         return "lgbt"
     return None
 
@@ -185,7 +200,8 @@ def _community_for_group(group):
 
 
 def _contextual_text(value):
-    value = unicodedata.normalize("NFKC", value)
+    value = unicodedata.normalize("NFKC", value).replace("_", " ").replace("‐", "-")
+    value = re.sub(r"\bgay (?:street|avenue|road|lane|boulevard)\b", "", value, flags=re.I)
     value = re.sub(r"\b(?:van|von)[\s-]+dykes?\b", "", value, flags=re.I)
     return re.sub(r"\bfemale impersonators?\b", "", value, flags=re.I)
 
@@ -204,7 +220,8 @@ def _documented_parts(place):
               "community_centre:for", "social_facility:for", "subject", "cuisine", "music"):
         if tags.get(k) and tags[k] != "no":
             values.append(tags[k])
-    return _contextual_text(" ".join(v for v in values if isinstance(v, str)))
+    # Don't manufacture phrases such as "Black artists" across two fields.
+    return _contextual_text(" | ".join(v for v in values if isinstance(v, str)))
 
 
 def _community_strength(key, title, detail, tags):
@@ -213,6 +230,12 @@ def _community_strength(key, title, detail, tags):
     pattern = _COMMUNITY_PATTERNS[key]
     dedicated = any(tags.get(term) in ("primary", "only", "yes") for term in group
                     if term not in ("female", "male"))
+    if key == "black":
+        dedicated = any(tags.get(term) == "yes" for term in ("black_owned", "black_led"))
+        dedicated |= any(str(tags.get(k, "")).casefold() == "black"
+                         for k in ("community_centre:for", "social_facility:for", "subject"))
+    if key == "women":
+        dedicated |= any(tags.get(term) == "yes" for term in ("women_owned", "women_led"))
     if dedicated or pattern.search(detail) or group.intersection(tokens(detail)):
         return 1.0
     if pattern.search(title) or group.intersection(tokens(title)):
@@ -226,12 +249,19 @@ def documentary_community_match(place, theme):
     if community is None:
         return False
     tags = place.get("tags") or {}
-    detail = _contextual_text(" ".join(
-        v for v in [place.get("summary"), place.get("overview"),
+    detail = _contextual_text(" | ".join(
+        v for v in [place.get("summary"), place.get("overview"), place.get("description"),
+                    place.get("wikidata_description"),
                     place.get("documentary_evidence"), tags.get("description"),
                     tags.get("inscription"), *retained_text(place)]
         if isinstance(v, str)))
     return bool(_community_strength(community, "", detail, {}))
+
+
+def describes_community(text):
+    """Check a single public account with the same vocabulary as eligibility."""
+    detail = _contextual_text(text)
+    return any(_community_strength(subject, "", detail, {}) for subject in _COMMUNITY_PATTERNS)
 
 
 def discovery_phrases(theme):
@@ -249,11 +279,13 @@ def map_discovery_patterns(theme):
             for phrase in family:
                 words = tokens(phrase)
                 if len(words) > 1:
+                    if phrase.startswith("women's "):
+                        words[0] = "women(['’]?s)?"
                     patterns.add("[-_ ’']+".join(words))
                 elif words and words[0] in {
                     "juneteenth", "afrofuturism", "suffrage", "suffragist",
                     "feminist", "lesbian", "transgender", "intersex", "bisexual",
-                    "queer", "dyke", "bdsm", "womanist", "homophile",
+                    "queer", "dyke", "bdsm", "kink", "naacp", "womanist", "homophile", "metoo",
                 }:
                     patterns.add(words[0])
     return sorted(patterns)
@@ -268,6 +300,8 @@ def retained_text(place):
             continue
         for field in ("summary", "description", "overview",
                       "documentary_evidence", "website_evidence"):
+            if field == "website_evidence" and source.get("documentary_evidence"):
+                continue  # A filtered account is available without the rest of the site's listings.
             value = source.get(field)
             if isinstance(value, str) and value.strip():
                 value = value.strip()

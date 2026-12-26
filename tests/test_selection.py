@@ -339,8 +339,11 @@ class ArticleCoverageTests(unittest.TestCase):
              patch("app.services.discovery_fallback.enrich_article_records", enrich):
             stops = g._generate_places(0, 0, 1, 2, "Hidden History")
         self.assertEqual(get.call_args.args[1]["titles"], "Harbor Hall")
-        self.assertEqual([s.stop_key(p) for p in stops], [s.stop_key(local[0])])
+        self.assertEqual([s.stop_key(p) for p in stops], [s.stop_key(local[0]), s.stop_key(local[2])])
         self.assertEqual(stops[0]["source"], "map")
+        self.assertTrue(g._wiki_link(stops[0]).endswith("?curid=123"))
+        self.assertFalse(stops[1]["_clue_article"])
+        self.assertTrue(g._wiki_link(stops[1]).endswith("?search=Site%20300"))
 
     def test_slow_last_query_keeps_completed_wikipedia_results(self):
         hit = candidate(100, "Harbor Hall", source="wikipedia", public_id="wikipedia/1",

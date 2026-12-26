@@ -704,17 +704,19 @@ class PlaceGeneratorTests(unittest.TestCase):
     @patch("app.services.place_generator.find_wikipedia_places", return_value=[])
     @patch("app.services.place_generator._groq_write_clues", side_effect=PlaceServiceError("401"))
     @patch("app.services.place_generator.find_landmarks")
-    def test_clue_provider_failure_retries_then_reports_error(self, landmarks, writer, wiki):
+    def test_clue_provider_failure_retries_then_retains_verified_stop(self, landmarks, writer, wiki):
         self.rounds.stop()
         landmarks.return_value = [self._real_place("One", 40.731)]
-        with self.assertRaisesRegex(PlaceServiceError, "try again"):
-            generate_places(40.73, -73.9765, 4, 1, "Hidden history")
+        stops = generate_places(40.73, -73.9765, 4, 1, "Hidden history")
         self.assertEqual(writer.call_count, 2)
+        self.assertEqual([p["name"] for p in stops], ["One"])
+        self.assertEqual(len(stops[0]["clues"]), 3)
+        self.assertTrue(stops[0]["clues"][0].endswith("?"))
 
     def test_groq_client_uses_groq_api_endpoint(self):
-        from app.services.place_generator import GROQ_BASE_URL
+        from app.services.hosted_ai import _ENDPOINTS
 
-        self.assertEqual(GROQ_BASE_URL, "https://api.groq.com/openai/v1")
+        self.assertEqual(_ENDPOINTS["groq"][:2], ("api.groq.com", "/openai/v1/chat/completions"))
 
     def test_stops_within_50_meters_are_deduplicated(self):
         places = [
@@ -906,7 +908,7 @@ class ShortRecordTests(unittest.TestCase):
         site = dict(name="Oak Hall", latitude=10.003, longitude=20,
                     wikidata_description="historic municipal building",
                     tags={"building": "civic"})
-        landmarks.return_value = [site]
+        landmarks.return_value = [dict(site, tags={}, wikidata_description="")]
         with self.assertLogs(app.logger, level="WARNING") as logs:
             failure = client.post(path + "/generate_locations")
         self.assertEqual(failure.status_code, 200)
@@ -914,6 +916,18 @@ class ShortRecordTests(unittest.TestCase):
         self.assertEqual(failure.json["available"], 0)
         self.assertIn(f"hunt_id={hunt['id']} theme='Architecture & design' count=4 "
                       f"reason={failure.get_json()['reason']}", "\n".join(logs.output))
+        landmarks.return_value = [site]
+        sparse = client.post(path + "/generate_locations")
+        self.assertEqual(sparse.status_code, 201)
+        self.assertEqual(sparse.json["available"], 1)
+        found = client.get(path + "/progress").get_json()["stops"][0]
+        self.assertEqual(found["name"], "Oak Hall")
+        self.assertIn("GPS", found["clues"][2])
+        self.assertNotIn("Oak Hall", " ".join(found["clues"]))
+        # A new hunt can use richer evidence without replacing saved GPS clues.
+        hunt = client.post("/hunts", json=dict(start_latitude=10, start_longitude=20,
+                           distance=1, num_sites=4, game_type="Architecture & design")).get_json()
+        path = f"/hunts/{hunt['id']}"
         site.update(overview="Oak Hall hosted the first town council meeting",
                     description="The original clock still overlooks the square.")
         result = client.post(path + "/generate_locations")

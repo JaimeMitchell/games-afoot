@@ -45,3 +45,5 @@ __pycache__/
 # Local research & browser artifacts
 .playwright-mcp/
 /data/
+.vercel
+.env*
