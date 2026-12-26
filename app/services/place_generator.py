@@ -2244,10 +2244,13 @@ def _enrich(pool):
         targets[key].update(data)
 
 
-def _article_candidates(pool, theme):
+def _article_candidates(pool, theme, prepared=()):
     # Don't spend a walking slot or an inference request on a bare map label.
     candidates = []
     for p in pool:
+        if selection.stop_key(p) in prepared:
+            candidates.append(p)
+            continue
         account = article_clues.article(p, themes.retained_text(p), theme)
         if not account:
             continue
@@ -2259,7 +2262,8 @@ def _article_candidates(pool, theme):
     return candidates
 
 
-def _fill(pool, count, route, theme, prepared=()):
+def _fill(pool, count, route, theme, prepared=(), reserves=()):
+    reserves = iter(reserves)
     if selection.round_trip_budget.get() is not None:
         ready = {selection.stop_key(p): p for p in prepared}
         available = list(pool)
@@ -2274,7 +2278,14 @@ def _fill(pool, count, route, theme, prepared=()):
                 verified = selection.choose(valid, count, route, _distance_meters)
                 if len(verified) == count:
                     return [ready[selection.stop_key(p)] for p in verified]
-            chosen = selection.choose(available, count, route, _distance_meters)
+            try:
+                chosen = selection.choose(available, count, route, _distance_meters, ready)
+            except ValueError:
+                # A failed matrix request for new alternatives must not lose an
+                # already verified route. Recheck the saved subset below.
+                if not valid:
+                    raise
+                break
             batch = [p for p in chosen if selection.stop_key(p) not in ready]
             if not batch:
                 break
@@ -2291,14 +2302,17 @@ def _fill(pool, count, route, theme, prepared=()):
             if not failed:
                 return [ready[selection.stop_key(p)] for p in chosen]
             available = [p for p in available if selection.stop_key(p) not in failed]
-        # Exhaust inexpensive documented alternatives even when inference is exhausted.
-        for p in pool:
-            if selection.stop_key(p) in ready or _budget(1) <= 0:
-                continue
-            clues = _source_clues(p, theme, set())
-            if clues:
-                ready[selection.stop_key(p)] = _finish_place(p, clues)
-        valid = [p for p in pool if selection.stop_key(p) in ready]
+            available.extend(islice(reserves, len(failed)))
+        if not _article_mode.get():
+            # The source-only path can still use the original documented stops.
+            available = pool
+            for p in available:
+                if selection.stop_key(p) in ready or _budget(1) <= 0:
+                    continue
+                clues = _source_clues(p, theme, set())
+                if clues:
+                    ready[selection.stop_key(p)] = _finish_place(p, clues)
+        valid = [p for p in available if selection.stop_key(p) in ready]
         if not valid:
             raise InsufficientCoverage("We couldn't verify enough details for a full set of clues. Please try again.")
         chosen = selection.choose(valid, count, route, _distance_meters)
@@ -2341,6 +2355,7 @@ def _fill(pool, count, route, theme, prepared=()):
             break
 
         available = [p for p in available if selection.stop_key(p) not in pending]
+        available.extend(islice(reserves, len(pending)))
 
     valid = [p for p in available if selection.stop_key(p) in ready]
     if not valid:
@@ -2375,17 +2390,15 @@ def _live_candidate(place, origin, radius, route, limit):
 def _catalog_stops(local, count, route, theme):
     """Select again if a record lacks three distinct, grounded hints."""
     if _article_mode.get():
-        # Choose feasible stops before spending inference; defer partial catalog
-        # coverage to live discovery, which can supply additional sources.
         local = _article_candidates(local, theme)
+        if not local:
+            return []
         if selection.round_trip_budget.get() is not None:
             local.sort(key=lambda p: p["distance"])
-        if len(local) < count:
-            return []
-        # Retry only missing stops from documented alternatives while the
-        # catalog still has enough candidates. Avoid another discovery cycle.
+        # Preserve a playable subset even if supplementary discovery times out.
+        # Replenish the planning window as in the source-only catalog path.
         try:
-            return _fill(local[:60], count, route, theme)
+            return _fill(local[:60], count, route, theme, reserves=local[60:])
         except InsufficientCoverage:
             return []
     if selection.round_trip_budget.get() is not None:
@@ -2455,7 +2468,12 @@ def _generate_places(latitude, longitude, distance_miles, count, game_type, rout
     catalog_records = catalog.nearby(origin, radius, route, limit)
     if custom or os.getenv("CATALOG_ONLY") != "1":
         extra = catalog.nearby(origin, radius, route, limit, research=True)
-        catalog_records = list({(p.get("name"), p.get("latitude"), p.get("longitude")): p for p in catalog_records + extra}.values())
+        # Deduplicate the overlapping queries without discarding a different
+        # publisher's account at exactly the same coordinates.
+        catalog_records = list({
+            (p.get("name"), p.get("latitude"), p.get("longitude"), p.get("source"), p.get("public_id")): p
+            for p in catalog_records + extra
+        }.values())
     for record in catalog_records:
         place = _live_candidate(record, origin, radius, route, limit)
         if place and custom:
@@ -2472,7 +2490,16 @@ def _generate_places(latitude, longitude, distance_miles, count, game_type, rout
             catalog_leads.append(place)
     LOGGER.warning("Catalog audit: theme=%r raw=%d eligible=%d", key, len(catalog_records), len(local))
     pending_profiles = [p for p in local if p.get("heritage_url") and not p.get("overview")]
-    local = selection.merge([p for p in local if p not in pending_profiles], _distance_meters)
+    local = [p for p in local if p not in pending_profiles]
+    if _article_mode.get() and local:
+        # A matching map entry may identify the theme while a different
+        # catalog entry for the same stop holds its narrative. Only the
+        # qualifying records can supply identities or coordinates here.
+        eligible = {selection.stop_key(p) for p in local}
+        local = [p for p in selection.merge(local + catalog_leads, _distance_meters)
+                 if selection.stop_key(p) in eligible]
+    else:
+        local = selection.merge(local, _distance_meters)
     for place in local:
         place["_score"] = rank(place) + secrets.randbelow(2500) / 100
     local.sort(key=lambda p: (not p["_repeat"], p["_score"]), reverse=True)
@@ -2597,15 +2624,22 @@ def _generate_places(latitude, longitude, distance_miles, count, game_type, rout
         if route else [origin]
     )
 
+    # A slow final query must not cause settled() to discard earlier hits.
+    # Each search owns its list. Snapshot completed batches at the deadline.
+    completed_searches = {}
     for index, center in enumerate(centers):
-        def search_local(query, locality, center=center):
-            return discovery_fallback.wiki_search(
+        search_key = ("independent-wiki_search", region, index)
+        batches = completed_searches[search_key] = []
+        def search_local(query, locality, center=center, batches=batches):
+            rows = discovery_fallback.wiki_search(
                 query, locality,
                 center=center,
                 radius=limit if route else radius
             )
+            batches.append(rows)
+            return rows
 
-        tasks[("independent-wiki_search", region, index)] = (
+        tasks[search_key] = (
             lambda provider=search_local, d=source_deadline:
                 discovery_fallback.search_queries(
                     provider, queries, area, deadline=d, spacing=1.05))
@@ -2615,6 +2649,11 @@ def _generate_places(latitude, longitude, distance_miles, count, game_type, rout
             theme, catalog_records + nearby_records, origin, timeout=8)
     discovery = SOURCE_SECONDS
     results = settled(tasks, _budget(discovery), ttl=0)
+    for search_key, batches in completed_searches.items():
+        if search_key not in results and batches:
+            hits = {p["public_id"]: p for rows in batches.copy() for p in rows}
+            if hits:
+                results[search_key] = list(hits.values())
     from .geographic_integrity import reconcile_results
     results = reconcile_results(results)
     # Persist only public provider records inside the requested geographic area.
@@ -2662,25 +2701,37 @@ def _generate_places(latitude, longitude, distance_miles, count, game_type, rout
                  if isinstance(p, dict)]
     suggested_names = {p.get("name") for p in suggested}
     research = selection.merge(profiles + nearby_local + pool + leads, _distance_meters)
-    research.sort(key=lambda p: (-discovery_fallback.research_priority(p, key), p["name"] not in suggested_names,
+    # Spend limited article and website lookups on matching locations that
+    # still lack an account, before enriching already playable locations.
+    missing_accounts = set()
+    if _article_mode.get():
+        matching = {selection.stop_key(p) for p in local + candidates}
+        missing_accounts = {
+            selection.stop_key(p) for p in research
+            if selection.stop_key(p) in matching
+            and not article_clues.article(p, themes.retained_text(p), game_type)
+        }
+    research.sort(key=lambda p: (selection.stop_key(p) not in missing_accounts,
+                                -discovery_fallback.research_priority(p, key), p["name"] not in suggested_names,
                                 not bool(website_research.website_url(p)),
                                 p["distance"]))
     for p in research:
         p["_research_suggested"] = p["name"] in suggested_names
 
-    # Resolve linked articles without changing public place identities.
-    linked = [
-        p for p in research
-        if p.get("source") == "wikidata"
-        and any(
-            isinstance(e, dict) and e.get("wikipedia_title")
-            for e in p.get("evidence_sources", [])
-        )
-        and not any(
-            isinstance(e, dict) and e.get("kind") == "full_article"
-            for e in p.get("evidence_sources", [])
-        )
-    ][:50]
+    # A verified Wikidata link can be nested under a primary map record.
+    # Never guess between conflicting titles from merged sources.
+    linked = []
+    for p in research:
+        if p.get("source") != "wikidata" and selection.stop_key(p) not in missing_accounts:
+            continue
+        evidence = [e for e in p.get("evidence_sources", []) if isinstance(e, dict)]
+        if p.get("wikipedia_page_id") or any(e.get("kind") == "full_article" for e in evidence):
+            continue
+        links = [e for e in evidence if e.get("wikipedia_title")]
+        if len({e["wikipedia_title"] for e in links}) == 1 and any(e.get("source") == "wikidata" for e in links):
+            linked.append(p)
+            if len(linked) == 50:
+                break
 
     if linked and _budget(2.0) >= 1.5:
         from . import wikidata_evidence
@@ -2694,7 +2745,8 @@ def _generate_places(latitude, longitude, distance_miles, count, game_type, rout
     # Work on copies so a late provider cannot mutate the active generation.
     if _budget(2.0) >= 1.5:
         import copy
-        named = [p for p in research if not p.get("summary") and not p.get("documentary_evidence")][:20]
+        named = [p for p in research if selection.stop_key(p) in missing_accounts
+                 or (not p.get("summary") and not p.get("documentary_evidence"))][:20]
         copies = copy.deepcopy(named)
         def recover():
             discovery_fallback.recover_named_articles(copies)
@@ -2727,6 +2779,7 @@ def _generate_places(latitude, longitude, distance_miles, count, game_type, rout
     # Keep every record in the discovery pool.
     def enrichment_priority(p):
         return (
+            selection.stop_key(p) in missing_accounts,
             bool(themes.evidence(p, key)),
             discovery_fallback.research_priority(p, key),
             bool(website_research.website_url(p)),
@@ -2754,17 +2807,22 @@ def _generate_places(latitude, longitude, distance_miles, count, game_type, rout
         return ready
     if selection.round_trip_budget.get() is not None:
         LOGGER.warning("Round-trip discovery: catalog=%d live=%d prepared=%d sources=%s", len(local), len(candidates), len(ready), [(k[0], len(results.get(k) or [])) for k in tasks])
-    # Prefer independently sourced coordinates and tags over imported leads.
-    candidates = selection.merge(candidates + local, _distance_meters)
+    # Keep the exact identity and coordinates used for already-written stops.
+    # A live alias a few meters away should enrich the record, not replace it.
+    prepared = {selection.stop_key(p) for p in ready}
+    confirmed = [p for p in local if selection.stop_key(p) in prepared]
+    remaining = [p for p in local if selection.stop_key(p) not in prepared]
+    candidates = selection.merge(confirmed + candidates + remaining, _distance_meters)
     # Keep verified registry entries with usable source text. Administrative
     # boilerplate alone cannot support three clues and should not incur API calls.
-    candidates = [p for p in candidates if p.get("source") not in ("nrhp", "lpc")
-                  or p.get("overview") or (_article_mode.get() and (
-                      p.get("documentary_evidence") or p.get("summary") or themes.retained_text(p)))
-                  or _source_clues(p, game_type, set())]
     if _article_mode.get():
-        candidates = _article_candidates(candidates, game_type)
+        candidates = _article_candidates(candidates, game_type, prepared)
+    else:
+        candidates = [p for p in candidates if p.get("source") not in ("nrhp", "lpc")
+                      or p.get("overview") or _source_clues(p, game_type, set())]
     if not candidates:
+        if ready:
+            return ready
         LOGGER.warning("No eligible stops. Source counts %s, missing %s",
                        [(k[0], len(v or [])) for k, v in results.items()],
                        [k[0] for k in tasks if k not in results])
@@ -2776,12 +2834,15 @@ def _generate_places(latitude, longitude, distance_miles, count, game_type, rout
     # forward progress and spacing remain hard constraints in selection.choose.
     for place in candidates:
         place["_score"] = rank(place) + secrets.randbelow(1500) / 100
-    pool = (sorted(candidates, key=lambda p: p["distance"])[:60] if selection.round_trip_budget.get() is not None
-            else sorted(candidates, key=lambda p: (not p["_repeat"], p["_score"]), reverse=True)[:max(36, count * 6)])
-    prepared = {selection.stop_key(p) for p in ready}
-    pool.extend(p for p in candidates if selection.stop_key(p) in prepared and p not in pool)
+    if selection.round_trip_budget.get() is not None:
+        ordered = sorted(candidates, key=lambda p: p["distance"])
+        window_size = 60
+    else:
+        ordered = sorted(candidates, key=lambda p: (not p["_repeat"], p["_score"]), reverse=True)
+        window_size = max(36, count * 6)
+    ordered.sort(key=lambda p: selection.stop_key(p) not in prepared)
     try:
-        supplemented = _fill(pool, count, route, game_type, ready)
+        supplemented = _fill(ordered[:window_size], count, route, game_type, ready, ordered[window_size:])
     except PlaceServiceError:
         if ready:
             return ready

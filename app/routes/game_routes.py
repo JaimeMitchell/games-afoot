@@ -393,7 +393,8 @@ def generate_locations(hunt, route_coordinates=None, expanded=False, previous_na
     budgeted = round_trip or total_distance
     if budgeted and route_coordinates:
         raise ValueError("A total-distance hunt cannot also have a destination.")
-    token = round_trip_budget.set(((latitude, longitude), distance_miles * 1609.344, {}, round_trip) if budgeted else None)
+    walking_cache = {} if budgeted else None
+    token = round_trip_budget.set(((latitude, longitude), distance_miles * 1609.344, walking_cache, round_trip) if budgeted else None)
     try:
         places = generate_places(
             latitude,
@@ -412,7 +413,8 @@ def generate_locations(hunt, route_coordinates=None, expanded=False, previous_na
     places = order_open(latitude, longitude, places, _distance_meters,
                         return_to_start=round_trip,
                         destination=route_coordinates[-1] if route_coordinates else None,
-                        max_meters=distance_miles * 1609.344 if budgeted else None)
+                        max_meters=distance_miles * 1609.344 if budgeted else None,
+                        walking_cache=walking_cache)
     return places
 
 

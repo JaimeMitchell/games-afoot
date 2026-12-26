@@ -149,7 +149,7 @@ def choose(pool, count, route, distance, ready=()):
     """Bound the search while preserving alternative forward paths and validated stops."""
     budget = round_trip_budget.get()
     if budget is not None:
-        return choose_round_trip(pool, count, distance, budget)
+        return choose_round_trip(pool, count, distance, budget, ready)
     order = sorted(pool, key=lambda p: (p["route_progress"], -distance(point(p), route[-1])) if route else p["distance"])
     remaining = [distance(point(p), route[-1]) for p in order] if route else []
     gaps = [[distance(point(p), point(q)) for q in order] for p in order]
@@ -174,14 +174,15 @@ def choose(pool, count, route, distance, ready=()):
     return [order[i] for i in best[3]]
 
 
-def order_open(origin_lat, origin_lon, stops, distance_func, return_to_start=False, destination=None, max_meters=None):
+def order_open(origin_lat, origin_lon, stops, distance_func, return_to_start=False, destination=None,
+               max_meters=None, walking_cache=None):
     """Exact shortest sequence over the selected stops, using walking distances only."""
     import math
     import requests
     points = [(origin_lat, origin_lon)] + [point(stop) for stop in stops]
     if destination is not None:
         points.append(tuple(destination))
-    matrix = walking_matrix(points)
+    matrix = _trip_matrix(points, walking_cache)
     order, cost = shortest_order(matrix, len(stops), 0 if return_to_start else len(points)-1 if destination is not None else None)
     if order is None:
         raise ValueError("No connected walking route for these stops. Please search again.")
@@ -241,7 +242,17 @@ def walking_matrix(points):
     return matrix
 
 
-def choose_round_trip(pool, count, distance, budget):
+def _trip_matrix(points, cache):
+    """Reuse verified walking distances within this hunt, including final ordering."""
+    if cache is None:
+        return walking_matrix(points)
+    if any((a, b) not in cache for a in points for b in points):
+        matrix = walking_matrix(points)
+        cache.update({(a, b): matrix[i][j] for i, a in enumerate(points) for j, b in enumerate(points)})
+    return [[cache[a, b] for b in points] for a in points]
+
+
+def choose_round_trip(pool, count, distance, budget, ready=()):
     """Search alternate compatible candidate sets before writing clues."""
     import math
     origin, maximum, cache = budget[:3]
@@ -250,11 +261,7 @@ def choose_round_trip(pool, count, distance, budget):
     if not order:
         return []
     points = [origin] + [point(p) for p in order]
-    missing = any((a, b) not in cache for a in points for b in points)
-    if missing:
-        matrix = walking_matrix(points)
-        cache.update({(a, b): matrix[i][j] for i, a in enumerate(points) for j, b in enumerate(points)})
-    matrix = [[cache[a, b] for b in points] for a in points]
+    matrix = _trip_matrix(points, cache)
     finish = [row[0] if return_home else 0.0 for row in matrix]
     # Keep a bounded set of shortest partial paths; do not accept an over-budget loop.
     states = [(0.0, ())]
@@ -277,6 +284,11 @@ def choose_round_trip(pool, count, distance, budget):
             break
         states = sorted(next_states.values(), key=lambda state: state[0] + finish[state[1][-1]])[:2000]
         best = states[0][1]
+    # Search by walking distance as before. Among feasible routes with the
+    # most stops, reuse written stops before requesting more model calls.
+    if ready and best:
+        saved = {i for i, p in enumerate(order, 1) if stop_key(p) in ready}
+        best = max((path for _, path in states), key=lambda path: len(saved.intersection(path)))
     import logging
     logging.getLogger(__name__).warning("Total-distance selection: candidates=%d individually_reachable=%d requested=%d selected=%d budget_m=%.1f selected_route_m=%.1f", len(order), sum(matrix[0][i] + finish[i] <= maximum for i in range(1, len(points))), count, len(best), maximum, (sum(matrix[a][b] for a, b in zip((0,) + best, best + ((0,) if return_home else ()))) if best else 0))
     return [order[i-1] for i in best]

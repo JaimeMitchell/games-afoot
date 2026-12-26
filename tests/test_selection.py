@@ -202,3 +202,140 @@ class TotalDistanceTests(unittest.TestCase):
             loop = s.choose_round_trip(pool, 3, g._distance_meters, (origin, 350, {}, True))
         self.assertEqual(len(one), 3)
         self.assertEqual(len(loop), 1)
+
+
+class ArticleCoverageTests(unittest.TestCase):
+    story = ("This hall hosted a winter exhibition of local paintings. "
+             "Its courtyard welcomed musicians each summer and its roof was restored in 1950.")
+
+    def setUp(self):
+        token = g._article_mode.set(True)
+        self.addCleanup(g._article_mode.reset, token)
+        self.writer = self.enterContext(patch.object(g, "_write_round", side_effect=lambda rows, theme: rows))
+        self.enterContext(patch.object(g, "_source_clues_uncached", side_effect=AssertionError("legacy clues")))
+        self.enterContext(patch("app.services.discovery_fallback.persist"))
+        self.enterContext(patch("app.services.discovery_fallback.enrich_article_records"))
+        self.enterContext(patch.object(g, "_enrich"))
+
+    def loop(self, meters=1609):
+        token = s.round_trip_budget.set(((0, 0), meters, {}, True))
+        self.addCleanup(s.round_trip_budget.reset, token)
+        return self.enterContext(patch.object(s, "walking_matrix", side_effect=walking_fixture))
+
+    def test_sparse_catalog_survives_discovery_timeout(self):
+        local = [candidate(i, summary=self.story, tags={"historic": "yes"}) for i in (100, 250)]
+        def timeout(*args, **kwargs):
+            g._deadline.set(0)
+            return {}
+        token = g._deadline.set(float("inf"))
+        self.addCleanup(g._deadline.reset, token)
+        with patch.object(g.catalog, "nearby", return_value=local), patch.object(g, "settled", timeout):
+            stops = g._generate_places(0, 0, 1, 4, "Hidden History")
+        self.assertEqual([p["name"] for p in stops], ["Site 100", "Site 250"])
+
+    def test_reserve_replaces_a_failed_stop_without_rewriting_others(self):
+        self.loop()
+        self.writer.side_effect = lambda rows, theme: [r for r in rows if r["distance"] != 200]
+        stops = g._fill([candidate(100), candidate(200)], 2, None, "Hidden History",
+                        reserves=[candidate(300)])
+        self.assertCountEqual([p["distance"] for p in stops], [100, 300])
+        self.assertEqual([p["distance"] for p in self.writer.call_args.args[0]], [300])
+
+    def test_feasible_loop_keeps_prepared_stops_but_never_exceeds_budget(self):
+        self.loop(700)
+        old = candidate(300)
+        too_far = candidate(500)
+        pool = [candidate(50), candidate(100), old, too_far]
+        stops = g._fill(pool, 2, None, "Hidden History", [old, too_far])
+        self.assertIn(old, stops)
+        self.assertNotIn(too_far, stops)
+        self.assertEqual(len(stops), 2)
+        self.assertEqual(len(self.writer.call_args.args[0]), 1)
+
+    def test_new_matrix_outage_preserves_the_verified_partial_loop(self):
+        matrix = self.loop()
+        matrix.side_effect = [walking_fixture([(0, 0), s.point(candidate(100)), s.point(candidate(200))]),
+                              ValueError("Walking distances unavailable.")]
+        self.writer.side_effect = lambda rows, theme: rows[:1]
+        stops = g._fill([candidate(100), candidate(200)], 2, None, "Hidden History",
+                        reserves=[candidate(300)])
+        self.assertEqual([p["distance"] for p in stops], [100])
+
+    def test_final_order_uses_the_verified_distances_for_this_hunt(self):
+        from types import SimpleNamespace
+        from app.routes import game_routes
+
+        hunt = SimpleNamespace(start_latitude=0, start_longitude=0, distance=1,
+                               num_sites=2, game_type="Hidden History")
+        pool = [candidate(100), candidate(200), candidate(1000)]
+        def generate(*args, **kwargs):
+            return g._fill(pool, 2, None, hunt.game_type)
+        with patch.object(game_routes, "generate_places", generate), \
+             patch.object(s, "walking_matrix", side_effect=walking_fixture) as matrix:
+            stops = game_routes.generate_locations(hunt, round_trip=True)
+        self.assertCountEqual([p["distance"] for p in stops], [100, 200])
+        matrix.assert_called_once()
+
+    def test_live_alias_does_not_replace_an_already_prepared_catalog_stop(self):
+        local = candidate(100, "Original", aliases=["Alias"], summary=self.story, tags={"historic": "yes"})
+        live = [candidate(103, "Alias", summary=self.story, tags={"historic": "yes"}),
+                candidate(300, "Second", summary=self.story, tags={"historic": "yes"})]
+        def search(tasks, *args, **kwargs):
+            return {k: live for k in tasks if k[0] == "map"}
+        with patch.object(g.catalog, "nearby", return_value=[local]), patch.object(g, "settled", search):
+            stops = g._generate_places(0, 0, 1, 2, "Hidden History")
+        self.assertEqual([p["name"] for p in stops], ["Original", "Second"])
+        self.assertEqual([[p["name"] for p in call.args[0]] for call in self.writer.call_args_list],
+                         [["Original"], ["Second"]])
+
+    def test_catalog_joins_theme_and_article_before_writing(self):
+        local = [candidate(100, "Original", aliases=["Former"], tags={"historic": "yes"}),
+                 candidate(103, "Former", summary=self.story),
+                 candidate(250, "Neighbor", summary=self.story)]
+        with patch.object(g.catalog, "nearby", return_value=local), patch.object(
+                g, "settled", side_effect=AssertionError("unnecessary live discovery")):
+            stops = g._generate_places(0, 0, 1, 1, "Hidden History")
+        self.assertEqual([s.stop_key(p) for p in stops], [s.stop_key(local[0])])
+        self.assertEqual(stops[0]["_clue_article"], self.story)
+
+    def test_map_stop_recovers_its_merged_wikidata_link_only_when_unambiguous(self):
+        def link(title):
+            return dict(kind="structured_entity", source="wikidata", wikipedia_title=title)
+
+        local = [candidate(100, source="map", tags={"historic": "yes"}),
+                 candidate(100, source="wikidata", evidence_sources=[link("Harbor Hall")]),
+                 candidate(300, source="map", tags={"historic": "yes"},
+                           evidence_sources=[link("First Hall"), link("Second Hall")])]
+        def enrich(records, **kwargs):
+            for p in records:
+                if p.get("wikipedia_page_id") == 123:
+                    p["summary"] = self.story
+        response = {"query": {"pages": {"123": {"title": "Harbor Hall", "pageid": 123}}}}
+        with patch.object(g.catalog, "nearby", return_value=local), patch.object(g, "settled", return_value={}), \
+             patch("app.services.discovery_fallback.get", return_value=response) as get, \
+             patch("app.services.discovery_fallback.enrich_article_records", enrich):
+            stops = g._generate_places(0, 0, 1, 2, "Hidden History")
+        self.assertEqual(get.call_args.args[1]["titles"], "Harbor Hall")
+        self.assertEqual([s.stop_key(p) for p in stops], [s.stop_key(local[0])])
+        self.assertEqual(stops[0]["source"], "map")
+
+    def test_slow_last_query_keeps_completed_wikipedia_results(self):
+        hit = candidate(100, "Harbor Hall", source="wikipedia", public_id="wikipedia/1",
+                        summary=self.story, tags={"historic": "yes"})
+
+        def search_queries(provider, queries, area, **kwargs):
+            provider(queries[0], area)
+            # Simulate a second request still in flight at the deadline.
+            return []
+
+        def timed_out(tasks, *args, **kwargs):
+            for key, job in tasks.items():
+                if key[0] == "independent-wiki_search":
+                    job()
+            return {}
+
+        with patch.object(g.catalog, "nearby", return_value=[]), patch.object(g, "settled", timed_out), \
+             patch("app.services.discovery_fallback.wiki_search", return_value=[hit]), \
+             patch("app.services.discovery_fallback.search_queries", search_queries):
+            stops = g._generate_places(0, 0, 1, 1, "Hidden History")
+        self.assertEqual([p["name"] for p in stops], ["Harbor Hall"])
