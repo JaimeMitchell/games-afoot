@@ -11,7 +11,7 @@ from itertools import combinations, islice
 
 import requests
 
-from . import catalog, heritage, parks, selection, source_cache, themes
+from . import article_clues, catalog, heritage, parks, selection, source_cache, themes
 from .providers import AGENT, check_response, lookup, reserve, settled
 
 
@@ -35,6 +35,7 @@ ENRICH_SECONDS = 3.5
 _deadline = ContextVar("hunt_deadline", default=float("inf"))
 _used = ContextVar("hunt_used", default=None)
 _clue_calls = ContextVar("hunt_clue_calls", default=None)
+_article_mode = ContextVar("hunt_article_mode", default=False)
 
 
 def _budget(seconds):
@@ -68,9 +69,9 @@ def _map_filters(theme):
         for field in ("lgbt", "lgbtq", "women", "men"):
             if field in themes.terms(theme):
                 schema[field] = ()
-        terms = sorted(_theme_relevance_words(theme))
+        terms = themes.map_discovery_patterns(theme)
         if terms:
-            # Only normalized alphanumeric tokens can enter the provider regexp.
+            # Only normalized tokens and a controlled phrase separator enter the regexp.
             pattern = "|".join(terms)
             for field in ("name", "description", "inscription", "community_centre:for", "social_facility:for", "subject"):
                 yield f'["{field}"~"{pattern}",i]'
@@ -321,7 +322,12 @@ def _overpass_places(
             continue
         name = (tags.get("name") or tags.get("official_name") or "").strip()
         if _is_defunct_element(tags):
-            continue
+            # Keep named former properties only as research leads when their
+            # public map record supplies a possible documentary source.
+            if not (themes.broad_community(game_type) and any(
+                tags.get(k) for k in ("wikipedia", "wikidata", "description", "inscription")
+            )):
+                continue
         try:
             position = _element_position(element)
         except (TypeError, ValueError):
@@ -453,7 +459,12 @@ def find_themed_wikipedia_places(
     """Search Wikipedia for theme-matching articles, with a slight radius expansion."""
     terms = _theme_search_terms(theme)
     if (quick or deep) and themes.groups(theme):
-        terms = " ".join("(" + " OR ".join(sorted(group)) + ")" for group in themes.groups(theme))
+        phrases = themes.discovery_phrases(theme)
+        if phrases:
+            words = sorted(themes.terms(theme))
+            terms = "(" + " OR ".join(dict.fromkeys(words + ['"' + p + '"' for p in phrases])) + ")"
+        else:
+            terms = " ".join("(" + " OR ".join(sorted(group)) + ")" for group in themes.groups(theme))
         if exact:
             terms = " ".join(word for word in themes.tokens(theme) if word not in themes.FILLER)
     search_radius = radius_meters * 1.5
@@ -1200,7 +1211,9 @@ def _groq_write_clues(places, theme, model):
         "Lead with the connection to the theme. For public art, representation itself is relevant. "
         "Describe who is depicted and give an observable detail. Connect it to the documented date, maker, "
         "commission or purpose. Never invent a sitter, symbolism or an artist's intentions. "
-        "Open with a specific local social, cultural, historic or architectural connection. "
+        "Open with a specific local social, cultural, historic or architectural connection, including documented recent events and ongoing culture. "
+        "Preserve documented sexuality, sex worker history, reproductive rights, kink, leather/BDSM culture, intersectional feminism and racial history without sanitizing. "
+        "Apply equal evidence standards, regardless of the age of a site or community. "
         "Next draw attention to a different documented activity, event or physical detail. "
         "End with a precise documented fact about an event, date, person or use. Never suggest a physical feature unless explicitly "
         "documented. Never assume there is a sign, lighting, plaque, flag or other exterior feature. "
@@ -1317,7 +1330,7 @@ _VISUAL_DETAIL = re.compile(
 
 _CONTEXT_DEPENDENT = re.compile(
     r"^(?:in addition|moreover|furthermore|as mentioned|as noted|this list|these include|there are|there were|"
-    r"note|entry by|that same year|in particular|see .+ for more information|names above|many .+ are named|in honor of|after)\b|"
+    r"note|entry by|that same year|in particular|see .+ for more information|names above|many .+ are named|in honor of)\b|"
     r"\b(?:compiled a list of|is categorized under|(?:probable|possible) \w+ history)\b",
     re.I,
 )
@@ -1350,7 +1363,7 @@ def _publication_copy_safe(text):
     """Shared presentation guard for fresh, cached and persisted hints."""
     from . import fact_pipeline
     return isinstance(text, str) and not (
-        fact_pipeline._FIRST_PERSON_RE.search(text)
+        fact_pipeline._FIRST_PERSON_RE.search(re.sub(r"\b(?:[Mm]y|US)\b", "", text))
         or fact_pipeline._PROMO_RE.search(text)
     )
 
@@ -1359,6 +1372,7 @@ def _usable_hint(text):
     if re.search(r"\b(?:site designed by|site built by|website designed by|website built by|stay informed|get updates about)\b", str(text or ""), re.I):
         return False
     return (isinstance(text, str) and bool(text.strip())
+            and not text.casefold().startswith("the site is described as ")
             and not re.search(r"\b(?:amenity|shop|leisure|tourism|historic|building)\s*=", text, re.I)
             and not _WEB_BOILERPLATE.search(text)
             and _publication_copy_safe(text)
@@ -1459,7 +1473,7 @@ def _validated_clues(place, hints, used):
         key = " ".join(re.findall(r"[^\W_]+", text.casefold()))
         if any(SequenceMatcher(None, key, old).ratio() > 0.82 for old in keys):
             return []
-        if len(key.split()) < 6 or len(text) > 320 or key in used or key in keys:
+        if not 6 <= len(text.split()) <= article_clues.MAX_CLUE_WORDS or key in used or key in keys:
             return []
         keys.add(key)
         text = text.strip()
@@ -1741,14 +1755,12 @@ def _short_record_clues(place, theme, used):
         *themes.retained_text(place)
     )
     for source in dict.fromkeys(source for source in sources if source):
-        if not source:
+        if source in (place.get("description"), place.get("wikidata_description"), tags.get("description")) and not source.rstrip().endswith((".", "!", "?")):
             continue
         for line in _sentence_fragments(source):
             if not _usable_hint(line) or _FILLER.search(line) or line.endswith(("...", "…", ",", ":")):
                 continue
             line = _sanitize_clue_text(line, place)
-            if 2 <= len(line.split()) < 6:
-                line = f'The site is described as “{line}”'
             if 6 <= len(line.split()) <= 40:
                 facts.append(line if line.endswith((".", "!", "?")) else line + ".")
     for key, label in (("architect", "architect"), ("architectural_style", "architectural style"),
@@ -1774,6 +1786,10 @@ def _short_record_clues(place, theme, used):
         ),
         reverse=True
     )
+    # In offline mode, a documented building type can close two story clues.
+    kind = place.get("wikidata_description") or ""
+    if tags.get("building") and kind.endswith(" building") and len(facts) == 2:
+        facts.append(f"Which {kind} ties both clues together?")
     for triple in combinations(facts[:16], 3):
         clues = _themed_clues(place, list(triple), used, theme)
         if clues:
@@ -1926,7 +1942,58 @@ def _clue_cache_key(place, theme):
     return "clues-v18:" + hashlib.sha256(payload.encode()).hexdigest()
 
 
+def _article_call_limit():
+    from . import hosted_ai
+    # The local model receives one stop per request, hosted models up to three.
+    return 9 if hosted_ai.local_model() else 3
+
+
+def _article_calls_spent():
+    return _article_mode.get() and (_clue_calls.get() or 0) >= _article_call_limit()
+
+
+def _write_articles(places, theme):
+    from . import hosted_ai
+
+    used = _used.get()
+    if used is None:
+        used = set()
+    calls = _clue_calls.get()
+    local = hosted_ai.local_model()
+    seconds = _budget(20 if local else 10)
+    if seconds < .5 or _article_calls_spent():
+        raise InsufficientCoverage("Clue writing timed out. Please try again.")
+
+    # Each small batch can finish independently. Only the request thread
+    # commits accepted clues, in stop order, before the shared deadline.
+    size = 1 if local else article_clues.BATCH_SIZE
+    jobs = {}
+    for offset in range(0, len(places), size):
+        if calls is not None and calls + len(jobs) >= _article_call_limit():
+            break
+        batch = places[offset:offset+size]
+        jobs[("article-clues", object(), offset)] = lambda batch=batch: article_clues.compose(
+            batch, theme, hosted_ai.complete, themes.retained_text, set(used), seconds
+        )
+    if calls is not None:
+        _clue_calls.set(calls + len(jobs))
+    results = settled(jobs, seconds, ttl=0)
+    written = []
+    for job in jobs:
+        answers = results.get(job) or {}
+        for i, clues in sorted(answers.items()):
+            keys = {article_clues.norm(clue) for clue in clues}
+            if keys.isdisjoint(used):
+                written.append(_finish_place(places[job[2] + i], clues))
+                used.update(keys)
+    LOGGER.warning("Article clues: requested=%d accepted=%d batches=%d unfinished=%d",
+                   len(places), len(written), len(jobs), len(jobs) - len(results))
+    return written
+
+
 def _write_round(places, theme):
+    if _article_mode.get():
+        return _write_articles(places, theme)
     used = _used.get()
     if used is None:
         used = set()
@@ -1934,7 +2001,7 @@ def _write_round(places, theme):
     import hashlib
     cache_keys = {
         _clue_identity(p): hashlib.sha256(
-            ("documentary-v20:" + str(_clue_cache_key(p, theme))).encode()
+            ("documentary-v22:" + str(_clue_cache_key(p, theme))).encode()
         ).hexdigest()
         for p in places
     }
@@ -2059,7 +2126,7 @@ def _relevant(place, theme):
             return False
 
     tags = place.get("tags") or {}
-    if _is_defunct_element(tags):
+    if _is_defunct_element(tags) and not themes.documentary_community_match(place, theme):
         return False
     label = " ".join([place["name"], place.get("description") or "", place.get("kind") or "",
                       tags.get("amenity", ""), tags.get("healthcare", ""), tags.get("building", "")])
@@ -2076,6 +2143,13 @@ def _relevant(place, theme):
     if place.get("register"):
         text += " " + " ".join(place["topics"]).casefold()
     # Imported taxonomy is a discovery lead, not historical evidence.
+    # A community's contemporary cultural record is also historical evidence.
+    # Require documentary text, not only a category or a business's opening date.
+    if theme == "hidden history" and any(
+        themes.documentary_community_match(place, subject)
+        for subject in ("black history", "women's history", "lgbt history")
+    ):
+        return True
     if place.get("source") == "overture":
         primary = (place.get("taxonomy") or {}).get("primary") or place.get("basic_category") or ""
         if theme == "green spaces":
@@ -2170,6 +2244,21 @@ def _enrich(pool):
         targets[key].update(data)
 
 
+def _article_candidates(pool, theme):
+    # Don't spend a walking slot or an inference request on a bare map label.
+    candidates = []
+    for p in pool:
+        account = article_clues.article(p, themes.retained_text(p), theme)
+        if not account:
+            continue
+        # A city, a proposed city, or a photograph is not a walkable stop.
+        if re.search(r"\b(?:largest city in|proposed city|prize.winning photograph|internet phenomenon)\b",
+                     p.get("description") or "", re.I):
+            continue
+        candidates.append(dict(p, _clue_article=account))
+    return candidates
+
+
 def _fill(pool, count, route, theme, prepared=()):
     if selection.round_trip_budget.get() is not None:
         ready = {selection.stop_key(p): p for p in prepared}
@@ -2177,7 +2266,7 @@ def _fill(pool, count, route, theme, prepared=()):
         # Select a feasible walking loop BEFORE spending inference on clues.
         # Reuse the walking matrix and successful clues when replacing a stop.
         for attempt in range(6):
-            if not available or _budget(1) <= 0:
+            if not available or _budget(1) <= 0 or _article_calls_spent():
                 break
             # Preserve the shortest feasible full loop among already written stops.
             valid = [p for p in available if selection.stop_key(p) in ready]
@@ -2216,7 +2305,7 @@ def _fill(pool, count, route, theme, prepared=()):
         return [ready[selection.stop_key(p)] for p in chosen]
     available = list(pool)
     ready = {selection.stop_key(p): p for p in prepared}
-    while available and _budget(1) > 0:
+    while available and _budget(1) > 0 and not _article_calls_spent():
         chosen = selection.choose(available, count, route, _distance_meters, ready)
         batch = [p for p in chosen if selection.stop_key(p) not in ready]
         if not batch:
@@ -2285,6 +2374,20 @@ def _live_candidate(place, origin, radius, route, limit):
 
 def _catalog_stops(local, count, route, theme):
     """Select again if a record lacks three distinct, grounded hints."""
+    if _article_mode.get():
+        # Choose feasible stops before spending inference; defer partial catalog
+        # coverage to live discovery, which can supply additional sources.
+        local = _article_candidates(local, theme)
+        if selection.round_trip_budget.get() is not None:
+            local.sort(key=lambda p: p["distance"])
+        if len(local) < count:
+            return []
+        # Retry only missing stops from documented alternatives while the
+        # catalog still has enough candidates. Avoid another discovery cycle.
+        try:
+            return _fill(local[:60], count, route, theme)
+        except InsufficientCoverage:
+            return []
     if selection.round_trip_budget.get() is not None:
         used, ready, valid = set(), {}, []
         for place in sorted(local, key=lambda p: p["distance"]):
@@ -2382,6 +2485,10 @@ def _generate_places(latitude, longitude, distance_miles, count, game_type, rout
             return ready
         if offline:
             raise InsufficientCoverage("No verified stops nearby. Try a larger radius or another theme.")
+        if _article_calls_spent():
+            if ready:
+                return ready
+            raise InsufficientCoverage("Clue writing was unavailable. Please try again.")
 
     wanted = 48
     tasks = {
@@ -2483,7 +2590,7 @@ def _generate_places(latitude, longitude, distance_miles, count, game_type, rout
         )
 
     area = discovery_fallback.locality(catalog_records)
-    queries = discovery_fallback.subject_queries(theme)
+    queries = discovery_fallback.wiki_subject_queries(theme)
 
     centers = (
         _sample_route_coordinates(route, max_points=3)
@@ -2501,7 +2608,7 @@ def _generate_places(latitude, longitude, distance_miles, count, game_type, rout
         tasks[("independent-wiki_search", region, index)] = (
             lambda provider=search_local, d=source_deadline:
                 discovery_fallback.search_queries(
-                    provider, queries, area, deadline=d, spacing=0.15))
+                    provider, queries, area, deadline=d, spacing=1.05))
     if custom or key == "local favorites":
         nearby_records = sorted(local + catalog_leads, key=lambda p: p["distance"])
         tasks[("ai-leads", region)] = lambda: discovery_fallback.regional_ai_leads(
@@ -2652,7 +2759,11 @@ def _generate_places(latitude, longitude, distance_miles, count, game_type, rout
     # Keep verified registry entries with usable source text. Administrative
     # boilerplate alone cannot support three clues and should not incur API calls.
     candidates = [p for p in candidates if p.get("source") not in ("nrhp", "lpc")
-                  or p.get("overview") or _source_clues(p, game_type, set())]
+                  or p.get("overview") or (_article_mode.get() and (
+                      p.get("documentary_evidence") or p.get("summary") or themes.retained_text(p)))
+                  or _source_clues(p, game_type, set())]
+    if _article_mode.get():
+        candidates = _article_candidates(candidates, game_type)
     if not candidates:
         LOGGER.warning("No eligible stops. Source counts %s, missing %s",
                        [(k[0], len(v or [])) for k, v in results.items()],
@@ -2679,7 +2790,19 @@ def _generate_places(latitude, longitude, distance_miles, count, game_type, rout
 
 
 def generate_places(latitude, longitude, distance_miles, count, game_type, route_coordinates=None, expanded=False, previous_names=()):
-    deadline = _deadline.set(time.monotonic() + GENERATION_SECONDS)
+    from . import hosted_ai
+    article_mode = (
+        os.getenv("CATALOG_ONLY") != "1"
+        and os.getenv("GAMES_AFOOT_ARTICLE_CLUES", "1") != "0"
+        and bool(hosted_ai.providers())
+    )
+    mode = _article_mode.set(article_mode)
+    # Keep a bounded composition allowance, including when a caller/test
+    # deliberately supplies a shorter generation deadline.
+    composition_allowance = min(8, GENERATION_SECONDS * 0.6) if article_mode else 0
+    if article_mode and hosted_ai.local_model():
+        composition_allowance = min(20, GENERATION_SECONDS * 1.4)
+    deadline = _deadline.set(time.monotonic() + GENERATION_SECONDS + composition_allowance)
     used = _used.set(set())
     calls = _clue_calls.set(0)
     try:
@@ -2697,6 +2820,7 @@ def generate_places(latitude, longitude, distance_miles, count, game_type, route
         _deadline.reset(deadline)
         _used.reset(used)
         _clue_calls.reset(calls)
+        _article_mode.reset(mode)
 
 
 def _valid_coords(row):
@@ -2891,6 +3015,10 @@ def _grounded_facts(place):
 
 
 def _source_clues(place, theme, used):
+    if _article_mode.get():
+        # Configured live AI failure must not silently publish raw article
+        # excerpts or subject substitutions as playable riddles.
+        return []
     token = _evidence_context.set({})
     try:
         return _source_clues_uncached(place, theme, used)

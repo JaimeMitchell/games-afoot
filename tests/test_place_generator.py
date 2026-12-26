@@ -18,6 +18,24 @@ class PlaceGeneratorTests(unittest.TestCase):
         from app.services import providers
         providers._cache.clear()
         providers._resume.clear()
+        # Isolate legacy tests from additional live providers.
+        for target in (
+            "catalog.nearby",
+            "discovery_fallback.geographic_wikipedia",
+            "discovery_fallback.search_queries",
+            "discovery_fallback.regional_ai_leads",
+            "wikidata_evidence.geographic_discovery",
+            "overture_discovery.discover",
+        ):
+            self.enterContext(
+                patch("app.services." + target, return_value=[])
+            )
+        self.enterContext(patch(
+            "app.services.discovery_fallback.recover_named_articles"
+        ))
+        self.enterContext(patch(
+            "app.services.discovery_fallback.enrich_article_records"
+        ))
         self.enterContext(patch("app.services.parks.fetch_sites", return_value=[]))
         feed = patch("app.services.heritage.fetch_sites", return_value=[])
         rounds = patch("app.services.place_generator._write_round", side_effect=lambda places, theme: places)
@@ -866,6 +884,13 @@ if __name__ == "__main__":
 
 
 class ShortRecordTests(unittest.TestCase):
+    def setUp(self):
+        self.enterContext(patch("app.services.selection.walking_matrix", side_effect=walking_fixture))
+        for provider in ("discovery_fallback.geographic_wikipedia", "discovery_fallback.search_queries",
+                         "wikidata_evidence.geographic_discovery", "overture_discovery.discover",
+                         "discovery_fallback.recover_named_articles"):
+            self.enterContext(patch("app.services." + provider, return_value=[]))
+
     @patch.dict("os.environ", {"GROQ_API_KEY": "", "CATALOG_ONLY": "0"})
     @patch("app.services.place_generator.catalog.nearby", return_value=[])
     @patch("app.services.place_generator.find_wikipedia_places", return_value=[])

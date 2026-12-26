@@ -96,11 +96,19 @@ def settled(tasks, seconds, ttl=180, pool=POOL):
     return results
 
 
+class ProviderCoolingDown(requests.RequestException):
+    """A local reservation is still active; callers may wait, never bypass it."""
+    def __init__(self, seconds):
+        super().__init__("Provider cooling down")
+        self.seconds = max(0, seconds)
+
+
 def reserve(url, interval=0):
     with _lock:
-        if _resume.get(url, 0) > monotonic():
-            raise requests.RequestException("Provider cooling down")
-        _resume[url] = monotonic() + interval
+        now = monotonic()
+        if _resume.get(url, 0) > now:
+            raise ProviderCoolingDown(_resume[url] - now)
+        _resume[url] = now + interval
 
 
 def cooldown(url, response):

@@ -55,6 +55,8 @@ class SubjectTests(unittest.TestCase):
 
     @patch.object(g.requests, "get")
     def test_geocoded_events_survive_search_and_history_filters(self, get):
+        from app.services import providers
+        self.enterContext(patch.object(providers, "_resume", {}))
         for description, theme in [
             ("1969 riots in the city", "Riots"),
             ("Protests in the city", "Protests"),

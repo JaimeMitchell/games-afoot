@@ -110,6 +110,9 @@ class LiveSearchTests(unittest.TestCase):
 
 class DynamicRoundTests(unittest.TestCase):
     def setUp(self):
+        self.enterContext(patch(
+            "app.services.hosted_ai.configured", return_value=False
+        ))
         self.place = dict(name="Example Playhouse", latitude=10.003, longitude=20,
                           tags={"historic": "building", "start_date": "1932",
                                 "description": "Cooperative theatre founded by textile workers."})

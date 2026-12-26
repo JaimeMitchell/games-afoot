@@ -7,8 +7,8 @@ import unicodedata
 FORMS = {
     "women": "women woman female females feminism feminist feminists suffragist suffragists suffragette suffragettes suffrage womanist womanism",
     "men": "men man male males",
-    "lgbt": "lgbt lgbtq lgbtqi lgbtqia queer gay gays lesbian lesbians bisexual bisexuals transgender intersex homophile transsexual transvestite dyke dykes bisexuality homosexuality lesbianism asexual pansexual nonbinary",
-    "lesbian": "lesbian lesbians dyke",
+    "lgbt": "lgbt lgbtq lgbtqi lgbtqia queer gay gays lesbian lesbians bisexual bisexuals transgender intersex homophile transsexual transvestite dyke dykes bisexuality homosexuality lesbianism asexual pansexual nonbinary genderqueer genderfluid",
+    "lesbian": "lesbian lesbians dyke dykes lesbianism",
     "gay": "gay gays",
     "transgender": "transgender",
     "protest": "protest protests protesting protested protesters protestors demonstration demonstrations",
@@ -71,6 +71,194 @@ def discovery_terms(theme):
     return words
 
 
+# Documentary connections are intentionally distinct from search vocabulary.
+# These are positive, contextual signals; age and current operating status are
+# not thematic evidence requirements. Mere category proximity is never enough.
+_SHARED_CULTURE = (
+    r"\b(?:sex[- ]work(?:ers?|er[- ]led)?|sex[- ]workers?[’']? rights|"
+    r"prostitutes?[’']? rights|sex[- ]worker advocacy|sexual liberation|"
+    r"reproductive (?:rights|justice|freedom)|intersectional feminism|"
+    r"women[’']?s rights)\b"
+)
+_COMMUNITY_PATTERNS = {
+    "women": re.compile(
+        _SHARED_CULTURE + r"|\b(?:lesbians?|lesbianism|dykes? (?:march|history|culture|community|activism)|"
+        r"wom[ae]n(?:[’']s)?[- ](?:suffrage|rights|liberation|history|voters|movement|equality)|"
+        r"suffragists?|suffragettes?|equal rights amendment|"
+        r"(?:founded|organized|established|led) by women|abortion rights|abortion access|"
+        r"domestic violence advocacy|gender equality|women[’']s liberation)\b", re.I
+    ),
+    "lgbt": re.compile(
+        _SHARED_CULTURE + r"|\b(?:gay liberation|same[- ]sex|non[- ]binary|"
+        r"trans (?:community|culture|history|rights|people|women|men|activists?|organizers?|pride)|"
+        r"(?:leather|bdsm|s/m|kink) (?:community|culture|club|bar|movement|scene|history|activism)|"
+        r"drag (?:community|culture|performers?|balls?|shows?|history)|"
+        r"homophile movement|aids activism|aids memorial)\b", re.I
+    ),
+    "black": re.compile(
+        r"\b(?:african[ -]americans?|afro[ -](?:american|caribbean|latino|latina)|"
+        r"african diaspora|afrofuturism|juneteenth|harlem renaissance|blacks|"
+        r"underground railroad|enslaved africans?|african slavery|"
+        r"historically black (?:colleges?|universit(?:y|ies)|institutions?)|"
+        r"(?:american |u\.s\. )?civil rights movement|southern christian leadership conference|"
+        r"racial segregation|racial equality|jim crow|racial integration|"
+        r"black[- ](?:owned|led|operated|bank|business(?:es)?|citizens|history|people|women|men|"
+        r"lesbians?|gays?|queer|trans|transgender|bisexuals?|abolitionists?|suffragists?|"
+        r"suffragettes?|entrepreneurs?|organizers?|community|communities|residents|families|"
+        r"artists?|arts|culture|leaders?|activists?|americans?|civil rights|freedom|feminists?|"
+        r"panthers?|lives matter|heritage|church|soldiers?|musicians?|writers?|"
+        r"creatives?|professionals?|students?|organisations?|organizations?|dance|film|hip[- ]hop|jazz))\b", re.I
+    ),
+}
+
+# Eight bounded query families per community. Multi-term OR queries keep
+# contemporary and intersectional topics in the first search, not at the tail
+# of a long sequence that might exceed the generation deadline.
+COMMUNITY_QUERY_GROUPS = {
+    "women": (
+        ("women's history", "women's culture", "women's rights", "feminist", "intersectional feminism", "women's liberation", "reproductive rights", "lesbian", "sex worker"),
+        ("women's suffrage", "suffragist", "equal rights amendment", "first-wave feminism", "second-wave feminism", "third-wave feminism", "fourth-wave feminism"),
+        ("reproductive justice", "abortion rights", "reproductive freedom", "women's health"),
+        ("lesbian history", "dyke march", "lesbian community", "Black feminist"),
+        ("sex worker rights", "sex workers", "sexual liberation", "sex work history"),
+        ("YWCA", "women's club", "women's center", "women's shelter"),
+        ("women-owned", "woman-owned", "women artists", "female physician", "women's labor"),
+        ("intersectional feminism", "women's activism", "women's community", "womanist"),
+    ),
+    "lgbt": (
+        ("LGBT history", "LGBTQ", "queer", "lesbian", "gay", "bisexual", "transgender", "intersex", "Pride", "sexual liberation", "sex worker"),
+        ("gay bar", "queer nightlife", "drag", "ballroom culture", "gay club"),
+        ("lesbian", "dyke march", "lesbian bar", "lesbian activism"),
+        ("transgender", "trans rights", "intersex", "nonbinary", "bisexual", "genderqueer"),
+        ("bathhouse", "leather culture", "BDSM", "kink", "sexual liberation"),
+        ("sex worker rights", "sex workers", "intersectional feminism", "women's rights", "reproductive justice"),
+        ("Pride", "queer community", "LGBT community center", "gay liberation"),
+        ("AIDS memorial", "AIDS activism", "homophile", "queer arts", "queer cultural center"),
+    ),
+    "black": (
+        ("African American", "Black history", "Black culture", "Black community", "Black-owned", "Black Lives Matter", "Black arts", "Black women", "Juneteenth"),
+        ("Black history", "Underground Railroad", "abolitionist", "African diaspora"),
+        ("civil rights", "NAACP", "Black freedom", "racial justice", "Black Lives Matter"),
+        ("Black women", "Black feminism", "Black lesbian", "Black queer", "Black trans"),
+        ("AME church", "Black church", "Black community center", "Black organization"),
+        ("Black-owned", "Black-owned business", "Black entrepreneurs", "Black-led"),
+        ("Black artists", "Black music", "Black theater", "Afrofuturism", "Black arts", "Black jazz", "Black hip-hop", "Black film"),
+        ("Juneteenth", "historically Black college", "Black activism", "African American culture"),
+    ),
+}
+
+def community_subjects(theme):
+    """Return broad communities relevant to discovery, not eligibility."""
+    words = set(tokens(theme))
+    result = []
+    if words & set(FORMS["lgbt"].split()):
+        result.append("lgbt")
+    if words & {"black", "african", "afro"}:
+        result.append("black")
+    if words & set(FORMS["women"].split()):
+        result.append("women")
+    return result
+
+
+def broad_community(theme):
+    """A broad community/culture theme, not a narrower custom search."""
+    words = set(tokens(theme)) - FILLER - {
+        "culture", "cultural", "contemporary", "modern", "current", "heritage"
+    }
+    if words in ({"black"}, {"african", "american"}):
+        return "black"
+    if words and words <= set(FORMS["women"].split()):
+        return "women"
+    if words and words <= {"lgbt", "lgbtq", "lgbtqi", "lgbtqia", "queer"}:
+        return "lgbt"
+    return None
+
+
+def _community_for_group(group):
+    if group == frozenset(FORMS["women"].split()):
+        return "women"
+    if group == frozenset(FORMS["lgbt"].split()):
+        return "lgbt"
+    if group == frozenset(("black", "blacks")):
+        return "black"
+    return None
+
+
+def _contextual_text(value):
+    value = unicodedata.normalize("NFKC", value)
+    value = re.sub(r"\b(?:van|von)[\s-]+dykes?\b", "", value, flags=re.I)
+    return re.sub(r"\bfemale impersonators?\b", "", value, flags=re.I)
+
+
+def _documented_parts(place):
+    values = [place.get(k) for k in (
+        "kind", "description", "summary", "overview", "wikidata_description",
+        "documentary_evidence",
+    )]
+    values.extend(retained_text(place))
+    values.extend(place.get("categories") or [])
+    values.extend(place.get("topics") or [])
+    tags = place.get("tags") or {}
+    for k in ("historic", "heritage", "tourism", "leisure", "natural", "amenity",
+              "artwork_type", "memorial", "building", "description", "inscription",
+              "community_centre:for", "social_facility:for", "subject", "cuisine", "music"):
+        if tags.get(k) and tags[k] != "no":
+            values.append(tags[k])
+    return _contextual_text(" ".join(v for v in values if isinstance(v, str)))
+
+
+def _community_strength(key, title, detail, tags):
+    group = (frozenset(FORMS[key].split()) if key != "black"
+             else frozenset())
+    pattern = _COMMUNITY_PATTERNS[key]
+    dedicated = any(tags.get(term) in ("primary", "only", "yes") for term in group
+                    if term not in ("female", "male"))
+    if dedicated or pattern.search(detail) or group.intersection(tokens(detail)):
+        return 1.0
+    if pattern.search(title) or group.intersection(tokens(title)):
+        return .75
+    return 0.0
+
+
+def documentary_community_match(place, theme):
+    """For former mapped sites: require a documentary thematic connection, not a name alone."""
+    community = broad_community(theme)
+    if community is None:
+        return False
+    tags = place.get("tags") or {}
+    detail = _contextual_text(" ".join(
+        v for v in [place.get("summary"), place.get("overview"),
+                    place.get("documentary_evidence"), tags.get("description"),
+                    tags.get("inscription"), *retained_text(place)]
+        if isinstance(v, str)))
+    return bool(_community_strength(community, "", detail, {}))
+
+
+def discovery_phrases(theme):
+    """Bounded broad search terms; related terms only produce leads."""
+    community = broad_community(theme)
+    return COMMUNITY_QUERY_GROUPS[community][0] if community else ()
+
+
+def map_discovery_patterns(theme):
+    """POSIX-compatible patterns from normalized terms and specific phrases."""
+    patterns = set(terms(theme))
+    community = broad_community(theme)
+    if community:
+        for family in COMMUNITY_QUERY_GROUPS[community]:
+            for phrase in family:
+                words = tokens(phrase)
+                if len(words) > 1:
+                    patterns.add("[-_ ’']+".join(words))
+                elif words and words[0] in {
+                    "juneteenth", "afrofuturism", "suffrage", "suffragist",
+                    "feminist", "lesbian", "transgender", "intersex", "bisexual",
+                    "queer", "dyke", "bdsm", "womanist", "homophile",
+                }:
+                    patterns.add(words[0])
+    return sorted(patterns)
+
+
 def retained_text(place):
     """Return unique historical text retained from public sources."""
     from .historical_records import property_passages
@@ -88,117 +276,43 @@ def retained_text(place):
     return texts
 
 
-def _existing_evidence(place, theme):
-    """Count exact subject matches without treating addresses or access as history."""
-    tags = place.get("tags") or {}
-    title = re.sub(r"\b\w+ (street|avenue|road|lane|boulevard)\b", "", place["name"], flags=re.I)
-    details = [place.get(k) or "" for k in ("kind", "description", "summary", "overview", "wikidata_description")]
-    details.extend(retained_text(place))
-    details.append(place.get("documentary_evidence") or "")
-    details.extend(place.get("categories") or [])
-    details.extend(place.get("topics") or [])
-    for k in ("historic", "heritage", "tourism", "leisure", "natural", "amenity", "artwork_type",
-              "memorial", "building", "description", "inscription", "community_centre:for",
-              "social_facility:for", "subject", "cuisine", "music"):
-        if tags.get(k) and tags[k] != "no":
-            details.append(tags[k])
-    subjects = groups(theme)
-    if theme.casefold() == "black history":
-        # Avoid matching a color or surname in a title or description.
-        subject = " ".join([title, *details])
-        return int(bool(re.search(
-            r"\b(?:african[ -]americans?|afro[ -](?:american|caribbean|latino)|blacks|"
-            r"underground railroad|enslaved africans?|african slavery|black (?:history|people|women|men|lesbians?|gays?|queer|transgender|bisexuals?|abolitionists?|suffragists?|suffragettes?|entrepreneurs?|businesses?|organizers?|community|communities|residents|families|"
-            r"artists?|culture|leaders?|activists?|americans?|civil rights|freedom|feminists?|"
-            r"panthers?|lives matter|heritage|church|soldiers?|musicians?|writers?))\b", subject, re.I)))
-    # A historical performance label does not identify a performer as a woman.
-    detail = re.sub(r"\bfemale impersonators?\b", "", " ".join(details), flags=re.I)
-    def contextual_tokens(value):
-        value = re.sub(
-            r"\b(?:van|von)[\s-]+dykes?\b",
-            "", value, flags=re.I
-        )
-        return set(tokens(value))
-
-    descriptive = contextual_tokens(detail)
-    named = contextual_tokens(title)
-    strengths = []
-    for group in subjects:
-        dedicated = any(tags.get(term) in ("primary", "only", "yes") for term in group
-                        if term not in ("female", "male"))
-        if dedicated or group & descriptive:
-            strengths.append(1)
-        elif group & named:
-            strengths.append(.75)
-        else:
-            return 0
-    return sum(strengths) / len(strengths) if strengths else 0
-
-
-def _documented_history_evidence(place, theme):
-    import re
-
-    patterns = {
-        "black": (
-            r"\bblack[-\s]+(?:owned|led|operated|bank|business|citizens|community|entrepreneurs)\b",
-            r"\bafrican[-\s]+americans?\b",
-            r"\b(?:(?:american |u\.s\. )?civil rights movement|southern christian leadership conference|racial segregation|racial equality|jim crow|racial integration)\b",
-        ),
-        "women": (
-            r"\bwom[ae]n(?:[’']s)?[-\s]+(?:suffrage|rights|liberation|history|voters|movement|equality)\b",
-            r"\b(?:suffragists?|suffragettes?|equal rights amendment)\b",
-            r"\b(?:founded|organized|established|led) by women\b",
-        ),
-        "lgbt": (
-            r"\b(?:lgbtqi?a?\+?|queer|lesbian|gay|bisexual|transgender|homosexual)\b",
-            r"\b(?:sexual liberation|gay liberation|same[- ]sex)\b",
-            r"\b(?:leather|bdsm|s/m|kink) (?:community|culture|club|bar|movement|scene)\b",
-        ),
-    }
-
-    requested = theme.casefold()
-    selected = [
-        group for group in patterns
-        if group in requested
-        or (group == "women" and "woman" in requested)
-        or (group == "lgbt" and "queer" in requested)
-    ]
-
-    if len(selected) != 1:
-        return 0.0
-
-    # Preserve the established contextual LGBTQI classifier.
-    # Supplemental matching must not override its evidence rules.
-    if selected[0] == "lgbt":
-        text = " ".join(
-            str(place.get(field) or "")
-            for field in (
-                "name", "summary", "overview",
-                "description", "documentary_evidence"
-            )
-        )
-        return float(bool(re.search(
-            r"\b(?:sexual liberation|"
-            r"(?:bdsm|kink|leather|s/m) (?:community|culture|club|bar|scene|movement))\b",
-            text, re.I
-        )))
-
-    text = " ".join(
-        str(place.get(field) or "")
-        for field in (
-            "name", "summary", "overview",
-            "description", "documentary_evidence"
-        )
-    )
-
-    return float(any(
-        re.search(pattern, text, re.I)
-        for pattern in patterns[selected[0]]
-    ))
-
-
 def evidence(place, theme):
-    return max(
-        _existing_evidence(place, theme),
-        _documented_history_evidence(place, theme)
-    )
+    """Evaluate each requested subject; an intersection must match every group."""
+    tags = place.get("tags") or {}
+    title = _contextual_text(re.sub(
+        r"\b\w+ (street|avenue|road|lane|boulevard)\b", "",
+        str(place.get("name") or ""), flags=re.I))
+    detail = _documented_parts(place)
+    community = broad_community(theme)
+    if community:
+        return _community_strength(community, title, detail, tags)
+
+    strengths = []
+    for group in groups(theme):
+        key = _community_for_group(group)
+        if key:
+            strength = _community_strength(key, title, detail, tags)
+        else:
+            # Explicit "and/or" lists are represented as a union by groups().
+            # Match complete community groups contextually, then other subjects.
+            contextual = []
+            remaining = set(group)
+            for subject, members in (
+                ("women", set(FORMS["women"].split())),
+                ("lgbt", set(FORMS["lgbt"].split())),
+                ("black", {"black", "blacks"}),
+            ):
+                if members <= remaining:
+                    contextual.append(_community_strength(subject, title, detail, tags))
+                    remaining -= members
+            dedicated = any(tags.get(term) in ("primary", "only", "yes")
+                            for term in remaining if term not in ("female", "male"))
+            if dedicated or remaining.intersection(tokens(detail)):
+                contextual.append(1.0)
+            elif remaining.intersection(tokens(title)):
+                contextual.append(.75)
+            strength = max(contextual, default=0.0)
+        if not strength:
+            return 0.0
+        strengths.append(strength)
+    return sum(strengths) / len(strengths) if strengths else 0.0

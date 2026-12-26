@@ -83,6 +83,17 @@ _DOCUMENTARY = re.compile(
     re.I
 )
 
+# Contemporary cultural activity is documentary evidence too. Generic
+# merchandise, transactions and page furniture remain excluded.
+_CURRENT_CULTURE = re.compile(
+    r"\b(?:hosts?|organizes?|organises?|presents?|runs?|provides?|supports?|"
+    r"advocates?|celebrates?|sponsors?|holds?|showcases?|offers?)\b"
+    r"[^.!?]{0,110}\b(?:workshops?|mutual aid|performances?|concerts?|exhibitions?|"
+    r"protests?|rallies|marches|community|advocacy|rights|justice|"
+    r"cultural events?|drag shows?|sex workers?|pride|art shows?|support groups?|"
+    r"educational programs?|public programs?)\b", re.I
+)
+
 def documentary_text(text, name):
     if not text or name.casefold() not in text.casefold():
         return ""
@@ -98,7 +109,7 @@ def documentary_text(text, name):
             continue
         if _TRANSACTIONAL.search(sentence):
             continue
-        if not _DOCUMENTARY.search(sentence):
+        if not (_DOCUMENTARY.search(sentence) or _CURRENT_CULTURE.search(sentence)):
             continue
         if sentence not in retained:
             retained.append(sentence)
@@ -134,7 +145,7 @@ def research(url, name):
         evidence = documentary_text(text, name)
 
         if not evidence and not (
-            _DOCUMENTARY.search(text)
+            (_DOCUMENTARY.search(text) or _CURRENT_CULTURE.search(text))
             and not _TRANSACTIONAL.search(text)
         ):
             return None
@@ -233,7 +244,7 @@ def enrich(pool, settled, cache, end):
         url=website_url(p)
         if isinstance(url,str) and 0<len(url)<400:
             if not url.startswith(('http://','https://')): url='https://'+url
-            key='website-v10:'+url+'|'+p['name']
+            key='website-v11:'+url+'|'+p['name']
             if len(key)<=512: targets.setdefault(key,(url,[]))[1].append(p)
     targets=dict(list(targets.items())[:24])
     if not targets or time.monotonic()>=end: return
@@ -368,13 +379,14 @@ def historical_links(html, url, limit=4):
                 r"\btimeline\b",
                 r"\bmilestones?\b",
                 r"\blegacy\b",
+                r"\b(?:programs?|events?|advocacy|community|exhibitions?|mission|culture)\b",
             )
         )
 
         if score:
             historical = bool(re.search(
                 r"\b(?:history|heritage|archives?|timeline|"
-                r"founding|anniversary|legacy|milestones?)\b",
+                r"founding|anniversary|legacy|milestones?|programs?|events?|advocacy|community|exhibitions?|mission|culture)\b",
                 text, re.I
             ))
 
@@ -426,7 +438,7 @@ def research_linked_history(url, name):
                     r"relocated|renamed|preserved|restored|"
                     r"since|history|advocacy|activism|liberation)\b",
                     sentence, re.I
-                )
+                ) or _CURRENT_CULTURE.search(sentence)
                 for sentence in sentences
             ):
                 return None

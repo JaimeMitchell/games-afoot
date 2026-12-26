@@ -4,7 +4,7 @@ Separates documentary evidence parsing from clue composition and semantic verifi
   1. Clean & segment documentary text (abbreviation-safe, wiki/NPS boilerplate stripped).
   2. Extract individually attributable structured facts with subject, relationship, year,
      temporal scope, current_feature_verified flag, attribution scope, and exact quote.
-  3. Compose 3 progressively revealing, distinct clues (<40 words) + optional Final Nudge
+  3. Compose 3 progressively revealing, distinct clues (up to 40 words) + optional Final Nudge
      strictly from verified clue-eligible facts.
   4. Validate every clue independently against its cited fact and place metadata.
   5. Retry/rewrite only failing slots without ever dropping a location.
@@ -17,6 +17,8 @@ from __future__ import annotations
 from difflib import SequenceMatcher
 import re
 import unicodedata
+
+MAX_CLUE_WORDS = 40
 
 # --- Normalization & text segmentation ---
 
@@ -876,10 +878,18 @@ def _theme_score(text: str, theme: str) -> int:
         return 0
     lower = text.casefold()
     t = theme.casefold()
+    # Match documentary community themes with the same criteria as discovery.
+    # Standalone fixture tooling can still use the generic fallback below.
+    try:
+        from . import themes
+    except ImportError:
+        themes = None
+    if themes is not None and themes.community_subjects(theme):
+        return int(bool(themes.evidence({"name": "", "summary": text}, theme)))
     groups = {
-        "black history": ("black", "african american", "african-american", "civil rights", "segregation", "baptist"),
-        "women's history": ("women", "woman", "suffrage", "suffragist", "female", "mama", "bernice"),
-        "lgbtqi history": ("lgbt", "lgbtq", "lgbtq+", "gay", "lesbian", "queer", "transgender", "bathhouse", "drag", "leather", "bdsm"),
+        "black history": ("black", "african american", "african-american", "civil rights", "segregation", "black-owned", "black culture", "black lives matter", "juneteenth"),
+        "women's history": ("women", "woman", "suffrage", "suffragist", "female", "lesbian", "sex work", "reproductive rights", "intersectional feminism"),
+        "lgbtqi history": ("lgbt", "lgbtq", "lgbtq+", "gay", "lesbian", "queer", "transgender", "bathhouse", "drag", "leather", "bdsm", "kink", "bisexual", "intersex", "sex work", "sexual liberation"),
         "hidden history": ("history", "historic", "library", "repurposed", "former", "museum", "founded", "built", "opened", "first"),
         "architecture & design": ("architect", "architecture", "style", "story", "stories", "brick", "marble", "concrete", "cornice", "piers", "gable", "pediment", "revival", "commercial"),
         "art & culture": ("art", "artist", "sculpture", "mural", "theater", "theatre", "music", "bar", "entertainment", "museum"),
@@ -888,7 +898,7 @@ def _theme_score(text: str, theme: str) -> int:
     return sum(1 for w in words if w in lower)
 
 
-def _trim_to_word_limit(text: str, max_words: int = 39) -> str:
+def _trim_to_word_limit(text: str, max_words: int = MAX_CLUE_WORDS) -> str:
     """Safely trim only redundant parentheticals/trailing clauses; never truncate mid-thought."""
     words = text.split()
     if len(words) <= max_words:
@@ -922,7 +932,7 @@ def _trim_to_word_limit(text: str, max_words: int = 39) -> str:
 
 def _is_clean_sentence(text: str) -> bool:
     s = (text or "").strip()
-    if not s or not (6 <= len(s.split()) <= 39):
+    if not s or not (6 <= len(s.split()) <= MAX_CLUE_WORDS):
         return False
     if not (s[0].isupper() or (s[0] in "\"“'" and len(s) > 1 and s[1].isupper())):
         return False
@@ -998,7 +1008,7 @@ def compose_clue_from_fact(fact: dict, place: dict, slot: int = 1) -> str:
     text = re.sub(r"\s{2,}", " ", text).strip()
     text = re.sub(r"\s+([,.;:!?])", r"\1", text)
     text = _ensure_period(text)
-    text = _trim_to_word_limit(text, max_words=39)
+    text = _trim_to_word_limit(text)
     return text
 
 
@@ -1155,7 +1165,7 @@ def validate_clue(clue_text: str, fact: dict, place: dict) -> list[str]:
     words = text.split()
     if len(words) < 6:
         issues.append("too_short")
-    elif len(words) >= 40:
+    elif len(words) > MAX_CLUE_WORDS:
         issues.append("too_long")
 
     # Citation / wiki / boilerplate checks

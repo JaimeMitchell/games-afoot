@@ -2,7 +2,7 @@
 import logging
 import re
 import requests
-from .providers import AGENT, reserve, check_response
+from .providers import AGENT, reserve, check_response, ProviderCoolingDown
 
 LOG = logging.getLogger(__name__)
 PHOTON = 'https://photon.komoot.io/api/'
@@ -283,94 +283,38 @@ def persist(rows):
 
 
 
-def subject_queries(theme):
+def _query_families(theme):
+    from itertools import zip_longest
     from . import themes
-
-    words = set(themes.tokens(theme))
-    subjects = []
-
-    if words & set(themes.FORMS["lgbt"].split()):
-        subjects.append("lgbt history")
-
-    if words & {"black", "african", "afro"}:
-        subjects.append("black history")
-
-    if words & set(themes.FORMS["women"].split()):
-        subjects.append("women's history")
-
-    if len(subjects) < 2:
-        return _single_subject_queries(
-            subjects[0] if subjects else theme
-        )
-
-    batches = [_single_subject_queries(t) for t in subjects]
-
-    # Interleave communities so no community always searches last.
-    queries = [theme]
-    for batch in zip(*batches):
-        queries.extend(batch)
-
-    return list(dict.fromkeys(queries))
+    subjects = themes.community_subjects(theme)
+    if len(subjects) == 1:
+        return list(themes.COMMUNITY_QUERY_GROUPS[subjects[0]])
+    if subjects:
+        families = [(theme,)]
+        for round_ in zip_longest(*(themes.COMMUNITY_QUERY_GROUPS[s] for s in subjects)):
+            families.extend(f for f in round_ if f)
+        return families
+    return [(theme,), (theme + " community organizations",),
+            (theme + " cultural landmarks",), (theme + " local history",)]
 
 
-def _single_subject_queries(theme):
-    key = theme.casefold()
+def subject_queries(theme):
+    """Plain-text searches for providers that do not support Boolean syntax."""
+    return list(dict.fromkeys(family[0] for family in _query_families(theme)))
 
-    if any(x in key for x in (
-        "lgbt", "queer", "lesbian", "gay",
-        "transgender", "dyke"
-    )):
-        return [
-            "LGBT history",
-            "gay bar",
-            "lesbian",
-            "transgender",
-            "bathhouse",
-            "Pride",
-            "AIDS memorial",
-            "queer",
-        ]
 
-    if any(x in key for x in (
-        "black", "african american", "african-american"
-    )):
-        return [
-            "African American",
-            "Black history",
-            "Underground Railroad",
-            "civil rights",
-            "NAACP",
-            "AME church",
-            "abolitionist",
-            "Black women",
-        ]
-
-    if any(x in key for x in (
-        "women", "female", "feminist", "suffrage"
-    )):
-        return [
-            "women's history",
-            "women's suffrage",
-            "suffragist",
-            "YWCA",
-            "women's club",
-            "feminist",
-            "female physician",
-            "women's rights",
-        ]
-
-    return [
-        theme,
-        theme + " community organizations",
-        theme + " cultural landmarks",
-        theme + " local history"
-    ]
-
+def wiki_subject_queries(theme):
+    """Search all vocabulary families within the existing bounded request budget."""
+    def render(family):
+        if len(family) == 1:
+            return family[0]
+        return "(" + " OR ".join('"' + phrase + '"' for phrase in family) + ")"
+    return list(dict.fromkeys(render(family) for family in _query_families(theme)))
 
 
 def discover(theme, area):
     from concurrent.futures import ThreadPoolExecutor
-    queries = subject_queries(theme)
+    queries = [(photon, q) for q in subject_queries(theme)] + [(wiki_search, q) for q in wiki_subject_queries(theme)]
     def search(job):
         provider, query = job
         try:
@@ -379,7 +323,7 @@ def discover(theme, area):
             LOG.warning('%s discovery unavailable (%s)', provider.__name__, type(exc).__name__)
             return []
     with ThreadPoolExecutor(max_workers=2) as executor:
-        return list({p['public_id']: p for batch in executor.map(search, [(provider, query) for query in queries for provider in (photon, wiki_search)]) for p in batch}.values())
+        return list({p['public_id']: p for batch in executor.map(search, queries) for p in batch}.values())
 
 
 def verify_names(names, area, records):
@@ -433,13 +377,17 @@ def ai_leads(theme, area, records, timeout=8):
     prompt = ("Identify promising real public-facing places for a walking hunt. "
               "For Local Favorites consider community centers, independent businesses, "
               "local arts and social venues, and Black, women's and LGBTQI heritage. "
+              "History includes recent events and present-day community culture; no minimum age. "
               "For other themes prioritize genuine specific connections. "
               "Include documented LGBTQI sexuality, sexual liberation, "
               "leather culture, kink, BDSM, bathhouses, cruising sites, "
-              "sex clubs, nightlife and community organizations. "
+              "sex clubs, sex worker history and advocacy, nightlife and community organizations. "
               "Include Black and women's histories of resistance, "
               "sexuality, reproductive rights, labor, discrimination, "
-              "political activism and liberation. "
+              "political activism and liberation, contemporary cultural organizations, "
+              "Black-owned businesses, Black arts, all waves of feminism, "
+              "lesbian culture, intersectional feminism and sex worker advocacy. "
+              "A documented place may belong to multiple communities. "
               "Include intersectional histories, former venues and "
               "historically significant private residences. "
               "Do not suppress documented history based on perceived "
@@ -476,16 +424,23 @@ def search_queries(provider, queries, area, *, deadline=None, spacing=1.05):
                 time.sleep(pause)
         if deadline is not None and time.monotonic() >= deadline:
             break
-        try:
-            for p in provider(query, area):
-                rows[p['public_id']] = p
-        except requests.RequestException as exc:
-            LOG.warning('Independent search unavailable (%s)', type(exc).__name__)
-            break
-        except (ValueError, KeyError, TypeError) as exc:
-            LOG.warning('Invalid independent response (%s)',
-                        type(exc).__name__)
-            continue
+        for attempt in range(2):
+            try:
+                for p in provider(query, area):
+                    rows[p['public_id']] = p
+                break
+            except ProviderCoolingDown as exc:
+                pause = exc.seconds + .05
+                if attempt or pause > 1.1 or (deadline is not None and time.monotonic() + pause >= deadline):
+                    LOG.warning('Independent search paused by provider cooldown')
+                    return list(rows.values())
+                time.sleep(pause)
+            except requests.RequestException as exc:
+                LOG.warning('Independent search unavailable (%s)', type(exc).__name__)
+                return list(rows.values())
+            except (ValueError, KeyError, TypeError) as exc:
+                LOG.warning('Invalid independent response (%s)', type(exc).__name__)
+                break
     return list(rows.values())
 
 
@@ -770,31 +725,31 @@ def research_priority(place, theme):
     if re.search(common, text):
         score += 4
 
-    subjects = " ".join(subject_queries(theme)).casefold()
+    subjects = themes.community_subjects(theme)
 
-    if re.search(r"lgbt|queer|lesbian|gay|transgender", subjects):
+    if "lgbt" in subjects:
         if re.search(
             r"bar\b|nightclub|night club|dance club|"
             r"social club|bathhouse|adult entertainment|"
-            r"bookstore|community|leather|sexual health",
+            r"bookstore|community|leather|sexual health|sex work|advocacy|pride|drag|kink|bdsm",
             text
         ):
             score += 5
 
-    if re.search(r"black|african|afro", subjects):
+    if "black" in subjects:
         if re.search(
             r"church|civil rights|social service|"
             r"music venue|cultural|community|"
-            r"historical|education",
+            r"historical|education|black.owned|black.led|arts|entrepreneur|business|advocacy",
             text
         ):
             score += 5
 
-    if re.search(r"women|woman|suffrage", subjects):
+    if "women" in subjects:
         if re.search(
             r"education|healthcare|health care|"
             r"community|social service|political|"
-            r"cultural|arts|historical|association",
+            r"cultural|arts|historical|association|reproductive|abortion|sex work|lesbian|advocacy",
             text
         ):
             score += 5

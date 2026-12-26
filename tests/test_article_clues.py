@@ -1,0 +1,186 @@
+import json
+import unittest
+from unittest.mock import patch
+
+from app.services import article_clues
+
+# Actual Kingston article excerpts and the category-only clue from the failed audit.
+KINGSTON = {
+    "name": "Unicorn Bar",
+    "latitude": 41.93368232, "longitude": -73.99684359,
+    "documentary_evidence": (
+        "In 1938 the location opened as the Kozy Tavern, and with a couple of late era management changes, "
+        "remained the Kozy until August of 2017, when, after being shuttered for a couple of years, it "
+        "reemerged with a vengeance and a meticulous appreciation of its history as The Beverly Lounge. "
+        "In 2020, due to the COVID pandemic, The Beverly Lounge was forced to shut down, "
+        "and the space remained empty until the spring of 2024 when it reopened as a bar."
+    ),
+    "tags":{"description":"gay bar"},
+}
+HINTS = [
+    {"clue":"Travel back to 1938, when a tavern first welcomed patrons here.",
+     "evidence":"In 1938 the location opened as the Kozy Tavern"},
+    {"clue":"Which watering hole returned to life under a new identity in 2017?",
+     "evidence":"remained the Kozy until August of 2017, when, after being shuttered for a couple of years, it reemerged"},
+    {"clue":"After a pandemic closure, this gathering spot stirred again in spring 2024.",
+     "evidence":"the space remained empty until the spring of 2024 when it reopened as a bar"},
+]
+
+class ArticleCluesTests(unittest.TestCase):
+    def setUp(self):
+        self.record = {"id":0, "answer":KINGSTON["name"], "article":article_clues.article(KINGSTON)}
+    def test_article_riddles_pass_without_rewriting(self):
+        self.assertEqual(article_clues.validate(self.record,HINTS),[h["clue"] for h in HINTS])
+
+    def test_forty_word_clue_is_allowed_but_forty_one_is_not(self):
+        clue = ("Which gathering spot first opened as a tavern in 1938, changed its name "
+                "after a couple of years behind closed doors, and then sat empty when the "
+                "pandemic forced the lounge to close in 2020 until the spring of 2024?")
+        self.assertEqual(len(clue.split()), 40)
+        hints = [clue, HINTS[1]["clue"], HINTS[2]["clue"]]
+        self.assertEqual(article_clues.validate(self.record, hints), hints)
+        hints[0] = clue.replace("Which", "Which local")
+        self.assertEqual(article_clues.validate(self.record, hints), [])
+    def test_category_only_and_source_copy_are_not_clues(self):
+        for bad in [
+            {"clue":'The site is described as “gay bar”.',"evidence":"description: gay bar"},
+            {"clue":"In 1938 the location opened as the Kozy Tavern.","evidence":HINTS[0]["evidence"]},
+        ]:
+            self.assertEqual(article_clues.validate(self.record,[bad,*HINTS[1:]]),[])
+    def test_missing_evidence_and_answer_leak_refused(self):
+        for bad in [
+            dict(HINTS[0],evidence="An invented account of this property"),
+            dict(HINTS[0],clue="Find Unicorn Bar, established as a tavern."),
+            dict(HINTS[0],clue="Imagine a tavern that was here since 1955."),
+        ]:
+            self.assertEqual(article_clues.validate(self.record,[bad,*HINTS[1:]]),[])
+    def test_duplicate_evidence_refused(self):
+        self.assertEqual(article_clues.validate(self.record,[HINTS[0],dict(HINTS[1],evidence=HINTS[0]["evidence"]),HINTS[2]]),[])
+    def test_model_gets_intact_article_and_results_are_not_rewritten(self):
+        def model(prompt, timeout):
+            payload=json.loads(prompt.split("\n",1)[1])
+            self.assertIn(KINGSTON["documentary_evidence"],payload["stops"][0]["article"])
+            return {"clues":[{"id":0,"hints":HINTS}]}
+        self.assertEqual(article_clues.compose([KINGSTON],"LGBTQI History",model,lambda p:[],set(),5),
+                         {0:[h["clue"] for h in HINTS]})
+    def test_provider_failure_returns_no_copied_fallback(self):
+        self.assertEqual(article_clues.compose([KINGSTON],"LGBTQI History",lambda *a,**k:{},lambda p:[],set(),5),{})
+
+class ArticleIntegrationTests(unittest.TestCase):
+    def test_live_batch_uses_article_ai_before_legacy_composer(self):
+        from app.services import place_generator as g, hosted_ai
+        mode=g._article_mode.set(True)
+        used=g._used.set(set())
+        calls=g._clue_calls.set(0)
+        try:
+            with patch.object(g,"settled",side_effect=lambda jobs,*a,**kw:{k:v() for k,v in jobs.items()}), \
+                 patch.object(hosted_ai,"complete",return_value={"clues":[{"id":0,"hints":HINTS}]}), \
+                 patch.object(g,"_source_clues_uncached",side_effect=AssertionError("legacy composer called")):
+                result=g._write_round([KINGSTON],"LGBTQI History")
+                self.assertEqual(result[0]["clues"],[h["clue"] for h in HINTS])
+                self.assertEqual(g._source_clues(KINGSTON,"LGBTQI History",set()),[])
+        finally:
+            g._article_mode.reset(mode)
+            g._used.reset(used)
+            g._clue_calls.reset(calls)
+
+    def test_generate_places_enables_article_mode_and_bounds_deadline(self):
+        from time import monotonic
+        from app.services import place_generator as g, hosted_ai
+        def generate(*args, **kwargs):
+            self.assertTrue(g._article_mode.get())
+            self.assertLess(g._deadline.get()-monotonic(), .1)
+            return []
+        with patch.dict("os.environ", {"GAMES_AFOOT_ARTICLE_CLUES":"1","CATALOG_ONLY":"0"}), \
+             patch.object(hosted_ai,"providers",return_value=[("test","url","key","model")]), \
+             patch.object(g,"GENERATION_SECONDS",.04), \
+             patch.object(g,"_generate_places",side_effect=generate):
+            self.assertEqual(g.generate_places(10,20,1,1,"LGBTQI History"),[])
+        self.assertFalse(g._article_mode.get())
+
+    def test_generate_places_catalog_only_or_explicit_offline_stays_legacy(self):
+        from app.services import place_generator as g, hosted_ai
+        def generate(*args, **kwargs):
+            self.assertFalse(g._article_mode.get())
+            return []
+        with patch.object(hosted_ai,"providers",return_value=[("test","url","key","model")]), \
+             patch.object(g,"_generate_places",side_effect=generate):
+            for env in (
+                {"GAMES_AFOOT_ARTICLE_CLUES":"0","CATALOG_ONLY":"0"},
+                {"GAMES_AFOOT_ARTICLE_CLUES":"1","CATALOG_ONLY":"1"}
+            ):
+                with patch.dict("os.environ",env):
+                    self.assertEqual(g.generate_places(10,20,1,1,"Hidden History"),[])
+
+
+class ScavengerHuntTests(unittest.TestCase):
+    def test_category_only_stop_never_reaches_model(self):
+        from unittest.mock import Mock
+        model = Mock()
+        label = {"name": "Jacques Cabaret", "description": "Gay bar in Boston, Massachusetts, United States",
+                 "tags": {"description": "gay bar", "amenity": "bar"}}
+        self.assertEqual(article_clues.compose([label], "LGBTQI History", model, lambda p: [], set(), 8), {})
+        model.assert_not_called()
+
+    def test_subject_and_gps_stay_separate(self):
+        from app.services.place_generator import playable_clues
+        artist = {
+            "name": "Clay Studio", "latitude": 42.3601, "longitude": -71.0589,
+            "summary": "By the mid 90's the artist had again relocated, this time to New York City where he "
+                       "worked to establish his first studio. His clay vessels won a design award in 1999.",
+        }
+        questions = ["Where did an artist put down roots after moving to New York City?",
+                     "Which workshop was the first studio he established?",
+                     "Find the maker whose clay vessels won a 1999 design award."]
+
+        def model(message, timeout):
+            self.assertIn(artist["summary"], message)
+            self.assertNotIn("42.3601", message)
+            self.assertNotIn("-71.0589", message)
+            return {"clues": questions}
+
+        result = article_clues.compose([artist], "Art & Culture", model, lambda p: [], set(), 8)
+        self.assertEqual(playable_clues(result[0]), questions)
+
+    def test_another_venue_on_same_site_does_not_supply_facts(self):
+        p = {"name": "North Stage", "website_evidence": (
+            "Our 944-seat theater stands in another city and opened in 1869.\n"
+            "North Stage (NS)\n"
+            "The Broadway Theatre opened here in 1927 as a movie palace and vaudeville house. "
+            "Purchased in 1947, it became a first-run movie house. With a 1510-seat capacity, "
+            "it is the largest proscenium theater for miles around.\n"
+            "Footnotes:\nA. Writer, 1988.")}
+        result = article_clues.article(p)
+        self.assertIn("1510-seat", result)
+        self.assertNotIn("944-seat", result)
+        self.assertNotIn("1988", result)
+
+    def test_rejected_batch_does_not_discard_other_stops(self):
+        from app.services import place_generator as g, hosted_ai
+        places = [dict(KINGSTON, name=f"Place {i}", latitude=41 + i/100) for i in range(6)]
+        mode = g._article_mode.set(True)
+        calls = g._clue_calls.set(0)
+        self.addCleanup(g._article_mode.reset, mode)
+        self.addCleanup(g._clue_calls.reset, calls)
+
+        def model(message, timeout):
+            rows = json.loads(message.split("\n", 1)[1])["stops"]
+            self.assertEqual(len(rows), 3)
+            if rows[0]["answer"] == "Place 0":
+                return {}
+            return {"clues": [{"id": 1, "hints": [h["clue"] for h in HINTS]}]}
+
+        with patch.object(hosted_ai, "complete", side_effect=model), patch.object(
+                g, "_source_clues_uncached", side_effect=AssertionError("extractive rewrite")):
+            result = g._write_round(places, "Hidden History")
+        self.assertEqual([p["name"] for p in result], ["Place 4"])
+        self.assertEqual(g._clue_calls.get(), 2)
+
+    def test_live_article_rejects_leaks_dates_and_unrelated_details(self):
+        record = {"id": 0, "answer": "Unicorn Bar", "article": article_clues.article(KINGSTON)}
+        clues = [h["clue"] for h in HINTS]
+        for invalid in ("The site is described as “gay bar”.", "Seek the tavern on Foxhall Avenue.",
+                        "Where did a tavern open in 1998?", "Which cathedral hides two gargoyles?",
+                        "Where can you find Unicorn Bar today?"):
+            with self.subTest(invalid):
+                self.assertEqual(article_clues.validate(record, [invalid, *clues[1:]]), [])

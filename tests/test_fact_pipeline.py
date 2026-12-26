@@ -61,7 +61,7 @@ class FactPipelineTests(unittest.TestCase):
         self.assertTrue(res["validation"]["valid"], res["validation"])
         self.assertTrue(res["final_nudge"])
         for clue in res["clues"]:
-            self.assertLess(len(clue.split()), 40)
+            self.assertLessEqual(len(clue.split()), 40)
             self.assertNotIn("Alabama Penny Savings Bank", clue)
             self.assertNotIn("Pythian Temple", clue)
             self.assertNotIn("310 18th Street", clue)
