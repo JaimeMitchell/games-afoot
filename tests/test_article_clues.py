@@ -163,9 +163,13 @@ class ScavengerHuntTests(unittest.TestCase):
         self.addCleanup(g._article_mode.reset, mode)
         self.addCleanup(g._clue_calls.reset, calls)
 
+        retries = []
         def model(message, timeout):
             rows = json.loads(message.split("\n", 1)[1])["stops"]
             self.assertEqual(len(rows), 3)
+            if "answer" not in rows[0]:
+                retries.append(rows)
+                return {}
             if rows[0]["answer"] == "Place 0":
                 return {}
             return {"clues": [{"id": 1, "hints": [h["clue"] for h in HINTS]}]}
@@ -174,7 +178,8 @@ class ScavengerHuntTests(unittest.TestCase):
                 g, "_source_clues_uncached", side_effect=AssertionError("extractive rewrite")):
             result = g._write_round(places, "Hidden History")
         self.assertEqual([p["name"] for p in result], ["Place 4"])
-        self.assertEqual(g._clue_calls.get(), 2)
+        self.assertEqual(len(retries), 1)
+        self.assertEqual(g._clue_calls.get(), 3)
 
     def test_live_article_rejects_leaks_dates_and_unrelated_details(self):
         record = {"id": 0, "answer": "Unicorn Bar", "article": article_clues.article(KINGSTON)}
@@ -184,3 +189,79 @@ class ScavengerHuntTests(unittest.TestCase):
                         "Where can you find Unicorn Bar today?"):
             with self.subTest(invalid):
                 self.assertEqual(article_clues.validate(record, [invalid, *clues[1:]]), [])
+
+
+class StopRecoveryTests(unittest.TestCase):
+    def setUp(self):
+        from app.services import place_generator as g, hosted_ai
+        self.g = g
+        for variable, value in [(g._used, set()), (g._clue_calls, 0), (g._failed_articles, set()),
+                                (g._article_mode, True)]:
+            self.addCleanup(variable.reset, variable.set(value))
+        self.store = {}
+        def exchange(keys=(), updates=None, **kwargs):
+            self.store.update(updates or {})
+            return {k: self.store[k] for k in keys if k in self.store}
+        self.enterContext(patch.object(g.source_cache, "exchange", exchange))
+        self.enterContext(patch.object(g, "settled", side_effect=lambda tasks, *a, **kw:
+                                     {k: job() for k, job in tasks.items()}))
+        self.model = self.enterContext(patch.object(hosted_ai, "complete"))
+        self.hints = [h["clue"] for h in HINTS]
+        self.place = dict(KINGSTON, _kind="bar", _score=100, distance=200)
+        self.theme = "LGBTQI History"
+
+    def test_leaked_solution_retries_only_rejected_stop_before_live_discovery(self):
+        second = dict(self.place, name="South Hall", longitude=-73.99, distance=500,
+                      documentary_evidence="A former silk mill now hosts puppet shows. The red brick tower has a green clock. "
+                                    "A dragon sculpture stands in the courtyard.")
+        good = ["Where did a silk mill give way to puppet shows?",
+                "A green clock sits above the red brick.",
+                "Look for a dragon in the courtyard."]
+        leaked = [self.hints[0] + " Unicorn Bar.", *self.hints[1:]]
+        self.model.side_effect = [{"clues": [{"id": 0, "hints": leaked}, {"id": 1, "hints": good}]},
+                                  {"clues": self.hints}]
+        stops = self.g._catalog_stops([self.place, second], 2, None, self.theme)
+        self.assertEqual([p["clues"] for p in stops], [self.hints, good])
+        retry = self.model.call_args.args[0]
+        self.assertNotIn("Unicorn Bar", retry)
+        self.assertNotIn("silk mill", retry)
+        self.assertIn("Kozy Tavern", retry)
+        self.assertEqual(self.g._clue_calls.get(), 2)
+        self.assertEqual(len(self.store), 2)
+
+    def test_cached_clues_survive_outage_and_recheck_source_alias_and_theme(self):
+        self.model.return_value = {"clues": self.hints}
+        self.g._write_round([self.place], self.theme)
+        self.model.return_value = {}
+        self.g._used.set(set())
+        cached = self.g._write_round([self.place], self.theme)
+        self.assertEqual(cached[0]["clues"], self.hints)
+        self.model.assert_called_once()
+        for changed, theme in [(dict(self.place, aliases=["watering hole"]), self.theme),
+                               (dict(self.place, _clue_article="A different public account."), self.theme),
+                               (self.place, "Hidden History"), (dict(self.place, latitude=40.1), self.theme)]:
+            self.g._used.set(set())
+            self.g._clue_calls.set(0)
+            self.g._failed_articles.set(set())
+            self.assertEqual(self.g._write_round([changed], theme), [])
+        self.assertEqual(len(self.store), 1)
+
+    def test_invalid_retry_never_publishes_or_repeats_during_live_search(self):
+        self.model.return_value = {"clues": ["Which tavern became [destination] in 1938?", *self.hints[1:]]}
+        for _ in range(2):
+            self.assertEqual(self.g._write_round([self.place], self.theme), [])
+        self.assertEqual(self.model.call_count, 2)
+        self.assertFalse(self.store)
+
+    def test_local_retry_hides_the_name_and_street_but_checks_original_dates(self):
+        from app.services import hosted_ai
+        place = dict(self.place, _clue_article="Unicorn Bar at 224 Foxhall Avenue. " + self.place["documentary_evidence"])
+        self.model.side_effect = [{"clues": ["Where is Unicorn Bar today?", *self.hints[1:]]},
+                                  {"clues": ["Which tavern opened in 1998?", *self.hints[1:]]}]
+        with patch.object(hosted_ai, "local_model", return_value="local"):
+            self.assertEqual(self.g._write_round([place], self.theme), [])
+        message = self.model.call_args.args[0]
+        self.assertNotIn("Unicorn Bar", message)
+        self.assertNotIn("Foxhall", message)
+        self.assertIn("Kozy Tavern", message)
+        self.assertFalse(self.store)

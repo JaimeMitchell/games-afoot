@@ -36,6 +36,7 @@ _deadline = ContextVar("hunt_deadline", default=float("inf"))
 _used = ContextVar("hunt_used", default=None)
 _clue_calls = ContextVar("hunt_clue_calls", default=None)
 _article_mode = ContextVar("hunt_article_mode", default=False)
+_failed_articles = ContextVar("hunt_failed_articles", default=None)
 
 
 def _budget(seconds):
@@ -1952,43 +1953,84 @@ def _article_calls_spent():
     return _article_mode.get() and (_clue_calls.get() or 0) >= _article_call_limit()
 
 
-def _write_articles(places, theme):
+def _compose_article_round(places, theme, used, retry):
     from . import hosted_ai
+
+    calls = _clue_calls.get() or 0
+    local = hosted_ai.local_model()
+    seconds = _budget(20 if local else 10)
+    if seconds < .5 or _article_calls_spent():
+        return {}
+
+    # Freeze previously used clues before submitting jobs. A timed-out worker
+    # cannot change the clues or consume a later round's results.
+    previous = frozenset(used)
+    size = 1 if local else article_clues.BATCH_SIZE
+    jobs = {}
+    for offset in range(0, len(places), size):
+        if calls + len(jobs) >= _article_call_limit():
+            break
+        batch = places[offset:offset+size]
+        jobs[("article-clues", object(), offset)] = lambda batch=batch: article_clues.compose(
+            batch, theme, hosted_ai.complete, themes.retained_text, set(previous), seconds, retry=retry
+        )
+    if _clue_calls.get() is not None:
+        _clue_calls.set(calls + len(jobs))
+    results = settled(jobs, seconds, ttl=0)
+    accepted = {}
+    for job in jobs:
+        for i, clues in sorted((results.get(job) or {}).items()):
+            keys = {article_clues.norm(clue) for clue in clues}
+            if keys.isdisjoint(used):
+                accepted[job[2] + i] = clues
+                used.update(keys)
+    LOGGER.warning("Article clues: requested=%d accepted=%d batches=%d unfinished=%d retry=%s",
+                   len(places), len(accepted), len(jobs), len(jobs) - len(results), retry)
+    return accepted
+
+
+def _write_articles(places, theme):
+    import hashlib
 
     used = _used.get()
     if used is None:
         used = set()
-    calls = _clue_calls.get()
-    local = hosted_ai.local_model()
-    seconds = _budget(20 if local else 10)
-    if seconds < .5 or _article_calls_spent():
-        raise InsufficientCoverage("Clue writing timed out. Please try again.")
+    failed = _failed_articles.get()
+    records = [article_clues.record_for(p, i, themes.retained_text, theme) for i, p in enumerate(places)]
+    # Only public place identity, theme and the exact source passage determine
+    # cache identity. Recheck current aliases and hunt-wide duplicates on read.
+    keys = {}
+    for i, record in enumerate(records):
+        if record["article"]:
+            payload = json.dumps([_clue_identity(places[i]), theme.casefold(), record["article"]])
+            keys[i] = "riddle-v1:" + hashlib.sha256(payload.encode()).hexdigest()
+    hits = source_cache.exchange(keys.values(), deadline=time.monotonic() + _budget(.5))
+    ready, updates = {}, {}
+    for i, key in keys.items():
+        cached = hits.get(key)
+        if isinstance(cached, dict):
+            clues = article_clues.validate(records[i], cached.get("clues"), used)
+            if clues:
+                ready[i] = clues
+                used.update(map(article_clues.norm, clues))
 
-    # Each small batch can finish independently. Only the request thread
-    # commits accepted clues, in stop order, before the shared deadline.
-    size = 1 if local else article_clues.BATCH_SIZE
-    jobs = {}
-    for offset in range(0, len(places), size):
-        if calls is not None and calls + len(jobs) >= _article_call_limit():
+    # Recover the chosen stop before discarding it or waiting on live discovery.
+    # A new source passage may still rescue a failed stop later in this hunt.
+    pending = [i for i in keys if i not in ready and (failed is None or keys[i] not in failed)]
+    for retry in (False, True):
+        if not pending or _article_calls_spent() or _budget(.5) < .5:
             break
-        batch = places[offset:offset+size]
-        jobs[("article-clues", object(), offset)] = lambda batch=batch: article_clues.compose(
-            batch, theme, hosted_ai.complete, themes.retained_text, set(used), seconds
-        )
-    if calls is not None:
-        _clue_calls.set(calls + len(jobs))
-    results = settled(jobs, seconds, ttl=0)
-    written = []
-    for job in jobs:
-        answers = results.get(job) or {}
-        for i, clues in sorted(answers.items()):
-            keys = {article_clues.norm(clue) for clue in clues}
-            if keys.isdisjoint(used):
-                written.append(_finish_place(places[job[2] + i], clues))
-                used.update(keys)
-    LOGGER.warning("Article clues: requested=%d accepted=%d batches=%d unfinished=%d",
-                   len(places), len(written), len(jobs), len(jobs) - len(results))
-    return written
+        accepted = _compose_article_round([places[i] for i in pending], theme, used, retry)
+        for offset, clues in accepted.items():
+            i = pending[offset]
+            ready[i] = clues
+            updates[keys[i]] = {"clues": clues}
+        pending = [i for i in pending if i not in ready]
+    if failed is not None:
+        failed.update(keys[i] for i in pending)
+    if updates:
+        source_cache.exchange(updates=updates, deadline=time.monotonic() + _budget(.5))
+    return [_finish_place(p, ready[i]) for i, p in enumerate(places) if i in ready]
 
 
 def _write_round(places, theme):
@@ -2866,6 +2908,7 @@ def generate_places(latitude, longitude, distance_miles, count, game_type, route
     deadline = _deadline.set(time.monotonic() + GENERATION_SECONDS + composition_allowance)
     used = _used.set(set())
     calls = _clue_calls.set(0)
+    failed = _failed_articles.set(set())
     try:
         places = _generate_places(latitude, longitude, distance_miles, count, game_type,
                                   route_coordinates=route_coordinates, expanded=expanded,
@@ -2881,6 +2924,7 @@ def generate_places(latitude, longitude, distance_miles, count, game_type, route
         _deadline.reset(deadline)
         _used.reset(used)
         _clue_calls.reset(calls)
+        _failed_articles.reset(failed)
         _article_mode.reset(mode)
 
 

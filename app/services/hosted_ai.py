@@ -1,6 +1,7 @@
 """Free hosted inference or an explicitly configured loopback Ollama model."""
 import os, json, time, logging, threading
 from urllib.request import Request, urlopen
+from .providers import AGENT
 LOG=logging.getLogger(__name__)
 _lock=threading.Lock()
 _until={}
@@ -25,7 +26,7 @@ def providers():
         rows.append(("gemini", "https://generativelanguage.googleapis.com/v1beta/openai/chat/completions", key, os.getenv("GEMINI_MODEL", "gemini-2.5-flash-lite")))
     key=os.getenv("GROQ_API_KEY")
     if key:
-        rows.append(("groq", "https://api.groq.com/openai/v1/chat/completions", key, os.getenv("GROQ_FALLBACK_MODEL", "llama-3.1-8b-instant")))
+        rows.append(("groq", "https://api.groq.com/openai/v1/chat/completions", key, os.getenv("GROQ_FALLBACK_MODEL", "openai/gpt-oss-120b")))
     return rows
 
 def configured():
@@ -55,7 +56,7 @@ def complete(prompt, timeout=8, response_key="clues"):
             body["provider"]={"require_parameters":True}
         try:
             started = time.monotonic()
-            req=Request(url,data=json.dumps(body).encode(),headers={"Authorization":"Bearer "+key,"Content-Type":"application/json"})
+            req=Request(url,data=json.dumps(body).encode(),headers={"Authorization":"Bearer "+key,"Content-Type":"application/json","User-Agent":AGENT})
             with urlopen(req,timeout=remaining if name == "ollama" else min(15,remaining)) as response:
                 raw=json.loads(response.read(1000000))
             choice=raw["choices"][0]
