@@ -210,6 +210,28 @@ class StopRecoveryTests(unittest.TestCase):
         self.place = dict(KINGSTON, _kind="bar", _score=100, distance=200)
         self.theme = "LGBTQI History"
 
+    def test_standalone_surname_is_removed_before_publication_and_on_cache_read(self):
+        question = "What Dutch surname, linked to a cemetery with over 100 graves, guides you closer?"
+        place = dict(self.place, name="Cantine Family Cemetery", _clue_article=(
+            "The Dutch family cemetery has more than 100 graves. A stone wall and oak gate mark the boundary."))
+        hints = [question, "A stone wall still stands nearby.", "Look toward the old oak gate."]
+        self.model.return_value = {"clues": [question + " Cantine.", *hints[1:]]}
+        self.assertEqual(self.g._write_round([place], "Hidden History")[0]["clues"], hints)
+        cached = next(iter(self.store.values()))
+        self.assertEqual(cached["clues"], hints)
+        cached["clues"][0] = question + "\nAnswer: Cantine."
+        self.g._used.set(set())
+        self.assertEqual(self.g._write_round([place], "Hidden History")[0]["clues"], hints)
+        self.model.assert_called_once()
+
+    def test_question_must_stand_on_its_own_without_the_answer(self):
+        for bad in ["Which one? A tavern that opened in 1938.",
+                    "Who once lived among the mountains? The tavern owner.",
+                    "The answer is the tavern from 1938. Where was it?"]:
+            with self.subTest(bad=bad):
+                record = article_clues.record_for(self.place, 0, lambda p: [], self.theme)
+                self.assertEqual(article_clues.validate(record, [bad, *self.hints[1:]]), [])
+
     def test_leaked_solution_retries_only_rejected_stop_before_live_discovery(self):
         second = dict(self.place, name="South Hall", longitude=-73.99, distance=500,
                       documentary_evidence="A former silk mill now hosts puppet shows. The red brick tower has a green clock. "

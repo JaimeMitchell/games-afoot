@@ -1363,7 +1363,7 @@ _WEB_BOILERPLATE = re.compile(
 def _publication_copy_safe(text):
     """Shared presentation guard for fresh, cached and persisted hints."""
     from . import fact_pipeline
-    return isinstance(text, str) and not (
+    return isinstance(text, str) and fact_pipeline.unanswered_clue(text) == text and not (
         fact_pipeline._FIRST_PERSON_RE.search(re.sub(r"\b(?:[Mm]y|US)\b", "", text))
         or fact_pipeline._PROMO_RE.search(text)
     )
@@ -1384,8 +1384,13 @@ def _usable_hint(text):
 def playable_clues(clues):
     """Suppress unusable hints without altering a saved round."""
     # Preserve GPS unlock slots even when an earlier clue is unusable.
-    return [text if _usable_hint(text) else None
-            for text in (clues or [])[:3]]
+    safe = []
+    for raw in (clues or [])[:3]:
+        text = article_clues.unanswered_clue(raw) if isinstance(raw, str) else ""
+        if text != raw and not (5 <= len(text.split()) <= article_clues.MAX_CLUE_WORDS and _complete_hint(text)):
+            text = ""
+        safe.append(text if _usable_hint(text) else None)
+    return safe
 
 
 def _complete_hint(text):
@@ -1431,6 +1436,7 @@ def _validated_clues(place, hints, used):
     for hint in hints:
         if not isinstance(hint, str):
             return []
+        hint = article_clues.unanswered_clue(hint)
         if re.search(
             r"\b(?:get your free linktree|cookie preferences|"
             r"more from linktree|explore other linktrees|"

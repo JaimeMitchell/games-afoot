@@ -20,6 +20,18 @@ import unicodedata
 
 MAX_CLUE_WORDS = 40
 
+_QUESTION_MARK = re.compile(r"[?？﹖؟⁇⁈⁉‽]")
+_SOLUTION_LABEL = re.compile(r"\b(?:answer|solution)\s*(?:is\b|[:：=–—-])|^\s*A\s*:", re.I)
+
+
+def unanswered_clue(text: str) -> str:
+    """Keep a riddle through its first question mark, never the model's solution."""
+    mark = _QUESTION_MARK.search(text)
+    if mark:
+        text = text[:mark.start()].rstrip() + "?"
+    return "" if _SOLUTION_LABEL.search(text) else text
+
+
 # --- Normalization & text segmentation ---
 
 _ABBREVIATIONS = (
@@ -1162,6 +1174,8 @@ def validate_clue(clue_text: str, fact: dict, place: dict) -> list[str]:
         return ["empty_clue"]
 
     text = clue_text.strip()
+    if unanswered_clue(text) != text:
+        issues.append("possible_answer")
     words = text.split()
     if len(words) < 6:
         issues.append("too_short")

@@ -13,6 +13,24 @@ class ProgressRouteTests(unittest.TestCase):
         with self.app.app_context():
             db.create_all()
 
+    def test_resume_and_locations_hide_stored_answers_without_moving_slots(self):
+        from app.models.location import Location
+        body = dict(start_latitude="10", start_longitude="20", distance="1",
+                    num_sites="1", game_type="Hidden history")
+        hunt_id = self.client.post("/api/hunts", json=body).json["id"]
+        question = "What Dutch surname, linked to a cemetery with over 100 graves, guides you closer?"
+        saved = ["A stone wall runs along the boundary.", question + " Cantine.", "Look for a gate."]
+        with self.app.app_context():
+            db.session.add(Location(hunt_id=hunt_id, name="Cantine Family Cemetery",
+                                    latitude="10", longitude="20", description="", clues=saved))
+            db.session.commit()
+        expected = [saved[0], question, saved[2]]
+        path = f"/hunts/{hunt_id}"
+        self.assertEqual(self.client.get(path + "/locations").json["Locations"][0]["location clues"], expected)
+        self.assertEqual(self.client.get("/api" + path + "/progress").json["stops"][0]["clues"], expected)
+        with self.app.app_context():
+            self.assertEqual(Location.query.one().clues, saved)
+
     def test_create_hunt_initializes_progress(self):
         response = self.client.post(
             "/api/hunts",
