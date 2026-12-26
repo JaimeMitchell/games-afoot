@@ -2149,10 +2149,11 @@ PRESET_TERMS = {
 }
 
 
-def _relevant(place, theme):
+def _administrative_page(place):
     # Identify administrative pages, not sites located within them.
     administrative = (
-        r"(?:city|town|village|municipality|hamlet|borough|"
+        r"(?:(?:capital (?:and )?)?(?:largest |most populous )?city|"
+        r"town|village|municipality|hamlet|borough|"
         r"county|neighbou?rhood|census.designated place)"
     )
 
@@ -2165,7 +2166,13 @@ def _relevant(place, theme):
             + r"\s+(?:in|of|and|located in)\b",
             text, re.I
         ):
-            return False
+            return True
+    return False
+
+
+def _relevant(place, theme):
+    if _administrative_page(place):
+        return False
 
     tags = place.get("tags") or {}
     if _is_defunct_element(tags) and not themes.documentary_community_match(place, theme):
@@ -2297,8 +2304,9 @@ def _article_candidates(pool, theme, prepared=()):
         if not account:
             continue
         # A city, a proposed city, or a photograph is not a walkable stop.
-        if re.search(r"\b(?:largest city in|proposed city|prize.winning photograph|internet phenomenon)\b",
-                     p.get("description") or "", re.I):
+        if _administrative_page(p) or re.search(
+                r"\b(?:proposed city|prize.winning photograph|internet phenomenon)\b",
+                p.get("description") or "", re.I):
             continue
         candidates.append(dict(p, _clue_article=account))
     return candidates

@@ -284,11 +284,14 @@ def choose_round_trip(pool, count, distance, budget, ready=()):
             break
         states = sorted(next_states.values(), key=lambda state: state[0] + finish[state[1][-1]])[:2000]
         best = states[0][1]
-    # Search by walking distance as before. Among feasible routes with the
-    # most stops, reuse written stops before requesting more model calls.
-    if ready and best:
+    # Among equally full feasible routes, prefer new stops as in radius mode.
+    # Reuse written clues next, then keep the shortest route in the sorted list.
+    if best:
+        repeats = {i for i, p in enumerate(order, 1) if p.get("_repeat")}
         saved = {i for i, p in enumerate(order, 1) if stop_key(p) in ready}
-        best = max((path for _, path in states), key=lambda path: len(saved.intersection(path)))
+        if repeats or saved:
+            best = max((path for _, path in states), key=lambda path: (
+                -len(repeats.intersection(path)), len(saved.intersection(path))))
     import logging
     logging.getLogger(__name__).warning("Total-distance selection: candidates=%d individually_reachable=%d requested=%d selected=%d budget_m=%.1f selected_route_m=%.1f", len(order), sum(matrix[0][i] + finish[i] <= maximum for i in range(1, len(points))), count, len(best), maximum, (sum(matrix[a][b] for a, b in zip((0,) + best, best + ((0,) if return_home else ()))) if best else 0))
     return [order[i-1] for i in best]

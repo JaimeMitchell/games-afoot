@@ -192,6 +192,17 @@ class PlanningTests(unittest.TestCase):
 
 
 class TotalDistanceTests(unittest.TestCase):
+    def test_previous_stop_does_not_always_win_a_short_loop(self):
+        # Each venue is walkable on its own. Only a longer loop can fit both.
+        first = candidate(400, _repeat=True)
+        other = candidate(600)
+        matrix = [[0, 650, 795], [650, 0, 1196], [795, 1196, 0]]
+        with patch.object(s, "walking_matrix", return_value=matrix):
+            for budget, expected in [(1609, [other]), (1400, [first]), (2700, [first, other])]:
+                stops = s.choose_round_trip([first, other], 2, g._distance_meters,
+                                            ((0, 0), budget, {}, True), {s.stop_key(first)})
+                self.assertCountEqual(stops, expected)
+
     def test_one_way_and_round_trip_use_different_budgets(self):
         pool = [candidate(100), candidate(200), candidate(300)]
         origin = (0, 0)
@@ -297,6 +308,18 @@ class ArticleCoverageTests(unittest.TestCase):
             stops = g._generate_places(0, 0, 1, 1, "Hidden History")
         self.assertEqual([s.stop_key(p) for p in stops], [s.stop_key(local[0])])
         self.assertEqual(stops[0]["_clue_article"], self.story)
+
+    def test_city_center_does_not_take_a_slot_from_a_real_landmark(self):
+        city = candidate(100, "Boston", description="Capital and largest city in Massachusetts",
+                         summary=self.story, tags={"historic": "yes"})
+        capital = candidate(101, "Boston", description="capital city of the U.S. state of Massachusetts")
+        hall = candidate(250, "Boston City Hall", description="City hall of Boston, Massachusetts",
+                         summary=self.story, tags={"historic": "yes"})
+        self.assertFalse(g._relevant(city, "hidden history"))
+        self.assertFalse(g._relevant(capital, "hidden history"))
+        self.assertTrue(g._relevant(hall, "hidden history"))
+        self.assertEqual([p["name"] for p in g._article_candidates(
+            s.merge([city, capital, hall], g._distance_meters), "Hidden History")], ["Boston City Hall"])
 
     def test_map_stop_recovers_its_merged_wikidata_link_only_when_unambiguous(self):
         def link(title):
