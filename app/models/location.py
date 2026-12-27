@@ -12,19 +12,12 @@ class Location(db.Model):
     latitude: Mapped[str]
     longitude: Mapped[str]
     description: Mapped[str]
-    story_source: Mapped[dict | None] = mapped_column(JSON(none_as_null=True), nullable=True)
     clues: Mapped[list[str]] = mapped_column(
         JSON().with_variant(ARRAY(String), "postgresql"), default=list
     )
 
     hunt_id: Mapped[int] = mapped_column(ForeignKey("hunt.id"))
     hunt: Mapped["Hunt"] = relationship(back_populates="locations")
-
-    def story_url_for(self, theme):
-        # Older hunts only have prose, sometimes with generated search URLs.
-        if isinstance(self.story_source, dict) and self.story_source.get("theme") == theme:
-            return self.story_source.get("url")
-        return None
 
     def to_dict(self):
         return {

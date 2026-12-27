@@ -2089,6 +2089,7 @@ def _story_candidates(place):
 
 def _story_url(place, theme):
     """Prefer an attached article over a matching documentary account. Never build a URL."""
+    key = theme.strip().casefold()
     fallback = None
     for url, passage, wiki_only in _story_candidates(place):
         if not isinstance(passage, str) or not passage.strip() or not isinstance(url, str):
@@ -2110,7 +2111,12 @@ def _story_url(place, theme):
                 continue
         elif wiki_only or "wikipedia." in parts.hostname or fallback:
             continue
-        if not _relevant({"name": "", "summary": passage}, theme.strip().casefold()):
+        # A dated account can describe a site's history without saying "historic".
+        dated_history = key == "hidden history" and re.search(
+            r"\b(?:\d{1,2}(?:st|nd|rd|th)[ -]century|(?:built|founded|established|opened|dedicated) (?:in )?1\d{3})\b",
+            passage, re.I,
+        )
+        if not dated_history and not _relevant({"name": "", "summary": passage}, key):
             continue
         if wiki:
             return url

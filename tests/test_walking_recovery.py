@@ -6,6 +6,7 @@ import pytest
 import requests
 
 from app import create_app
+from app.db import db
 from app.services import place_generator as game, selection
 from routing_fixture import walking_fixture
 
@@ -88,6 +89,49 @@ def create_walk():
     with patch("app.routes.game_routes.generate_places", side_effect=plan), \
             patch.object(selection.providers, "_resume", {}):
         yield client, path
+
+
+@pytest.mark.parametrize("options", [
+    {},
+    {"route_coordinates": [list(ORIGIN), [40.74, -73.9903]]},
+    {"total_distance": True, "round_trip": True},
+    {"total_distance": True, "round_trip": False},
+], ids=["aimlessly", "on-a-mission", "going-the-distance-loop", "going-the-distance-open"])
+def test_story_links_work_with_original_location_schema(options):
+    app = create_app({"TESTING": True, "SQLALCHEMY_DATABASE_URI": "sqlite://"})
+    with app.app_context():
+        db.create_all()
+        assert "story_source" not in db.metadata.tables["location"].columns
+    client = app.test_client()
+    body = dict(start_latitude=ORIGIN[0], start_longitude=ORIGIN[1], distance=1,
+                num_sites=4, game_type="Hidden History")
+    hunt = client.post("/hunts", json=body).json
+    path = f"/hunts/{hunt['id']}"
+    stops = sites(4)
+    stops[0]["story_url"] = "https://en.wikipedia.org/wiki/Stonewall_Inn"
+    stops[0]["description"] = "The 1969 uprising began here."
+    with patch("app.routes.game_routes.generate_places", return_value=stops), \
+            patch.object(selection, "walking_matrix", side_effect=walking_fixture):
+        response = client.post(path + "/generate_locations", json=options)
+        assert response.status_code == 201
+        assert response.json["available"] == 4
+        assert client.post(path + "/generate_locations", json=options).json["available"] == 4
+    locations = client.get(path + "/locations").json["Locations"]
+    assert len(locations) == 4
+    assert locations[0]["story_url"] == stops[0]["story_url"]
+    assert locations[0]["location description"] == stops[0]["description"]
+    assert locations[0]["location clues"] == stops[0]["clues"]
+    first = locations[0]["location id"]
+    assert client.patch(path + "/progress", json={"discovered_stop_id": first}).status_code == 200
+    restored = client.get(path + "/progress").json
+    assert restored["progress"]["completed_stop_ids"] == [first]
+    assert restored["stops"][0]["story_url"] == stops[0]["story_url"]
+    assert restored["stops"][0]["description"] == stops[0]["description"]
+    assert client.delete(path).status_code == 200
+    assert client.get(path + "/progress").status_code == 404
+    # A failed start must also be removable before it has any stops.
+    empty = client.post("/hunts", json=body).json
+    assert client.delete(f"/hunts/{empty['id']}").status_code == 200
 
 
 @pytest.mark.parametrize(("loop", "expected"), [(False, 700), (True, 1500)])

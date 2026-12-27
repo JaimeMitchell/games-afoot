@@ -390,6 +390,12 @@ class VerifiedGeoFallbackTests(unittest.TestCase):
         self.assertEqual(self.g._story_url(place, "LGBTQI History"), page)
         self.assertIsNone(self.g._story_url(place, "Black History"))
 
+    def test_dated_wikipedia_account_retains_its_exact_url_for_hidden_history(self):
+        url = "https://en.wikipedia.org/wiki/St._Mark%27s_Church_in-the-Bowery"
+        place = dict(source="wikipedia", url=url, summary="Worship continued here since the mid-17th century.")
+        self.assertEqual(self.g._story_url(place, "Hidden History"), url)
+        self.assertIsNone(self.g._story_url(place, "Green Spaces"))
+
     def test_attached_passage_and_property_sources_stay_bound_to_their_evidence(self):
         archive = "https://www.loc.gov/item/123/"
         place = dict(public_id="local/1", historical_evidence=[

@@ -1,4 +1,5 @@
 import hashlib
+import json
 import os
 import secrets
 
@@ -125,6 +126,38 @@ def create_hunt():
             current_app.logger.exception("Failed to roll back failed hunt creation")
         return make_response(jsonify({"error": "Unable to save or retrieve hunt data. Please retry."}), 500)
 
+# Keep the verified citation with the existing stop description. Plain text
+# from earlier hunts remains readable and never supplies a link on its own.
+_STORY_PREFIX = "GamesAfoot:story:v1:"
+
+
+def _stored_description(stop, theme):
+    description = stop.get("description") or ""
+    url = stop.get("story_url")
+    if not url and not description.startswith(_STORY_PREFIX):
+        return description
+    return _STORY_PREFIX + json.dumps({"text": description, "theme": theme, "url": url})
+
+
+def _playable_stop(location, theme):
+    description = location.description
+    url = None
+    if description.startswith(_STORY_PREFIX):
+        try:
+            story = json.loads(description[len(_STORY_PREFIX):])
+        except ValueError:
+            story = None
+        if isinstance(story, dict) and isinstance(story.get("text"), str):
+            description = story["text"]
+            if story.get("theme") == theme:
+                url = story.get("url")
+    clues = playable_clues(location.clues)
+    return {
+        **location.to_dict(), "description": description, "story_url": url, "clues": clues,
+        "final_nudge": compose_final_nudge_for_location(location.name, description, clues),
+    }
+
+
 def _progress_payload(hunt):
     progress = hunt.progress
     if progress is None:
@@ -139,17 +172,7 @@ def _progress_payload(hunt):
         db.session.add(progress)
     return {
         "hunt": hunt.to_dict(),
-        "stops": [
-            {
-                **location.to_dict(),
-                "story_url": location.story_url_for(hunt.game_type),
-                "clues": playable_clues(location.clues),
-                "final_nudge": compose_final_nudge_for_location(
-                    location.name, location.description, playable_clues(location.clues)
-                ),
-            }
-            for location in hunt.locations
-        ],
+        "stops": [_playable_stop(location, hunt.game_type) for location in hunt.locations],
         "progress": progress.to_dict(),
     }
 
@@ -290,17 +313,15 @@ def get_hunt(char_id):
         "Locations": []
     }
     for location in locations:
-        safe_clues = playable_clues(location.clues)
+        stop = _playable_stop(location, hunt.game_type)
         response["Locations"].append({
             "location name": location.name,
             "location lat": location.latitude,
             "location long": location.longitude,
-            "location description": location.description,
-            "story_url": location.story_url_for(hunt.game_type),
-            "location clues": safe_clues,
-            "final_nudge": compose_final_nudge_for_location(
-                location.name, location.description, safe_clues
-            ),
+            "location description": stop["description"],
+            "story_url": stop["story_url"],
+            "location clues": stop["clues"],
+            "final_nudge": stop["final_nudge"],
             "location id": location.id
         })
 
@@ -370,9 +391,7 @@ def add_locations(char_id):
                 name=location.get("name", ""),
                 latitude=str(location.get("latitude", "")),
                 longitude=str(location.get("longitude", "")),
-                description=location.get("description", ""),
-                story_source=({"theme": hunt.game_type, "url": location["story_url"]}
-                              if location.get("story_url") else None),
+                description=_stored_description(location, hunt.game_type),
                 clues=location.get("clues", []),
                 hunt=hunt
             )
