@@ -36,16 +36,30 @@ def test_dense_neighborhood_uses_compact_table_once(loop):
                                       return_to_start=loop, max_meters=1609, walking_cache=cache)
     assert len(result) == 4
     assert lookup.call_count == 1
-    assert len(lookup.call_args.args[0]) == 13
+    assert len(lookup.call_args.args[0]) == 10
+
+
+def test_busy_city_fallback_stays_within_100_pairs():
+    def backup(url, **options):
+        body = options["json"]
+        n = len(body["sources"])
+        assert n * len(body["targets"]) <= 100
+        return fallback_table([[abs(i - j) * .05 for j in range(n)] for i in range(n)])
+
+    with patch.object(selection.providers, "_resume", {}), \
+            patch("requests.get", side_effect=requests.Timeout()), patch("requests.post", side_effect=backup) as post:
+        chosen = selection.choose_round_trip(sites(63), 4, game._distance_meters, (ORIGIN, 1609, {}, True))
+    assert len(chosen) == 4
+    post.assert_called_once()
 
 
 @pytest.mark.parametrize("expanded_fails", [False, True])
 def test_barriers_expand_search_and_preserve_a_verified_partial_walk(expanded_fails):
     def matrix(points):
-        if len(points) > 13 and expanded_fails:
+        if len(points) > 10 and expanded_fails:
             raise selection.WalkingDistancesUnavailable()
         rows = walking_fixture(points)
-        for i in range(3, 13):
+        for i in range(3, 10):
             for j in range(len(points)):
                 rows[i][j] = rows[j][i] = math.inf
         return rows
@@ -56,7 +70,7 @@ def test_barriers_expand_search_and_preserve_a_verified_partial_walk(expanded_fa
                                              (ORIGIN, 1609, cache, True))
         result = selection.order_open(*ORIGIN, chosen, game._distance_meters, return_to_start=True,
                                       max_meters=1609, walking_cache=cache)
-    assert [len(call.args[0]) for call in lookup.call_args_list] == [13, 61]
+    assert [len(call.args[0]) for call in lookup.call_args_list] == [10, 61]
     assert len(result) == (2 if expanded_fails else 4)
 
 

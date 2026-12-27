@@ -13,6 +13,7 @@ from . import providers, themes
 round_trip_budget = ContextVar("round_trip_budget", default=None)
 _OSRM = "https://routing.openstreetmap.de/routed-foot/table/v1/driving"
 _VALHALLA = "https://valhalla1.openstreetmap.de/sources_to_targets"
+_FALLBACK_POINTS = 10  # Public pedestrian matrices allow 100 source-target pairs.
 _LOG = logging.getLogger(__name__)
 
 
@@ -323,7 +324,7 @@ def _trip_matrix(points, cache):
         except WalkingDistancesUnavailable:
             # Keep the independent pedestrian fallback small. If a larger
             # search fails, the planner still has the first verified route.
-            if len(points) > 25:
+            if len(points) > _FALLBACK_POINTS:
                 raise
             matrix = _pedestrian_matrix(points, _VALHALLA)
         cache.update({(a, b): matrix[i][j] for i, a in enumerate(points) for j, b in enumerate(points)})
@@ -336,9 +337,9 @@ def choose_round_trip(pool, count, distance, budget, ready=()):
     order = sorted(pool, key=lambda p: (distance(origin, point(p)), -p.get("_score", 0)))[:60]
     if not order:
         return []
-    # Four stops usually need only a 13x13 table. Preserve the full window
-    # for barriers, disconnected paths and alternatives to repeat stops.
-    size = max(12, 2 * count)
+    # Include the origin in the backup router's limit. Preserve the full
+    # window for barriers, disconnected paths and alternatives to repeats.
+    size = _FALLBACK_POINTS - 1
     if len(order) <= size:
         return _plan_walk(order, count, budget, ready)
     nearby = sorted(order, key=lambda p: stop_key(p) not in ready)[:size]

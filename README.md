@@ -143,7 +143,7 @@ matching identity within 75 m to merge. Stops are more than 22.86 m apart
 and no stop has more than one neighbor within 40 m.
 
 Going the distance caps the full pedestrian route, including the return
-leg for round trips. For up to six stops the planner starts with 12 nearby
+leg for round trips. The planner starts with up to nine nearby
 candidates and can expand to 60. It sends the origin and candidate coordinates
 to the [OSRM foot router](https://routing.openstreetmap.de/about.html).
 If a small table fails, it can send those coordinates to the
