@@ -68,6 +68,107 @@ async function visibleControls(page, selectors) {
 
 const toolbar = [".panel-toggle", ".unit-toggle", ".timer-toggle", ".clock-out"];
 const mapButtons = [".leaflet-control-zoom-in", ".leaflet-control-zoom-out", ".locate-button"];
+
+async function checkReveal(page) {
+    const changes = [];
+    const errors = [];
+    page.on("pageerror", error => errors.push(error.message));
+    const wiki = "https://en.wikipedia.org/wiki/Meeting_House";
+    const account = "https://archive.example.org/hall";
+    const places = [
+        { ...stops[1], id: 1, description: "A meeting house for local organizers.", story_url: wiki },
+        { ...stops[0], id: 2, description: "An early concert hall.", story_url: account },
+        { ...stops[1], id: 3, name: "Hall 3", latitude: 41.95, description: "An old courthouse.",
+            story_url: "https://archive.example.org/courthouse" },
+    ];
+    const progress = { completed_stop_ids: [], current_stop_index: 0, score: 0, unlocked_clue_level: 1 };
+    await page.route("**/progress", route => {
+        if (route.request().method() === "PATCH") {
+            const change = route.request().postDataJSON();
+            changes.push(change);
+            Object.assign(progress, change);
+            if (change.discovered_stop_id) {
+                progress.completed_stop_ids.push(change.discovered_stop_id);
+                progress.current_stop_index++;
+            }
+        }
+        return route.fulfill({ json: { hunt: { ...hunt, num_sites: 3 }, stops: places, progress } });
+    });
+    await page.reload();
+    const next = page.getByRole("button", { name: "Next clue" });
+    const crack = page.getByRole("button", { name: "Crack the case" });
+    const dialog = page.getByRole("dialog");
+    const confirm = dialog.getByRole("button", { name: "Reveal & Move On" });
+    const story = page.locator(".hunt-content .stop-story");
+    const current = n => page.locator(`.current-pin img[src$="Current-0${n}.png"]`);
+    await current(1).waitFor();
+    for (let n = 1; n <= 3; n++) {
+        await page.getByText(`Clue ${n} of 3`).waitFor();
+        if (n > 1) assert.match(await page.locator(".single-clue p").innerText(), /Unlock within/);
+        await next.click();
+    }
+    assert.equal(await page.locator(".clue-dots span").count(), 4);
+    assert.ok(await page.locator(".clue-dots span:last-child.active").isVisible());
+    assert.ok(await next.isDisabled());
+    assert.equal(await story.count(), 0);
+    assert.equal(await crack.locator("img").count(), 2);
+    await crack.tap();
+    await dialog.getByRole("button", { name: "Keep Looking" }).tap();
+    assert.ok(await crack.isVisible());
+    assert.ok(await current(1).isVisible());
+    assert.equal(await story.count(), 0);
+    assert.deepEqual(changes, []);
+    await crack.tap();
+    await page.keyboard.press("Escape");
+    await dialog.waitFor({ state: "hidden" });
+    await page.getByRole("button", { name: "Previous clue" }).tap();
+    await page.getByText("Clue 3 of 3").waitFor();
+    await page.locator(".single-clue").evaluate(card => {
+        for (const [type, x] of [["touchstart", 220], ["touchend", 30]]) {
+            const event = new Event(type, { bubbles: true });
+            const point = { clientX: x, clientY: 100 };
+            Object.assign(event, { touches: type === "touchstart" ? [point] : [], changedTouches: [point] });
+            card.dispatchEvent(event);
+        }
+    });
+    await crack.tap();
+    await confirm.tap();
+    await current(2).waitFor();
+    await page.getByText("Clue 1 of 3").waitFor();
+    assert.match(await story.innerText(), /meeting house for local organizers/);
+    assert.equal(await story.locator("a").getAttribute("href"), wiki);
+    assert.equal(await story.locator("a").getAttribute("rel"), "noopener noreferrer");
+    assert.equal(await story.locator("a").getAttribute("target"), "_blank");
+    await page.context().route(wiki, route => route.fulfill({ body: "Story" }));
+    const popup = page.waitForEvent("popup");
+    await story.locator("a").click();
+    const tab = await popup;
+    assert.equal(await tab.evaluate(() => window.opener), null);
+    await tab.close();
+    assert.ok(await current(2).isVisible());
+    await page.getByRole("button", { name: "Press to reveal location details" }).tap();
+    await current(3).waitFor();
+    assert.equal(await story.locator("a").getAttribute("href"), account);
+    for (let n = 0; n < 3; n++) await next.click();
+    await crack.tap();
+    await dialog.getByText(/finish the hunt/).waitFor();
+    await confirm.tap();
+    await page.getByText("Hunt complete").waitFor();
+    assert.equal(await page.locator(".current-pin").count(), 0);
+    assert.match(await story.first().innerText(), /old courthouse/);
+    assert.equal(await story.first().locator("a").getAttribute("href"), places[2].story_url);
+    assert.equal(await page.locator(".score-card strong").innerText(), "100");
+    await page.reload();
+    await page.getByText("Hunt complete").waitFor();
+    assert.equal(await story.locator("a").count(), 3);
+    assert.deepEqual(changes.filter(c => c.discovered_stop_id), [
+        { discovered_stop_id: 1, score: 0, unlocked_clue_level: 1, is_complete: false },
+        { discovered_stop_id: 2, score: 100, unlocked_clue_level: 1, is_complete: false },
+        { discovered_stop_id: 3, score: 100, unlocked_clue_level: 1, is_complete: true },
+    ]);
+    assert.deepEqual(errors, []);
+}
+
 for (const [engine, executablePath] of [[webkit, process.env.WEBKIT_PATH], [chromium, process.env.CHROME_PATH]]) {
     const browser = await engine.launch({executablePath, timeout: 12000});
     try {
@@ -137,6 +238,12 @@ for (const [engine, executablePath] of [[webkit, process.env.WEBKIT_PATH], [chro
         await phone.locator('[aria-label="Next clue"]').click();
         await phone.locator('[aria-label="Next clue"]').click();
         await phone.locator(".nudge-toggle").click();
+        await phone.getByRole("button", { name: "Next clue" }).tap();
+        assert.equal(await phone.locator(".nudge-toggle").count(), 0);
+        await phone.getByRole("button", { name: "Crack the case" }).tap();
+        await phone.getByRole("button", { name: "Keep Looking" }).tap();
+        await phone.getByRole("button", { name: "Previous clue" }).tap();
+        assert.equal(await phone.locator(".nudge-text").innerText(), stops[0].final_nudge);
         for (const [width, height] of [[390,844], [844,390], [320,568], [568,320], [375,720], [390,844]]) {
             await phone.setViewportSize({width, height});
             await visibleControls(phone, [...toolbar, ...mapButtons]);
@@ -147,17 +254,19 @@ for (const [engine, executablePath] of [[webkit, process.env.WEBKIT_PATH], [chro
             await phone.locator(".leaflet-control-zoom-out").tap();
             await phone.locator(".panel-toggle").tap();
         }
+        await checkReveal(phone);
         await phone.route("**/progress", route => route.fulfill({ json: {
             hunt, stops: [
-                { ...stops[0], description: "Public account · https://en.wikipedia.org/?curid=123" },
-                { ...stops[1], description: "https://example.net/?curid=555" },
+                { ...stops[0], story_url: "https://en.wikipedia.org/?curid=123" },
+                { ...stops[1], description: "Old story · https://en.wikipedia.org/?curid=555", story_url: "javascript:alert(1)" },
             ],
             progress: { completed_stop_ids: [0, 1], current_stop_index: 1, score: 200, unlocked_clue_level: 3 },
         } }));
         await phone.reload();
         await phone.locator(".score-card").waitFor();
+        assert.equal(await phone.locator(".stop-story").first().locator("a, img").count(), 0);
         assert.deepEqual(await phone.locator(".hunt-content a").evaluateAll(nodes => nodes.map(a => a.href)), [
-            "https://en.wikipedia.org/?curid=123", "https://en.wikipedia.org/w/index.php?search=Hall%201",
+            "https://en.wikipedia.org/?curid=123",
         ]);
         await phone.close();
         console.log(engine.name(), "passed");

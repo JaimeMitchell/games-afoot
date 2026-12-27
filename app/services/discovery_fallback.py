@@ -93,7 +93,7 @@ def wiki_search(query, area, *, center=None, radius=1600):
         search = f"{query} nearcoord:{km}km,{lat},{lon}"
 
     data = get(WIKI, {'action':'query','generator':'search','gsrsearch':search,
-        'gsrlimit':15,'gsrnamespace':0,'prop':'coordinates|extracts|description',
+        'gsrlimit':15,'gsrnamespace':0,'prop':'coordinates|extracts|description|info','inprop':'url',
         'exintro':1,'explaintext':1,'exlimit':'max','format':'json'})
     rows = []
     for p in data.get('query',{}).get('pages',{}).values():
@@ -102,7 +102,7 @@ def wiki_search(query, area, *, center=None, radius=1600):
         c = p['coordinates'][0]
         rows.append(dict(name=p['title'],latitude=c['lat'],longitude=c['lon'],tags={},source='wikipedia',
             public_id='wikipedia/'+str(p['pageid']),summary=p['extract'][:4000],description=p.get('description',''),
-            url='https://en.wikipedia.org/?curid='+str(p['pageid']), attribution='Wikipedia contributors',license='CC-BY-SA-4.0'))
+            url=p.get('fullurl', ''), attribution='Wikipedia contributors',license='CC-BY-SA-4.0'))
     return rows
 
 
@@ -456,7 +456,7 @@ def geographic_wikipedia(origin, radius, *, deadline=None):
         "ggsradius": radius,
         "ggslimit": 50,
         "ggsnamespace": 0,
-        "prop": "coordinates|extracts|description",
+        "prop": "coordinates|extracts|description|info", "inprop": "url",
         "exintro": 1,
         "explaintext": 1,
         "exlimit": "max",
@@ -507,7 +507,7 @@ def geographic_wikipedia(origin, radius, *, deadline=None):
             public_id="wikipedia/" + str(page["pageid"]),
             summary=page["extract"][:4000],
             description=page.get("description", ""),
-            url="https://en.wikipedia.org/?curid=" + str(page["pageid"]),
+            url=page.get("fullurl", ""),
             attribution="Wikipedia contributors",
             license="CC-BY-SA-4.0",
         ))
@@ -523,7 +523,7 @@ def article_evidence(page_id):
     payload = get(WIKI, {
         "action": "query",
         "pageids": str(page_id),
-        "prop": "extracts",
+        "prop": "extracts|info", "inprop": "url",
         "explaintext": 1,
         "format": "json"
     })
@@ -535,7 +535,7 @@ def article_evidence(page_id):
     return {
         "title": page.get("title", ""),
         "text": page.get("extract", ""),
-        "url": f"https://en.wikipedia.org/?curid={page_id}",
+        "url": page.get("fullurl", ""),
         "attribution": "Wikipedia contributors",
         "license": "CC-BY-SA-4.0"
     }
@@ -784,7 +784,7 @@ def recover_named_articles(records, *, limit=20):
         return
     try:
         data = get(WIKI, {"action": "query", "titles": "|".join(rows[0]["name"] for rows in targets.values()),
-                          "prop": "coordinates|extracts|description", "exintro": 1,
+                          "prop": "coordinates|extracts|description|info", "inprop": "url", "exintro": 1,
                           "explaintext": 1, "exlimit": "max", "format": "json"})
     except (requests.RequestException, ValueError):
         return
@@ -805,7 +805,7 @@ def recover_named_articles(records, *, limit=20):
                 continue
             ident = str(page["pageid"])
             evidence = {"source": "wikipedia", "public_id": "wikipedia/"+ident,
-                        "url": "https://en.wikipedia.org/?curid="+ident,
+                        "url": page.get("fullurl", ""),
                         "summary": page["extract"][:4000], "attribution": "Wikipedia contributors",
                         "license": "CC-BY-SA-4.0"}
             row["wikipedia_page_id"] = ident

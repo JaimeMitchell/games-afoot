@@ -161,13 +161,48 @@ function localizeClue(text, unit) {
     return String(text).replace(/\[\[m:(\d+)\]\]/g, (_, meters) => formatDistance(Number(meters), unit));
 }
 
-function FoundStopLink({ location }) {
-    // Never open arbitrary URLs from source prose or reveal an upcoming stop.
-    const article = location.description.match(/https:\/\/en\.wikipedia\.org\/(?:\?curid=\d+|wiki\/[\w%().~-]+)$/)?.[0];
-    const search = "https://en.wikipedia.org/w/index.php?search=" + encodeURIComponent(location.name);
-    return <a href={article || search} target="_blank" rel="noopener noreferrer" style={{ textDecoration: "underline" }}>
-        {location.name} · {article ? "Wikipedia" : "Search Wikipedia"}
-    </a>;
+function StopStory({ location, compact = false, onDismiss }) {
+    // Legacy descriptions include raw citations and generated searches. Only
+    // the separate, theme-checked field can become a link.
+    const description = location.description.split(" · ").filter(part => !/^https?:\/\//i.test(part)).join(" · ");
+    const url = location.story_url;
+    return (
+        <article className="stop-story">
+            {url && <a className="story-link" href={url} target="_blank" rel="noopener noreferrer"
+                aria-label={`Read the story of ${location.name} (opens in a new tab)`}>
+                <img src="/brand/case/story.webp" alt="" width="56" height="56" />
+            </a>}
+            <div>
+                <strong>{location.name}</strong>
+                {!compact && description && <p>{description}</p>}
+            </div>
+            {onDismiss && <button type="button" aria-label="Dismiss stop details" onClick={onDismiss}>×</button>}
+        </article>
+    );
+}
+
+function RevealCard({ finalStop, onConfirm }) {
+    const dialog = useRef(null);
+    return (
+        <>
+            <button type="button" className="primary-button crack-case" aria-haspopup="dialog"
+                onClick={() => dialog.current.showModal()}>
+                <img src="/brand/case/cracked-lens.webp" alt="" width="64" height="64" />
+                <img src="/brand/case/file.webp" alt="" width="56" height="56" />
+                Crack the case
+            </button>
+            <dialog className="reveal-dialog" ref={dialog} aria-labelledby="reveal-title" aria-describedby="reveal-info">
+                <h2 id="reveal-title">Reveal this stop and {finalStop ? "finish the hunt" : "move on"}?</h2>
+                <p id="reveal-info">You’ll see the place’s details and skip this stop without earning points.</p>
+                <button type="button" className="keep-looking" onClick={() => dialog.current.close()}>Keep Looking</button>
+                <button type="button" className="primary-button" onClick={() => {
+                    if (!dialog.current.open) return;
+                    dialog.current.close();
+                    onConfirm();
+                }}>Reveal &amp; Move On</button>
+            </dialog>
+        </>
+    );
 }
 
 function normalizeLocations(payload) {
@@ -182,6 +217,8 @@ function normalizeLocations(payload) {
         latitude: Number(row.latitude ?? row["location lat"]),
         longitude: Number(row.longitude ?? row["location long"]),
         description: row.description ?? row["location description"] ?? "",
+        story_url: typeof row.story_url === "string" && /^https:\/\/(?:[a-z0-9-]+\.)+[a-z]{2,}(?:[/?#][^\s\\]*)?$/i.test(row.story_url)
+            ? row.story_url : null,
         clues: Array.isArray(row.clues ?? row["location clues"])
             ? row.clues ?? row["location clues"]
             : [],
@@ -780,11 +817,24 @@ function App() {
     const unlockedClues = Math.max(1, nearbyClues, savedClueLevel);
     const [cluePage, setCluePage] = useState(0);
     const [showNudge, setShowNudge] = useState(false);
+    const [recentStop, setRecentStop] = useState(null);
+    const swipeStart = useRef(null);
     useEffect(() => {
         setCluePage(0);
         setShowNudge(false);
     }, [activeIndex, huntId]);
     const totalHints = activeLocation?.clues.filter(Boolean).length ?? 0;
+    const revealPage = cluePage === totalHints;
+    const swipeClue = (event) => {
+        const start = swipeStart.current;
+        swipeStart.current = null;
+        if (!start || event.touches.length) return;
+        const end = event.changedTouches[0];
+        const dx = end.clientX - start.clientX;
+        if (Math.abs(dx) >= 40 && Math.abs(dx) > Math.abs(end.clientY - start.clientY)) {
+            setCluePage(page => Math.max(0, Math.min(totalHints, page + (dx < 0 ? 1 : -1))));
+        }
+    };
     const visibleHints = activeLocation?.clues.slice(0, unlockedClues).filter(Boolean).length ?? 0;
     const isComplete = phase === "hunt" && visited.length === locations.length;
 
@@ -1238,14 +1288,16 @@ function App() {
         }
     };
 
-    const completeStop = (confirmDrift = false) => {
-        if (deleting.current || !activeLocation || !(confirmDrift ? isInGpsFallback : isNear)) return;
+    const completeStop = ({ skip = false, confirmDrift = false } = {}) => {
+        if (deleting.current || !activeLocation) return;
+        if (!skip && !(confirmDrift ? isInGpsFallback : isNear)) return;
         if (visited.includes(activeIndex)) return;
 
         const nextVisited = [...visited, activeIndex];
-        const nextScore = nextVisited.length * 100;
+        const nextScore = score + (skip ? 0 : 100);
         const finished = nextVisited.length === locations.length;
         setVisited(nextVisited);
+        setRecentStop(activeLocation);
         setScore(nextScore);
         setSavedClueLevel(1);
         if (activeIndex < locations.length - 1) {
@@ -1296,6 +1348,7 @@ function App() {
         setPlaceChoices(null);
         setOffer(null);
         setLocations([]);
+        setRecentStop(null);
         clearActiveHuntId();
         setVisited([]);
         setScore(0);
@@ -1574,27 +1627,38 @@ function App() {
                                     <div className="score-card">
                                         <span>SCORE</span>
                                         <strong>{score}</strong>
-                                        <small>{visited.length} stops found</small>
+                                        <small>{visited.length} stops {score === visited.length * 100 ? "found" : "resolved"}</small>
                                     </div>
-                                    {locations.map(location => <p key={location.id}><FoundStopLink location={location} /></p>)}
+                                    {activeLocation && <StopStory location={activeLocation} />}
+                                    {locations.filter(location => location !== activeLocation).map(location =>
+                                        <StopStory key={location.id} location={location} compact />)}
                                     <button className="primary-button" type="button" disabled={busy} onClick={resetHunt}>
                                         New Hunt <span aria-hidden="true">→</span>
                                     </button>
                                 </>
                             ) : activeLocation && (
                                 <>
+                                    {recentStop && <StopStory location={recentStop} onDismiss={() => setRecentStop(null)} />}
                                     <p className="distance-readout live-proximity" aria-live="off" style={{color: !playerPosition ? "inherit" : activeDistance * 3.28084 <= 50 ? "#24834b" : activeDistance * 3.28084 <= 200 ? "#9b7500" : "#c43c35"}}>
                                         {playerPosition ? `Location ${activeIndex + 1} is ${formatDistance(activeDistance, unit)} ${activeDistance > 0 ? bearingLabel(playerPosition, activeLocation) + " " : ""}from you` : "Waiting for your location"}
                                     </p>
-                                    <section className="clue-card single-clue" aria-label="Your clues">
+                                    <section className="clue-card single-clue" aria-label="Your clues"
+                                        onTouchStart={event => {
+                                            swipeStart.current = event.touches.length === 1 && !event.target.closest("dialog")
+                                                ? event.touches[0] : null;
+                                        }}
+                                        onTouchCancel={() => { swipeStart.current = null; }} onTouchEnd={swipeClue}>
                                         <div className="card-kicker"><span>YOUR CLUES</span><div className="clue-nav">
                                             <button type="button" aria-label="Previous clue" disabled={cluePage === 0} onClick={() => setCluePage(p => p - 1)}>‹</button>
-                                            <span>Clue {Math.min(cluePage + 1, totalHints)} of {totalHints}</span>
-                                            <button type="button" aria-label="Next clue" disabled={cluePage + 1 >= totalHints} onClick={() => setCluePage(p => p + 1)}>›</button>
+                                            <span>{revealPage ? "Reveal" : `Clue ${cluePage + 1} of ${totalHints}`}</span>
+                                            <button type="button" aria-label="Next clue" disabled={revealPage} onClick={() => setCluePage(p => p + 1)}>›</button>
                                         </div></div>
-                                        <div className="clue-dots" aria-hidden="true">{Array.from({length: totalHints}, (_, i) => <span key={i} className={i === cluePage ? "active" : ""} />)}</div>
-                                        {!totalHints ? <p>No clues available for this stop.</p> : <p>{cluePage < visibleHints ? localizeClue(activeLocation.clues.filter(Boolean)[cluePage], unit) : `Unlock within ${formatDistance([1200, 400, 120][cluePage] ?? 120, unit)}.`}</p>}
-                                        {activeLocation.final_nudge && totalHints > 0 && cluePage + 1 >= totalHints && visibleHints >= totalHints && (
+                                        <div className="clue-dots" aria-hidden="true">{Array.from({length: totalHints + 1}, (_, i) => <span key={i} className={i === cluePage ? "active" : ""} />)}</div>
+                                        {!totalHints && <p>No clues available for this stop.</p>}
+                                        {revealPage ? <RevealCard finalStop={activeIndex === locations.length - 1}
+                                            onConfirm={() => completeStop({ skip: true })} /> :
+                                            <p>{cluePage < visibleHints ? localizeClue(activeLocation.clues.filter(Boolean)[cluePage], unit) : `Unlock within ${formatDistance([1200, 400, 120][cluePage] ?? 120, unit)}.`}</p>}
+                                        {activeLocation.final_nudge && cluePage + 1 === totalHints && visibleHints >= totalHints && (
                                             <div className="final-nudge">
                                                 <button type="button" className="nudge-toggle" onClick={() => setShowNudge(v => !v)}>
                                                     {showNudge ? "Hide final nudge" : "Need a final nudge?"}
@@ -1602,7 +1666,7 @@ function App() {
                                                 {showNudge && <p className="nudge-text">{localizeClue(activeLocation.final_nudge, unit)}</p>}
                                             </div>
                                         )}
-                                        {isNear && <button className="primary-button" type="button" onClick={() => completeStop()}>Press to reveal location details</button>}
+                                        {isNear && (!revealPage || !totalHints) && <button className="primary-button" type="button" onClick={() => completeStop()}>Press to reveal location details</button>}
                                     </section>
 
                                 </>
@@ -1659,7 +1723,7 @@ function App() {
                                         icon={stopIcon("Found", index + 1)}
                                     >
                                         <Tooltip>{location.name}</Tooltip>
-                                        <Popup><FoundStopLink location={location} /></Popup>
+                                        <Popup><StopStory location={location} /></Popup>
                                     </Marker>
                                 );
                             }

@@ -12,7 +12,8 @@ if (process.env.VERCEL_ENV === "production") {
       SET LOCAL statement_timeout = '15s';
       SELECT pg_advisory_xact_lock(79501422);
       SELECT id,start_latitude,start_longitude,distance,num_sites,game_type FROM hunt LIMIT 0;
-      SELECT id,hunt_id,name,latitude,longitude,description,clues FROM location LIMIT 0;
+      ALTER TABLE location ADD COLUMN IF NOT EXISTS story_source json;
+      SELECT id,hunt_id,name,latitude,longitude,description,clues,story_source FROM location LIMIT 0;
       CREATE TABLE IF NOT EXISTS progress (
         id serial PRIMARY KEY, hunt_id integer UNIQUE NOT NULL REFERENCES hunt(id) ON DELETE CASCADE,
         current_stop_index integer NOT NULL, unlocked_clue_level integer NOT NULL,

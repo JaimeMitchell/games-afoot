@@ -617,7 +617,7 @@ details[open] .card-kicker::after { transform: rotate(225deg); }
 
 .gps-field-button { border: 0; background: transparent; cursor: pointer; padding: 4px; flex-shrink: 0; }
 .live-proximity { text-align: center; font: 600 13px var(--sans, inherit); margin: 8px 0; }
-.single-clue { padding: 12px; }
+.single-clue { padding: 12px; touch-action: pan-y pinch-zoom; }
 .clue-nav { display: flex; align-items: center; gap: 6px; }
 .clue-nav button { min-width: 44px; min-height: 44px; background: transparent; border: 0; color: var(--signal-dark); font-size: 22px; cursor: pointer; padding: 2px 6px; }
 .clue-nav button:disabled { opacity: .35; }
@@ -654,6 +654,39 @@ details[open] .card-kicker::after { transform: rotate(225deg); }
 .single-clue .primary-button { justify-content: center; background: white; color: var(--signal-dark); border: 1px solid var(--signal-dark); border-radius: 8px; font-size: .85rem; }
 .single-clue .primary-button:disabled { background: white; color: var(--signal-dark); }
 .single-clue .primary-button:hover:not(:disabled) { background: var(--map-wash); }
+.single-clue .crack-case { padding: 8px; font-size: 1rem; -webkit-tap-highlight-color: transparent; }
+.single-clue .crack-case:active { background: var(--map-wash); }
+.crack-case img + img { margin: 0 10px 0 -6px; }
+.reveal-dialog {
+    width: min(360px, calc(100% - 32px));
+    max-height: calc(100dvh - 32px);
+    padding: 24px;
+    border: 0;
+    border-radius: 16px;
+    box-shadow: var(--shadow-float);
+    color: var(--ink);
+}
+.reveal-dialog::backdrop { background: #061f30a3; }
+.reveal-dialog h2 { margin: 0; color: var(--signal-dark); font-size: 1.4rem; text-wrap: balance; }
+.reveal-dialog p { line-height: 1.5; }
+.reveal-dialog .keep-looking {
+    width: 100%;
+    min-height: 44px;
+    border: 0;
+    background: transparent;
+    color: var(--signal-dark);
+    font-weight: 600;
+}
+.single-clue .reveal-dialog .primary-button { background: var(--signal); color: white; font-size: 1rem; }
+.single-clue .reveal-dialog .primary-button:hover:not(:disabled) { background: var(--signal-dark); }
+.stop-story { display: flex; align-items: flex-start; gap: 10px; overflow-wrap: anywhere; }
+.hunt-content .stop-story { padding: 10px 0; border-bottom: 1px solid var(--line); }
+.stop-story strong { color: var(--signal-dark); }
+.stop-story p, .leaflet-popup-content .stop-story p { margin: 5px 0 0; line-height: 1.45; font-size: .9rem; }
+.stop-story button { margin-left: auto; min-width: 44px; height: 44px; border: 0; background: transparent; font-size: 24px; color: var(--signal-dark); }
+.story-link { display: block; flex: none; border-radius: 8px; }
+.story-link img { display: block; }
+.story-link:hover, .story-link:focus-visible { background: var(--map-wash); }
 @media (max-width: 760px), (max-width: 960px) and (pointer: coarse) {
     .topbar-actions:has(.hunt-toolbar-end) { gap: 4px; }
     .topbar-actions:has(.hunt-toolbar-end) > button { flex: 0 1 auto; font-size: .8rem; padding: 4px; }

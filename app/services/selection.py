@@ -53,7 +53,7 @@ def identities(p):
 
 def public_evidence(record):
     fields = (
-        "source", "public_id", "url", "website",
+        "source", "public_id", "url", "wikipedia_url", "website",
         "heritage_url", "account_url", "summary",
         "description", "overview", "website_evidence",
         "website_evidence_url", "documentary_evidence", "websites", "attribution", "license"

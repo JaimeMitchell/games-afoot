@@ -1,4 +1,5 @@
 import unittest
+from unittest.mock import patch
 
 from app import create_app
 from app.db import db
@@ -57,6 +58,33 @@ class ProgressRouteTests(unittest.TestCase):
                 "updated_at": response.json["progress"]["updated_at"],
             },
         )
+
+    def test_generated_story_survives_resolution_and_resume_only_for_its_theme(self):
+        body = dict(start_latitude="10", start_longitude="20", distance="1",
+                    num_sites="2", game_type="Black History")
+        hunt_id = self.client.post("/api/hunts", json=body).json["id"]
+        path = f"/hunts/{hunt_id}"
+        url = "https://www.nps.gov/places/african-meeting-house.htm"
+        places = [dict(name="Meeting House", story_url=url),
+                  dict(name="Hall", description="Old citation · https://en.wikipedia.org/wiki/Hall")]
+        with patch("app.routes.game_routes.generate_locations", return_value=places):
+            self.assertEqual(self.client.post(path + "/generate_locations", json={}).status_code, 201)
+        stops = self.client.get(path + "/locations").json["Locations"]
+        self.assertEqual([s["story_url"] for s in stops], [url, None])
+        progress_path = "/api" + path + "/progress"
+        for index, stop in enumerate(stops):
+            response = self.client.patch(progress_path, json={
+                "discovered_stop_id": stop["location id"], "score": 0,
+                "unlocked_clue_level": 1, "is_complete": index == 1,
+            })
+            self.assertEqual(response.status_code, 200)
+            saved = self.client.get(progress_path).json
+            self.assertEqual([s["story_url"] for s in saved["stops"]], [url, None])
+            self.assertEqual(saved["progress"]["current_stop_index"], index + 1)
+            self.assertEqual(saved["progress"]["completed_stop_ids"], [s["location id"] for s in stops[:index+1]])
+            self.assertEqual(saved["progress"]["is_complete"], index == 1)
+        self.assertEqual(self.client.put(path, json={"game_type": "Green Spaces"}).status_code, 200)
+        self.assertIsNone(self.client.get(progress_path).json["stops"][0]["story_url"])
 
     def test_get_and_patch_progress(self):
         created = self.client.post(

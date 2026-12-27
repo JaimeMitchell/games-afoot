@@ -142,6 +142,7 @@ def _progress_payload(hunt):
         "stops": [
             {
                 **location.to_dict(),
+                "story_url": location.story_url_for(hunt.game_type),
                 "clues": playable_clues(location.clues),
                 "final_nudge": compose_final_nudge_for_location(
                     location.name, location.description, playable_clues(location.clues)
@@ -295,6 +296,7 @@ def get_hunt(char_id):
             "location lat": location.latitude,
             "location long": location.longitude,
             "location description": location.description,
+            "story_url": location.story_url_for(hunt.game_type),
             "location clues": safe_clues,
             "final_nudge": compose_final_nudge_for_location(
                 location.name, location.description, safe_clues
@@ -369,6 +371,8 @@ def add_locations(char_id):
                 latitude=str(location.get("latitude", "")),
                 longitude=str(location.get("longitude", "")),
                 description=location.get("description", ""),
+                story_source=({"theme": hunt.game_type, "url": location["story_url"]}
+                              if location.get("story_url") else None),
                 clues=location.get("clues", []),
                 hunt=hunt
             )

@@ -182,7 +182,7 @@ def test_boston_six_stops_with_no_live_discovery_or_inference(local_hunts, theme
 def test_same_boston_site_uses_the_right_source(local_hunts, theme, wanted, source):
     stop, = game.generate_places(42.36, -71.05611, .1, 1, theme)
     assert stop["name"] == "Faneuil Hall"
-    assert wanted in stop["description"] and source in stop["description"]
+    assert wanted in stop["description"] and source in stop["story_url"]
     assert wanted in local_hunts.call_args.args[0][0]["_clue_article"]
 
 

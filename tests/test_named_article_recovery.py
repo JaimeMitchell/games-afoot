@@ -7,12 +7,13 @@ class NamedArticleRecoveryTests(unittest.TestCase):
         rows = [{'name':'Example Hall','latitude':40,'longitude':-75},
                 {'name':'Example Hall','latitude':41,'longitude':-75}]
         data = {'query':{'pages':{'1':{'title':'Example Hall','pageid':1,
+                'fullurl':'https://en.wikipedia.org/wiki/Example_Hall',
                 'coordinates':[{'lat':40,'lon':-75}], 'extract':'Documented history.'}}}}
         with patch.object(d,'get',return_value=data):
             d.recover_named_articles(rows)
         self.assertEqual(rows[0]['wikipedia_page_id'],'1')
         self.assertNotIn('wikipedia_page_id',rows[1])
-        self.assertEqual(rows[0]['evidence_sources'][0]['url'],'https://en.wikipedia.org/?curid=1')
+        self.assertEqual(rows[0]['evidence_sources'][0]['url'],'https://en.wikipedia.org/wiki/Example_Hall')
 
     def test_paragraph_boundaries_preserved(self):
         parser = w.Text()

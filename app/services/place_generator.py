@@ -8,7 +8,7 @@ import time
 from contextvars import ContextVar
 from difflib import SequenceMatcher
 from itertools import combinations, islice
-from urllib.parse import quote, unquote
+from urllib.parse import unquote, urlsplit
 
 import requests
 
@@ -395,7 +395,7 @@ def find_wikipedia_places(latitude, longitude, radius_meters, count):
                 "ggsradius": min(radius_meters, 10000),
                 "ggslimit": min(50, max(10, count * 4)),
                 "colimit": "max",
-                "prop": "coordinates|extracts|description",
+                "prop": "coordinates|extracts|description|info", "inprop": "url",
                 "exintro": "1",
                 "explaintext": "1",
                 "exlimit": "max",
@@ -433,6 +433,7 @@ def find_wikipedia_places(latitude, longitude, radius_meters, count):
             "tags": {},
             "distance": distance,
             "wikipedia_page_id": page.get("pageid"),
+            "wikipedia_url": page.get("fullurl"),
             "summary": (page.get("extract") or "").strip(),
             "description": (page.get("description") or "").strip(),
         })
@@ -484,7 +485,7 @@ def find_themed_wikipedia_places(
     km = max(1, math.ceil(coverage / 1000))
     local_terms = f"({terms}) nearcoord:{km}km,{center[0]:.6f},{center[1]:.6f}"
     article_options = {
-        "prop": "coordinates|extracts|description|categories",
+        "prop": "coordinates|extracts|description|categories|info", "inprop": "url",
         "colimit": "max", "cllimit": "max", "clshow": "!hidden",
         "exintro": "1", "explaintext": "1", "exlimit": "max", "exchars": 900,
     }
@@ -561,6 +562,7 @@ def find_themed_wikipedia_places(
             "description": description,
             "page_id": page.get("pageid"),
             "wikipedia_page_id": page.get("pageid"),
+            "wikipedia_url": page.get("fullurl"),
         })
 
     for page in pages.values():
@@ -957,7 +959,7 @@ def _add_wikipedia_extracts(candidates):
                 WIKIPEDIA_API_URL,
                 params={
                     "action": "query",
-                    "prop": "extracts|categories",
+                    "prop": "extracts|categories|info", "inprop": "url",
                     "clshow": "!hidden",
                     "cllimit": "max",
                     "titles": "|".join(chunk),
@@ -1002,6 +1004,7 @@ def _add_wikipedia_extracts(candidates):
                             place["categories"] = categories
                             if extract and not place.get("summary"):
                                 place["summary"] = extract
+                                place["wikipedia_url"] = page.get("fullurl")
 
 
 def _grounded_facts(place):
@@ -1992,7 +1995,7 @@ def _write_articles(places, theme):
         failed.update(keys[i] for i in pending)
     if updates:
         source_cache.exchange(updates=updates, deadline=time.monotonic() + _budget(.5))
-    return [_finish_place(p, ready[i]) for i, p in enumerate(places) if i in ready]
+    return [_finish_place(p, ready[i], theme) for i, p in enumerate(places) if i in ready]
 
 
 def _write_round(places, theme):
@@ -2050,39 +2053,76 @@ def _write_round(places, theme):
                for p in places if _clue_identity(p) in ready}
     if updates:
         source_cache.exchange(updates=updates, deadline=time.monotonic() + min(.5, _budget(1)))
-    return [_finish_place(p, ready[_clue_identity(p)]) for p in places if _clue_identity(p) in ready]
+    return [_finish_place(p, ready[_clue_identity(p)], theme) for p in places if _clue_identity(p) in ready]
 
 
-def _wiki_link(place):
-    """Use an unambiguous article identity or explicitly offer a Wikipedia search."""
-    wiki = "https://en.wikipedia.org/wiki/"
-    ids, titles = set(), set()
-    for row in [place, *(place.get("evidence_sources") or [])]:
-        if not isinstance(row, dict):
+def _story_candidates(place):
+    """Pair each publisher's URL only with the evidence that came from it."""
+    nested = [row for row in place.get("evidence_sources") or () if isinstance(row, dict)]
+    for row in [place, *nested]:
+        if row.get("verified") is False:
             continue
-        for key, prefix in (("wikipedia_page_id", ""), ("public_id", "wikipedia/"),
-                            ("url", "https://en.wikipedia.org/?curid=")):
-            value = str(row.get(key) or "")
-            if value.startswith(prefix) and re.fullmatch(r"[1-9][0-9]{0,11}", value[len(prefix):]):
-                ids.add(value[len(prefix):])
-        url = str(row.get("url") or "")
-        tag = str((row.get("tags") or {}).get("wikipedia") or "")
-        for title in (row.get("wikipedia_title"), tag[3:] if tag.startswith("en:") else "",
-                      unquote(url.removeprefix(wiki)) if url.startswith(wiki) else ""):
-            if isinstance(title, str) and title.strip() and not re.search(r"[:/#?]", title):
-                titles.add(title.strip().replace(" ", "_"))
-    if len(ids) == 1:
-        return "https://en.wikipedia.org/?curid=" + ids.pop()
-    if not ids and len(titles) == 1:
-        return wiki + quote(titles.pop(), safe="")
-    return "https://en.wikipedia.org/w/index.php?search=" + quote(place["name"], safe="")
+        yield row.get("account_url"), row.get("overview") or row.get("summary"), False
+        yield row.get("website_evidence_url"), row.get("documentary_evidence") or row.get("website_evidence"), False
+        yield row.get("heritage_url"), row.get("overview"), False
+        for account in row.get("accounts") or ():
+            if isinstance(account, dict) and account.get("verified") is not False:
+                yield account.get("url"), account.get("summary"), False
+        for record in row.get("historical_evidence") or ():
+            if (isinstance(record, dict) and record.get("scope") == "property"
+                    and row.get("public_id") and record.get("property_id") == row["public_id"]):
+                yield record.get("source_url"), record.get("passage"), False
+        # Merged records can inherit a longer summary from a different publisher.
+        # Where retained, use the original's own text instead of the merged copy.
+        wiki = row.get("wikipedia_url")
+        if not wiki and row.get("source") == "wikipedia":
+            wiki = row.get("url") or row.get("source_url")
+        if wiki and not (row is place and any(wiki in (r.get("url"), r.get("wikipedia_url")) for r in nested)):
+            yield wiki, row.get("summary") or row.get("description"), True
+        if row.get("source") in ("unesco", "nrhp", "lpc", "parks", "greenthumb", "library_of_congress"):
+            yield row.get("source_url") or row.get("url"), row.get("summary") or row.get("overview"), False
+        for item in row.get("passages") or ():
+            if (isinstance(item, dict) and item.get("verified") is not False
+                    and item.get("source") in ("library_of_congress", "wikipedia", "archival_html")):
+                yield item.get("source_url"), item.get("text"), item["source"] == "wikipedia"
 
 
-def _finish_place(place, clues):
+def _story_url(place, theme):
+    """Prefer an attached article over a matching documentary account. Never build a URL."""
+    fallback = None
+    for url, passage, wiki_only in _story_candidates(place):
+        if not isinstance(passage, str) or not passage.strip() or not isinstance(url, str):
+            continue
+        if not url.startswith("https://") or re.search(r"[\\\s\x00-\x1f\x7f]", url):
+            continue
+        try:
+            parts = urlsplit(url)
+        except ValueError:
+            continue
+        if not re.fullmatch(r"(?:[a-z0-9-]+\.)+[a-z]{2,}", parts.netloc, re.I):
+            continue
+        wiki = parts.hostname == "en.wikipedia.org"
+        if wiki:
+            article = unquote(parts.path).removeprefix("/wiki/")
+            if not ((parts.path == "/" and re.fullmatch(r"curid=[1-9]\d*", parts.query))
+                    or (parts.path.startswith("/wiki/") and article.strip() not in ("", ".", "..")
+                        and not parts.query and not re.search(r"[:/?#\\]", article))):
+                continue
+        elif wiki_only or "wikipedia." in parts.hostname or fallback:
+            continue
+        if not _relevant({"name": "", "summary": passage}, theme.strip().casefold()):
+            continue
+        if wiki:
+            return url
+        fallback = url
+    return fallback
+
+
+def _finish_place(place, clues, theme):
     place = _clue_evidence_view(place)
     name = place["name"]
     story = ""
-    account = place.get("overview") or place.get("summary")
+    account = place.get("overview") or place.get("_clue_article") or place.get("summary")
     if account:
         story = " ".join(_sentence_fragments(account)[:2])
     if place.get("site_location"):
@@ -2098,7 +2138,7 @@ def _finish_place(place, clues):
     elif place.get("account_url"):
         story += f" · {place['account_url']}"
     elif source == "wikipedia":
-        story += f" Adapted from Wikipedia contributors (CC BY-SA 4.0) · {place.get('url') or _wiki_link(place)}"
+        story += " Adapted from Wikipedia contributors (CC BY-SA 4.0)"
     elif source == "places_search":
         story += " · Google Maps · " + place.get("url", "")
     elif source == "venue" and place.get("url") and place.get("reference"):
@@ -2110,15 +2150,12 @@ def _finish_place(place, clues):
     elif source in ("greenthumb", "lpc", "parks", "nrhp"):
         story += " · " + {"greenthumb": "NYC GreenThumb", "lpc": "NYC Landmarks Preservation Commission",
                           "parks": "NYC Parks", "nrhp": "National Register of Historic Places"}[source]
-    if "_compass" in place or _article_mode.get():
-        link = _wiki_link(place)
-        if not story.endswith(link):
-            story = f"{story} · {link}" if story else link
     return {
         "name": name,
         "latitude": str(place["latitude"]),
         "longitude": str(place["longitude"]),
         "description": story,
+        "story_url": _story_url(place, theme),
         "clues": clues,
     }
 
@@ -2272,7 +2309,7 @@ def _enrich(pool):
                 updates[key] = {"overview": result}
             elif kind == "wiki":
                 for k, row in result.items():
-                    data = {f: row[f] for f in ("summary", "wikidata_description", "categories")
+                    data = {f: row[f] for f in ("summary", "wikipedia_url", "wikidata_description", "categories")
                             if row.get(f) and row.get(f) != targets[k].get(f)}
                     if data:
                         updates[k] = data
@@ -2328,7 +2365,7 @@ def _write_selected(batch, theme):
         used = set()
     for place in batch:
         if "_compass" in place and selection.stop_key(place) not in complete:
-            written.append(_finish_place(place, article_clues.geo_clues(place, used)))
+            written.append(_finish_place(place, article_clues.geo_clues(place, used), theme))
     return written
 
 
@@ -2378,7 +2415,7 @@ def _fill(pool, count, route, theme, prepared=(), reserves=()):
                     continue
                 clues = _source_clues(p, theme, set())
                 if clues:
-                    ready[selection.stop_key(p)] = _finish_place(p, clues)
+                    ready[selection.stop_key(p)] = _finish_place(p, clues, theme)
         valid = [p for p in available if selection.stop_key(p) in ready]
         if not valid:
             raise InsufficientCoverage("We couldn't verify enough details for a full set of clues. Please try again.")
@@ -2407,7 +2444,7 @@ def _fill(pool, count, route, theme, prepared=(), reserves=()):
                 continue
             clues = _source_clues(candidate, theme, set())
             if clues:
-                ready[key] = _finish_place(candidate, clues)
+                ready[key] = _finish_place(candidate, clues, theme)
                 pending.remove(key)
 
         LOGGER.warning(
@@ -2486,7 +2523,7 @@ def _catalog_stops(local, count, route, theme):
                 break
             clues = catalog_clues(place)
             if clues:
-                ready[selection.stop_key(place)] = _finish_place(place, clues)
+                ready[selection.stop_key(place)] = _finish_place(place, clues, theme)
                 valid.append(place)
         if not valid or _budget(1) <= 0:
             return []
@@ -2504,7 +2541,7 @@ def _catalog_stops(local, count, route, theme):
                 continue
             clues = catalog_clues(place)
             if clues:
-                ready[key] = _finish_place(place, clues)
+                ready[key] = _finish_place(place, clues, theme)
             else:
                 rejected.append(place)
         if not rejected:

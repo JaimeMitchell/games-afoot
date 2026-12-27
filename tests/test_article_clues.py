@@ -311,7 +311,8 @@ class VerifiedGeoFallbackTests(unittest.TestCase):
             stops = g.generate_places(41.93, -74, 1, 3, "Green Spaces")
         self.assertEqual([p["name"] for p in stops], ["Old Orchard"])
         self.model.assert_not_called()
-        self.assertIn("search=Old%20Orchard", stops[0]["description"])
+        self.assertIsNone(stops[0]["story_url"])
+        self.assertNotIn("wikipedia.org", stops[0]["description"])
         self.check_clues(stops[0])
 
     def check_clues(self, stop):
@@ -336,7 +337,8 @@ class VerifiedGeoFallbackTests(unittest.TestCase):
             stops = g.generate_places(41.93, -74, 1, 2, "Hidden History")
         self.assertEqual([p["name"] for p in stops], [first["name"], second["name"]])
         self.assertEqual(stops[0]["clues"], [h["clue"] for h in HINTS])
-        self.assertTrue(stops[0]["description"].endswith("?curid=123"))
+        self.assertIsNone(stops[0]["story_url"])
+        self.assertNotIn("curid", stops[0]["description"])
         self.check_clues(stops[1])
         self.assertNotIn("Cantine", " ".join(stops[1]["clues"]))
         self.assertEqual(self.model.call_count, 2)
@@ -368,10 +370,59 @@ class VerifiedGeoFallbackTests(unittest.TestCase):
         self.assertIn("N 41° 56.02′, W 73° 59.81′", clues[2])
         self.assertIsNone(compose_final_nudge_for_location(place["name"], "", clues))
 
-    def test_wiki_links_never_trust_unrelated_hosts_or_ambiguous_ids(self):
-        link = self.g._wiki_link
-        place = {"name": "A & B", "url": "https://example.net/?curid=123"}
-        self.assertEqual(link(place), "https://en.wikipedia.org/w/index.php?search=A%20%26%20B")
-        self.assertTrue(link(dict(place, tags={"wikipedia": "en:City Hall"})).endswith("/wiki/City_Hall"))
-        sources = [{"public_id": "wikipedia/123"}, {"wikipedia_page_id": 456}]
-        self.assertEqual(link(dict(place, evidence_sources=sources)), link(place))
+    def test_story_prefers_only_the_article_matching_the_selected_theme(self):
+        wiki = "https://en.wikipedia.org/wiki/African_Meeting_House"
+        archive = "https://www.nps.gov/places/african-meeting-house.htm"
+        place = dict(name="African Meeting House", account_url=archive,
+                     overview="African American residents hosted meetings on abolition and women's rights.",
+                     evidence_sources=[dict(source="wikipedia", url=wiki, kind="full_article",
+                                            summary="African American residents built this church in 1806.")])
+        self.assertEqual(self.g._story_url(place, "Black History"), wiki)
+        self.assertEqual(self.g._story_url(place, "Women's History"), archive)
+        self.assertIsNone(self.g._story_url(place, "Green Spaces"))
+
+    def test_story_falls_back_to_a_matching_clue_source(self):
+        page = "https://example.org/community"
+        place = dict(KINGSTON, evidence_sources=[
+            dict(website_evidence_url="https://example.org/news", documentary_evidence="A new garden opened."),
+            dict(website_evidence_url=page, documentary_evidence="The venue hosted queer artists and drag shows."),
+        ])
+        self.assertEqual(self.g._story_url(place, "LGBTQI History"), page)
+        self.assertIsNone(self.g._story_url(place, "Black History"))
+
+    def test_attached_passage_and_property_sources_stay_bound_to_their_evidence(self):
+        archive = "https://www.loc.gov/item/123/"
+        place = dict(public_id="local/1", historical_evidence=[
+            dict(property_id="local/2", scope="property", source_url="https://example.org/other",
+                 passage="This theatre hosted Black artists."),
+        ], passages=[dict(source_url=archive, source="library_of_congress",
+                          text="Black artists founded the theatre.")])
+        self.assertEqual(self.g._story_url(place, "Black History"), archive)
+        self.assertIsNone(self.g._story_url(place, "Women's History"))
+
+    def test_wiki_does_not_inherit_an_unrelated_publishers_theme_after_merge(self):
+        from app.services import selection
+        site = dict(name="Hall", latitude=42, longitude=-71)
+        wiki = dict(site, source="wikipedia", url="https://en.wikipedia.org/?curid=123",
+                    summary="The garden opened in 1930.")
+        archive = dict(site, account_url="https://example.org/history",
+                       summary="Black musicians founded an orchestra here and hosted concerts every summer.")
+        merged, = selection.merge([wiki, archive], self.g._distance_meters)
+        self.assertEqual(self.g._story_url(merged, "Black History"), archive["account_url"])
+        self.assertEqual(self.g._story_url(merged, "Green Spaces"), wiki["url"])
+
+    def test_story_ignores_unsafe_urls_searches_and_unverified_leads(self):
+        passage = "African American residents built the historic meeting house in 1806."
+        place = dict(name="Hall", wikipedia_page_id=123, wikipedia_title="Hall",
+                     tags={"wikipedia": "en:Hall"}, website="https://example.org",
+                     description=passage + " · https://en.wikipedia.org/wiki/Hall",
+                     evidence_sources=[{"public_id": "wikipedia/123"}, {"wikipedia_page_id": 456}])
+        self.assertIsNone(self.g._story_url(place, "Black History"))
+        for url in ("https://en.wikipedia.org.evil.example/wiki/Hall", "https://en.wikipedia.org@other.org/wiki/Hall",
+                    "https://en.wikipedia.org/wiki/Special%3ASearch", "https://en.wikipedia.org/w/index.php?search=Hall",
+                    "http://en.wikipedia.org/?curid=123", "javascript:alert(1)", "https://[", "https://example.org"):
+            with self.subTest(url=url):
+                self.assertIsNone(self.g._story_url(dict(place, source="wikipedia", url=url,
+                                                         summary=passage), "Black History"))
+        self.assertIsNone(self.g._story_url(dict(place, account_url="javascript:alert(1)",
+                                                 overview=passage), "Black History"))
