@@ -10,7 +10,7 @@ from ..models.hunt import Hunt
 from ..models.progress import Progress
 from sqlalchemy.exc import SQLAlchemyError
 from ..services.providers import settled, suggestions, SEARCH
-from ..services.selection import order_open, round_trip_budget
+from ..services.selection import WalkingDistancesUnavailable, order_open, round_trip_budget
 from ..services.place_generator import (
     PlaceServiceError,
     InsufficientCoverage,
@@ -304,10 +304,10 @@ def get_hunt(char_id):
 
     return jsonify(response)
 
-def _generation_response(hunt, actual):
+def _generation_response(hunt, actual, **summary):
     requested = int(hunt.num_sites)
     return jsonify({"status": "short" if actual < requested else "ready",
-                    "requested": requested, "available": actual}), 201
+                    "requested": requested, "available": actual, **summary}), 201
 
 
 @bp.post("/<int:char_id>/generate_locations", strict_slashes=False)
@@ -326,6 +326,7 @@ def add_locations(char_id):
     if not isinstance(previous, list) or len(previous) > 60 or not all(isinstance(n, str) for n in previous):
         return make_response(jsonify({"error": "Invalid previous stop names."}), 400)
 
+    route_summary = {}
     try:
         locations = generate_locations(
             hunt,
@@ -334,7 +335,11 @@ def add_locations(char_id):
             previous_names=previous,
             round_trip=request_body.get("round_trip") is True,
             total_distance=request_body.get("total_distance") is True,
+            route_summary=route_summary,
         )
+    except WalkingDistancesUnavailable:
+        return jsonify({"error": "Walking routes are temporarily unavailable. Please try again.",
+                        "code": "walking_unavailable"}), 503
     except InsufficientCoverage as error:
         current_app.logger.warning(
             "generate_locations unavailable hunt_id=%s theme=%r count=%s reason=%s",
@@ -372,14 +377,15 @@ def add_locations(char_id):
         db.session.add_all(new_locations)
         db.session.commit()
 
-        return _generation_response(hunt, len(locations))
+        return _generation_response(hunt, len(locations), **route_summary)
 
     except SQLAlchemyError as e:
         db.session.rollback()
         current_app.logger.exception("Failed to save locations for hunt %s", hunt.id)
         return make_response(jsonify({"error": "Failed to save hunt stops."}), 500)
 
-def generate_locations(hunt, route_coordinates=None, expanded=False, previous_names=(), round_trip=False, total_distance=False):
+def generate_locations(hunt, route_coordinates=None, expanded=False, previous_names=(), round_trip=False,
+                       total_distance=False, route_summary=None):
     latitude = float(hunt.start_latitude)
     longitude = float(hunt.start_longitude)
     distance_miles = float(hunt.distance)
@@ -414,7 +420,7 @@ def generate_locations(hunt, route_coordinates=None, expanded=False, previous_na
                         return_to_start=round_trip,
                         destination=route_coordinates[-1] if route_coordinates else None,
                         max_meters=distance_miles * 1609.344 if budgeted else None,
-                        walking_cache=walking_cache)
+                        walking_cache=walking_cache, route_summary=route_summary)
     return places
 
 

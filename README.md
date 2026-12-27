@@ -1,6 +1,6 @@
 # Games Afoot
 
-Games Afoot is a mobile map-based walking game where players follow progressive, story-driven clues blending local history and observable street-level details to discover real-world spots within a neighborhood search circle, a specific walking distance from their start location, or a designated destination. 
+Games Afoot is a mobile map-based walking game where players follow progressive, story-driven clues blending local history and observable street-level details to discover real-world spots within a neighborhood search circle, a specific walking distance from their start location, or a designated destination.
 
 The Flask API finds named public places in
 OpenStreetMap, adds available Wikipedia history, and saves each hunt and its stops in PostgreSQL. The React + Vite client renders the walk with Leaflet. Groq for clue writing. DM Sans is loaded from Google Fonts.
@@ -142,12 +142,19 @@ and historical significance (25%), source detail (20%), walking convenience
 matching identity within 75 m to merge. Stops are more than 22.86 m apart
 and no stop has more than one neighbor within 40 m.
 
-A six-stop request considers up to 30 local candidates and up to 18 in the combined pass. Destination routes
-start with a 400 m corridor and require forward progress. A player can
-explicitly expand the distance by one mile, up to eight miles. This widens
-the corridor by 100 m per selected mile, capped at 400 m extra. For loops
-the selected distance is the search radius. Neither setting guarantees an
-exact door-to-door walking distance.
+Going the distance caps the full pedestrian route, including the return
+leg for round trips. For up to six stops the planner starts with 12 nearby
+candidates and can expand to 60. It sends the origin and candidate coordinates
+to the [OSRM foot router](https://routing.openstreetmap.de/about.html).
+If a small table fails, it can send those coordinates to the
+[Valhalla pedestrian router](https://valhalla.github.io/valhalla/start/introduction/)
+for verification. Newly generated distance hunts return `walking_distance_m`.
+If neither router can verify the walk, generation returns HTTP 503 and saves
+no unverified stops. The browser loads map directions separately.
+
+Destination routes start with a 400 m corridor and require forward progress.
+Expanding a destination search widens the corridor by 100 m per selected
+mile, capped at 400 m extra.
 
 Generation budgets 36 seconds for provider work within the 60-second
 Vercel function. Discovery waits up to eight seconds (14 for NYC Parks) without an immediate repeat when results are empty. Extra context has a 2.5-second budget. Groq receives

@@ -1,10 +1,23 @@
 """Rank verified candidates, then choose compatible walking sequences."""
+import logging
+import math
 import re
+import time
+import unicodedata
 from contextvars import ContextVar
 
+import requests
+
+from . import providers, themes
+
 round_trip_budget = ContextVar("round_trip_budget", default=None)
-import unicodedata
-from . import themes
+_OSRM = "https://routing.openstreetmap.de/routed-foot/table/v1/driving"
+_VALHALLA = "https://valhalla1.openstreetmap.de/sources_to_targets"
+_LOG = logging.getLogger(__name__)
+
+
+class WalkingDistancesUnavailable(ValueError):
+    """A pedestrian routing provider failed, independently of the hunt input."""
 
 
 def point(p):
@@ -186,10 +199,8 @@ def choose(pool, count, route, distance, ready=()):
 
 
 def order_open(origin_lat, origin_lon, stops, distance_func, return_to_start=False, destination=None,
-               max_meters=None, walking_cache=None):
+               max_meters=None, walking_cache=None, route_summary=None):
     """Exact shortest sequence over the selected stops, using walking distances only."""
-    import math
-    import requests
     points = [(origin_lat, origin_lon)] + [point(stop) for stop in stops]
     if destination is not None:
         points.append(tuple(destination))
@@ -199,6 +210,8 @@ def order_open(origin_lat, origin_lon, stops, distance_func, return_to_start=Fal
         raise ValueError("No connected walking route for these stops. Please search again.")
     if max_meters is not None and cost > max_meters:
         raise ValueError("These stops exceed your total walking distance. Try fewer stops, a different theme, or a longer distance.")
+    if max_meters is not None and route_summary is not None:
+        route_summary["walking_distance_m"] = cost
     return [stops[i - 1] for i in order]
 
 
@@ -231,26 +244,73 @@ def shortest_open_order(matrix):
     return shortest_order(matrix, len(matrix)-1)[0]
 
 
-def walking_matrix(points):
-    import math
-    import requests
-    coords = ";".join(f"{lon},{lat}" for lat, lon in points)
+def _reserve_router(url):
     try:
-        response = requests.get(
-            "https://routing.openstreetmap.de/routed-foot/table/v1/driving/" + coords,
-            params={"annotations": "distance"}, timeout=(3, 12),
-            headers={"User-Agent": "GamesAfoot/1.0"},
-        )
-        response.raise_for_status()
-        matrix = response.json()["distances"]
-        if len(matrix) != len(points) or any(len(row) != len(points) for row in matrix):
-            raise ValueError("Invalid walking matrix")
-        matrix = [[float(v) if v is not None else math.inf for v in row] for row in matrix]
-        if any(math.isnan(v) or v < 0 for row in matrix for v in row):
-            raise ValueError("Invalid walking distance")
-    except (requests.RequestException, ValueError, TypeError, KeyError, OverflowError) as exc:
-        raise ValueError("Walking distances unavailable. Please search again.") from exc
+        providers.reserve(url, interval=1.05)
+    except providers.ProviderCoolingDown as busy:
+        if busy.seconds > 1.05:
+            raise
+        time.sleep(busy.seconds)
+        providers.reserve(url, interval=1.05)
+
+
+def _pedestrian_matrix(points, provider):
+    """Validate one complete, directed matrix. Null legs are unreachable."""
+    response = None
+    try:
+        _reserve_router(provider)
+        headers = {"User-Agent": providers.AGENT, "X-Client-Id": "games-afoot.vercel.app"}
+        options = dict(headers=headers, timeout=(2, 5), allow_redirects=False)
+        if provider == _OSRM:
+            coords = ";".join(f"{round(lon, 6)},{round(lat, 6)}" for lat, lon in points)
+            response = requests.get(f"{_OSRM}/{coords}", params={"annotations": "distance"}, **options)
+        else:
+            locations = [{"lat": round(a, 6), "lon": round(b, 6)} for a, b in points]
+            response = requests.post(_VALHALLA, json={
+                "sources": locations, "targets": locations, "costing": "pedestrian", "units": "kilometers",
+            }, **options)
+        providers.check_response(provider, response)
+        if isinstance(response.status_code, int) and response.status_code != 200:
+            raise ValueError
+        data = response.json()
+        if provider == _OSRM:
+            if data.get("code", "Ok") != "Ok":
+                raise ValueError
+            rows = data["distances"]
+        else:
+            if data["units"] != "kilometers":
+                raise ValueError
+            rows = data["sources_to_targets"]
+        if not isinstance(rows, list) or len(rows) != len(points):
+            raise ValueError
+        matrix = []
+        for i, row in enumerate(rows):
+            if not isinstance(row, list) or len(row) != len(points):
+                raise ValueError
+            meters = []
+            for j, value in enumerate(row):
+                if provider == _VALHALLA:
+                    if value["from_index"] != i or value["to_index"] != j:
+                        raise ValueError
+                    value = value["distance"]
+                if value is None:
+                    meters.append(math.inf)
+                elif type(value) in (int, float) and math.isfinite(value) and value >= 0:
+                    meters.append(value if provider == _OSRM else value * 1000)
+                else:
+                    raise ValueError
+            matrix.append(meters)
+    except (requests.RequestException, ValueError, TypeError, KeyError, AttributeError, OverflowError) as exc:
+        # URLs and exception messages can contain the player's coordinates.
+        _LOG.warning("Walking table failed provider=%s points=%d status=%s reason=%s",
+                     "osrm" if provider == _OSRM else "valhalla", len(points),
+                     getattr(response, "status_code", None), type(exc).__name__)
+        raise WalkingDistancesUnavailable("Walking distances unavailable. Please try again.") from None
     return matrix
+
+
+def walking_matrix(points):
+    return _pedestrian_matrix(points, _OSRM)
 
 
 def _trip_matrix(points, cache):
@@ -258,19 +318,53 @@ def _trip_matrix(points, cache):
     if cache is None:
         return walking_matrix(points)
     if any((a, b) not in cache for a in points for b in points):
-        matrix = walking_matrix(points)
+        try:
+            matrix = walking_matrix(points)
+        except WalkingDistancesUnavailable:
+            # Keep the independent pedestrian fallback small. If a larger
+            # search fails, the planner still has the first verified route.
+            if len(points) > 25:
+                raise
+            matrix = _pedestrian_matrix(points, _VALHALLA)
         cache.update({(a, b): matrix[i][j] for i, a in enumerate(points) for j, b in enumerate(points)})
     return [[cache[a, b] for b in points] for a in points]
 
 
 def choose_round_trip(pool, count, distance, budget, ready=()):
     """Search alternate compatible candidate sets before writing clues."""
-    import math
-    origin, maximum, cache = budget[:3]
-    return_home = budget[3] if len(budget) > 3 else True
+    origin = budget[0]
     order = sorted(pool, key=lambda p: (distance(origin, point(p)), -p.get("_score", 0)))[:60]
     if not order:
         return []
+    # Four stops usually need only a 13x13 table. Preserve the full window
+    # for barriers, disconnected paths and alternatives to repeat stops.
+    size = max(12, 2 * count)
+    if len(order) <= size:
+        return _plan_walk(order, count, budget, ready)
+    nearby = sorted(order, key=lambda p: stop_key(p) not in ready)[:size]
+    first = _plan_walk(nearby, count, budget, ready)
+    if len(first) == count and not any(p.get("_repeat") for p in first):
+        return first
+    # The expanded request can use a different router. Keep the first
+    # distances for final verification if the new result loses stops.
+    cache = budget[2]
+    expanded = dict(cache or {})
+    try:
+        wider = _plan_walk(order, count, (*budget[:2], expanded, *budget[3:]), ready)
+    except WalkingDistancesUnavailable:
+        if first:
+            return first
+        raise
+    if len(wider) < len(first):
+        return first
+    if cache is not None:
+        cache.update(expanded)
+    return wider
+
+
+def _plan_walk(order, count, budget, ready):
+    origin, maximum, cache = budget[:3]
+    return_home = budget[3] if len(budget) > 3 else True
     points = [origin] + [point(p) for p in order]
     matrix = _trip_matrix(points, cache)
     finish = [row[0] if return_home else 0.0 for row in matrix]
@@ -303,8 +397,11 @@ def choose_round_trip(pool, count, distance, budget, ready=()):
         if repeats or saved:
             best = max((path for _, path in states), key=lambda path: (
                 -len(repeats.intersection(path)), len(saved.intersection(path))))
-    import logging
-    logging.getLogger(__name__).warning("Total-distance selection: candidates=%d individually_reachable=%d requested=%d selected=%d budget_m=%.1f selected_route_m=%.1f", len(order), sum(matrix[0][i] + finish[i] <= maximum for i in range(1, len(points))), count, len(best), maximum, (sum(matrix[a][b] for a, b in zip((0,) + best, best + ((0,) if return_home else ()))) if best else 0))
+    _LOG.warning("Total-distance selection: candidates=%d individually_reachable=%d requested=%d "
+                 "selected=%d budget_m=%.1f selected_route_m=%.1f", len(order),
+                 sum(matrix[0][i] + finish[i] <= maximum for i in range(1, len(points))),
+                 count, len(best), maximum,
+                 sum(matrix[a][b] for a, b in zip((0,) + best, best + ((0,) if return_home else ()))) if best else 0)
     return [order[i-1] for i in best]
 
 

@@ -113,6 +113,9 @@ async function apiRequest(path, options = {}) {
             ? await response.json()
             : await response.text();
 
+        if (response.status === 503 && body?.code === "walking_unavailable") {
+            throw new Error("Walking routes are temporarily unavailable. Your settings are saved here. Please try again.");
+        }
         if (response.status === 504 || response.status === 503) {
             throw new Error("The location service is busy. Your settings are still here. Please try again.");
         }
@@ -1182,19 +1185,12 @@ function App() {
                 const stops = normalizeLocations(await apiRequest(`/hunts/${hunt.id}/locations`));
                 if (!stops.length) throw new Error("No valid stops were returned for this hunt.");
                 if (totalDistance) {
-                    // Verify actual stop coordinates, not displaced visual search zones.
-                    const zones = stops.map(stop => [stop.latitude, stop.longitude]);
-                    const points = [position, ...zones, ...(roundTrip ? [position] : [])];
-                    const legs = [];
-                    for (let i = 1; i < points.length; i++) {
-                        legs.push(await findWalkingRoute(points[i - 1], points[i], 0));
-                    }
-                    const total = legs.reduce((sum, leg) => sum + leg.distance, 0);
-                    if (!Number.isFinite(total) || total > Number(miles) * 1609.344) {
+                    // The server verifies the final ordered walk including any return leg.
+                    // Map directions load separately and cannot discard an approved hunt.
+                    const total = generation.walking_distance_m;
+                    if (!Number.isFinite(total) || total < 0 || total > Number(miles) * 1609.344) {
                         throw new Error("This route exceeds your total walking distance. Try fewer stops or a longer distance.");
                     }
-                    // Store the return destination without changing search-zone placement.
-                    route = null;
                 }
                 if (previousOffer && stops.length < previousOffer.stops.length) {
                     throw new Error("The new search found fewer stops. Your previous game is still available.");

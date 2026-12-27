@@ -115,6 +115,22 @@ for (const [engine, executablePath] of [[webkit, process.env.WEBKIT_PATH], [chro
         await desktop.locator(".wizard-options button").first().waitFor();
         await visibleControls(desktop, [".unit-toggle", ".wizard-options button", ...mapButtons]);
         assert.ok((await desktop.locator(".wizard-options button").first().boundingBox()).height >= 75);
+        // All external requests, including map directions, are blocked here.
+        // A verified distance must still permit starting the saved game.
+        await desktop.route("**/api/hunts", r => r.fulfill({ json: hunt }));
+        await desktop.route("**/generate_locations", r => r.fulfill({ json: {
+            status: "ready", requested: 2, available: 2, walking_distance_m: 1100,
+        }}));
+        await desktop.route("**/locations", r => r.fulfill({ json: stops }));
+        await desktop.getByRole("button", { name: "Going the distance" }).click();
+        await desktop.locator('.setup-wizard button[type="submit"]').click();
+        await desktop.locator("#stops").selectOption("2");
+        const generation = desktop.waitForRequest("**/generate_locations");
+        await desktop.getByRole("button", { name: "Start hunt" }).click();
+        const setup = (await generation).postDataJSON();
+        assert.equal(setup.total_distance, true);
+        assert.equal(setup.round_trip, true);
+        await desktop.locator(".active-hunt-panel").waitFor();
         await desktop.close();
         const phone = await loadHunt(browser, true);
         assert.equal(await phone.locator('a[href*="wikipedia.org"]').count(), 0);
