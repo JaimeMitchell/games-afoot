@@ -74,10 +74,12 @@ async function checkReveal(page) {
     const errors = [];
     page.on("pageerror", error => errors.push(error.message));
     const wiki = "https://en.wikipedia.org/wiki/Meeting_House";
-    const account = "https://archive.example.org/hall";
+    const credit = "Adapted from Wikipedia contributors (CC BY-SA 4.0)";
+    const hall = "https://en.wikipedia.org/?curid=123";
     const places = [
-        { ...stops[1], id: 1, description: "A meeting house for local organizers.", story_url: wiki },
-        { ...stops[0], id: 2, description: "An early concert hall.", story_url: account },
+        { ...stops[1], id: 1, description: "A meeting house for local organizers. " + credit, story_url: wiki,
+            clues: ["Whose meetings happened here?", "Look for the stone steps.", "Count the arched windows."] },
+        { ...stops[0], id: 2, description: "An early concert hall. " + credit, story_url: hall },
         { ...stops[1], id: 3, name: "Hall 3", latitude: 41.95, description: "An old courthouse.",
             story_url: "https://archive.example.org/courthouse" },
     ];
@@ -100,6 +102,10 @@ async function checkReveal(page) {
     const dialog = page.getByRole("dialog");
     const confirm = dialog.getByRole("button", { name: "Reveal & Move On" });
     const story = page.locator(".hunt-content .stop-story");
+    const citation = story.locator(".story-citation");
+    const icon = story.locator(".story-link img");
+    const review = page.locator(".revealed-clues li");
+    const panel = page.locator(".panel-toggle");
     const current = n => page.locator(`.current-pin img[src$="Current-0${n}.png"]`);
     await current(1).waitFor();
     for (let n = 1; n <= 3; n++) {
@@ -114,10 +120,20 @@ async function checkReveal(page) {
     assert.equal(await crack.locator("img").count(), 2);
     await crack.tap();
     await dialog.getByRole("button", { name: "Keep Looking" }).tap();
-    assert.ok(await crack.isVisible());
+    await page.getByText("Clue 1 of 3").waitFor();
+    assert.equal(await page.locator(".single-clue p").innerText(), places[0].clues[0]);
     assert.ok(await current(1).isVisible());
     assert.equal(await story.count(), 0);
     assert.deepEqual(changes, []);
+    for (let n = 0; n < 3; n++) await next.click();
+    await crack.tap();
+    await page.touchscreen.tap(50, 760);
+    await dialog.waitFor({ state: "hidden" });
+    assert.equal(await panel.getAttribute("aria-expanded"), "false");
+    await panel.tap();
+    await page.getByText("Clue 1 of 3").waitFor();
+    assert.deepEqual(changes, []);
+    for (let n = 0; n < 3; n++) await next.click();
     await crack.tap();
     await page.keyboard.press("Escape");
     await dialog.waitFor({ state: "hidden" });
@@ -134,21 +150,44 @@ async function checkReveal(page) {
     await crack.tap();
     await confirm.tap();
     await current(2).waitFor();
-    await page.getByText("Clue 1 of 3").waitFor();
-    assert.match(await story.innerText(), /meeting house for local organizers/);
-    assert.equal(await story.locator("a").getAttribute("href"), wiki);
-    assert.equal(await story.locator("a").getAttribute("rel"), "noopener noreferrer");
-    assert.equal(await story.locator("a").getAttribute("target"), "_blank");
+    assert.deepEqual(await review.allTextContents(), places[0].clues);
+    assert.equal(await page.locator(".single-clue, .crack-case, .reveal-dialog").count(), 0);
+    assert.equal(await story.locator("p").innerText(), "A meeting house for local organizers.");
+    assert.equal(await icon.getAttribute("src"), "/brand/case/file.webp");
+    assert.equal(await citation.innerText(), credit);
+    assert.equal(await citation.getAttribute("href"), wiki);
+    assert.equal(await citation.getAttribute("rel"), "noopener noreferrer");
+    assert.equal(await citation.getAttribute("target"), "_blank");
+    assert.equal(await citation.evaluate(a => getComputedStyle(a).textDecorationLine), "underline");
     await page.context().route(wiki, route => route.fulfill({ body: "Story" }));
     const popup = page.waitForEvent("popup");
-    await story.locator("a").click();
+    await citation.click();
     const tab = await popup;
     assert.equal(await tab.evaluate(() => window.opener), null);
     await tab.close();
     assert.ok(await current(2).isVisible());
+    await page.touchscreen.tap(50, 760);
+    await page.locator(".hunt-collapsed").waitFor();
+    await panel.tap();
+    await page.getByText("Clue 1 of 3").waitFor();
+    assert.equal(await review.count(), 0);
+    assert.equal(await story.count(), 0);
+    assert.equal(changes.filter(c => c.discovered_stop_id).length, 1);
     await page.getByRole("button", { name: "Press to reveal location details" }).tap();
     await current(3).waitFor();
-    assert.equal(await story.locator("a").getAttribute("href"), account);
+    assert.equal(await icon.getAttribute("src"), "/brand/case/story.webp");
+    assert.equal(await story.locator(".story-link").getAttribute("href"), hall);
+    assert.equal(await citation.innerText(), credit);
+    assert.equal(await citation.getAttribute("href"), hall);
+    await page.context().route(hall, route => route.fulfill({ body: "Hall story" }));
+    const giftTab = page.waitForEvent("popup");
+    await icon.tap();
+    const article = await giftTab;
+    await article.waitForURL(hall);
+    assert.equal(await article.evaluate(() => window.opener), null);
+    await article.close();
+    assert.ok(await current(3).isVisible());
+    assert.ok(await page.getByText("Clue 1 of 3").isVisible());
     for (let n = 0; n < 3; n++) await next.click();
     await crack.tap();
     await dialog.getByText(/finish the hunt/).waitFor();
@@ -156,11 +195,22 @@ async function checkReveal(page) {
     await page.getByText("Hunt complete").waitFor();
     assert.equal(await page.locator(".current-pin").count(), 0);
     assert.match(await story.first().innerText(), /old courthouse/);
-    assert.equal(await story.first().locator("a").getAttribute("href"), places[2].story_url);
+    assert.equal(await citation.first().getAttribute("href"), places[2].story_url);
+    assert.deepEqual(await review.allTextContents(), places[2].clues);
+    assert.equal(await page.locator(".crack-case, .reveal-dialog").count(), 0);
+    assert.equal(await story.locator("p").count(), 3);
+    assert.deepEqual(await icon.evaluateAll(images => images.map(img => img.getAttribute("src"))),
+        Array(3).fill("/brand/case/file.webp"));
     assert.equal(await page.locator(".score-card strong").innerText(), "100");
+    await page.touchscreen.tap(50, 760);
+    await page.locator(".hunt-collapsed").waitFor();
+    await panel.tap();
+    await page.getByText("Hunt complete").waitFor();
+    assert.deepEqual(await review.allTextContents(), places[2].clues);
     await page.reload();
     await page.getByText("Hunt complete").waitFor();
-    assert.equal(await story.locator("a").count(), 3);
+    assert.equal(await citation.count(), 3);
+    assert.equal(await icon.count(), 3);
     assert.deepEqual(changes.filter(c => c.discovered_stop_id), [
         { discovered_stop_id: 1, score: 0, unlocked_clue_level: 1, is_complete: false },
         { discovered_stop_id: 2, score: 100, unlocked_clue_level: 1, is_complete: false },
@@ -174,6 +224,12 @@ for (const [engine, executablePath] of [[webkit, process.env.WEBKIT_PATH], [chro
     try {
         const desktop = await loadHunt(browser, false);
         await visibleControls(desktop, [...toolbar, ...mapButtons]);
+        await desktop.locator(".leaflet-control-zoom-in").click();
+        assert.equal(await desktop.locator(".panel-toggle").getAttribute("aria-expanded"), "true");
+        await desktop.mouse.click(1400, 500);
+        await desktop.locator(".hunt-collapsed").waitFor();
+        await desktop.locator(".panel-toggle").click();
+        await desktop.getByText("Clue 1 of 3").waitFor();
         const gesture = await desktop.evaluate(() => {
             function pinch(target, type, scale) {
                 const e = new MouseEvent(type, { bubbles: true, cancelable: true, clientX: 880, clientY: 430 });
@@ -242,7 +298,10 @@ for (const [engine, executablePath] of [[webkit, process.env.WEBKIT_PATH], [chro
         assert.equal(await phone.locator(".nudge-toggle").count(), 0);
         await phone.getByRole("button", { name: "Crack the case" }).tap();
         await phone.getByRole("button", { name: "Keep Looking" }).tap();
-        await phone.getByRole("button", { name: "Previous clue" }).tap();
+        await phone.getByText("Clue 3 of 3").waitFor();
+        await phone.touchscreen.tap(50, 760);
+        await phone.locator(".hunt-collapsed").waitFor();
+        await phone.locator(".panel-toggle").tap();
         assert.equal(await phone.locator(".nudge-text").innerText(), stops[0].final_nudge);
         for (const [width, height] of [[390,844], [844,390], [320,568], [568,320], [375,720], [390,844]]) {
             await phone.setViewportSize({width, height});
@@ -254,6 +313,16 @@ for (const [engine, executablePath] of [[webkit, process.env.WEBKIT_PATH], [chro
             await phone.locator(".leaflet-control-zoom-out").tap();
             await phone.locator(".panel-toggle").tap();
         }
+        await phone.getByRole("button", { name: "Next clue" }).tap();
+        await phone.getByRole("button", { name: "Crack the case" }).tap();
+        await phone.getByRole("button", { name: "Reveal & Move On" }).tap();
+        assert.deepEqual(await phone.locator(".revealed-clues li").allTextContents(), stops[0].clues);
+        assert.equal(await phone.locator(".stop-story a, .stop-story img").count(), 0);
+        await phone.getByRole("button", { name: "Continue to location 2" }).tap();
+        await phone.getByText("Clue 1 of 3").waitFor();
+        assert.equal(await phone.locator(".revealed-clues, .crack-case, .nudge-text").count(), 0);
+        await phone.getByRole("button", { name: "Next clue" }).tap();
+        assert.match(await phone.locator(".single-clue p").innerText(), /Unlock within/);
         await checkReveal(phone);
         await phone.route("**/progress", route => route.fulfill({ json: {
             hunt, stops: [
@@ -265,7 +334,7 @@ for (const [engine, executablePath] of [[webkit, process.env.WEBKIT_PATH], [chro
         await phone.reload();
         await phone.locator(".score-card").waitFor();
         assert.equal(await phone.locator(".stop-story").first().locator("a, img").count(), 0);
-        assert.deepEqual(await phone.locator(".hunt-content a").evaluateAll(nodes => nodes.map(a => a.href)), [
+        assert.deepEqual(await phone.locator(".hunt-content .story-citation").evaluateAll(nodes => nodes.map(a => a.href)), [
             "https://en.wikipedia.org/?curid=123",
         ]);
         await phone.close();

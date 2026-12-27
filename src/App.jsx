@@ -161,27 +161,46 @@ function localizeClue(text, unit) {
     return String(text).replace(/\[\[m:(\d+)\]\]/g, (_, meters) => formatDistance(Number(meters), unit));
 }
 
-function StopStory({ location, compact = false, onDismiss }) {
+function StopStory({ location, found = false, onDismiss }) {
     // Legacy descriptions include raw citations and generated searches. Only
     // the separate, theme-checked field can become a link.
-    const description = location.description.split(" · ").filter(part => !/^https?:\/\//i.test(part)).join(" · ");
+    const description = location.description.split(" · ").filter(part => !/^https?:\/\//i.test(part)).join(" · ").trim();
     const url = location.story_url;
+    const host = url && new URL(url).hostname;
+    const wiki = host === "en.wikipedia.org";
+    const credit = wiki && description.match(/Adapted from Wikipedia contributors \(CC BY-SA 4\.0\)\.?$/)?.[0];
+    const text = credit ? description.slice(0, -credit.length).trimEnd() : description;
+    const link = { href: url, target: "_blank", rel: "noopener noreferrer" };
     return (
         <article className="stop-story">
-            {url && <a className="story-link" href={url} target="_blank" rel="noopener noreferrer"
+            {url && <a className="story-link" {...link}
                 aria-label={`Read the story of ${location.name} (opens in a new tab)`}>
-                <img src="/brand/case/story.webp" alt="" width="56" height="56" />
+                <img src={found ? "/brand/case/story.webp" : "/brand/case/file.webp"} alt="" width="56" height="56" />
             </a>}
             <div>
                 <strong>{location.name}</strong>
-                {!compact && description && <p>{description}</p>}
+                {text && <p>{text}</p>}
+                {url && <a className="story-citation" {...link}>
+                    {credit || (wiki ? "Read on Wikipedia" : `Read more at ${host}`)}
+                </a>}
             </div>
             {onDismiss && <button type="button" aria-label="Dismiss stop details" onClick={onDismiss}>×</button>}
         </article>
     );
 }
 
-function RevealCard({ finalStop, onConfirm }) {
+function RevealedClues({ location, unit }) {
+    const clues = location.clues.filter(Boolean);
+    if (!clues.length) return null;
+    return (
+        <section className="clue-card revealed-clues" aria-label={`Clues for ${location.name}`}>
+            <strong>Clues for {location.name}</strong>
+            <ol>{clues.map((clue, index) => <li key={index}>{localizeClue(clue, unit)}</li>)}</ol>
+        </section>
+    );
+}
+
+function RevealCard({ finalStop, onConfirm, onKeepLooking, onMapTap }) {
     const dialog = useRef(null);
     return (
         <>
@@ -191,10 +210,22 @@ function RevealCard({ finalStop, onConfirm }) {
                 <img src="/brand/case/file.webp" alt="" width="56" height="56" />
                 Crack the case
             </button>
-            <dialog className="reveal-dialog" ref={dialog} aria-labelledby="reveal-title" aria-describedby="reveal-info">
+            <dialog className="reveal-dialog" ref={dialog} aria-labelledby="reveal-title" aria-describedby="reveal-info"
+                onClick={event => {
+                    // A native modal receives taps on its backdrop instead of the map.
+                    if (event.target !== event.currentTarget) return;
+                    const { left, right, top, bottom } = event.currentTarget.getBoundingClientRect();
+                    if (event.clientX < left || event.clientX > right || event.clientY < top || event.clientY > bottom) {
+                        dialog.current.close();
+                        onMapTap();
+                    }
+                }}>
                 <h2 id="reveal-title">Reveal this stop and {finalStop ? "finish the hunt" : "move on"}?</h2>
                 <p id="reveal-info">You’ll see the place’s details and skip this stop without earning points.</p>
-                <button type="button" className="keep-looking" onClick={() => dialog.current.close()}>Keep Looking</button>
+                <button type="button" className="keep-looking" onClick={() => {
+                    dialog.current.close();
+                    onKeepLooking();
+                }}>Keep Looking</button>
                 <button type="button" className="primary-button" onClick={() => {
                     if (!dialog.current.open) return;
                     dialog.current.close();
@@ -288,6 +319,11 @@ function MapRecenter({ position, routeCoordinates, focusPoints, focusKey }) {
         if (position) map.setView(position, Math.max(map.getZoom(), 14));
     }, [map, position, routeCoordinates, focusKey]);
 
+    return null;
+}
+
+function MapTap({ handlers }) {
+    useMapEvents(handlers);
     return null;
 }
 
@@ -837,6 +873,15 @@ function App() {
     };
     const visibleHints = activeLocation?.clues.slice(0, unlockedClues).filter(Boolean).length ?? 0;
     const isComplete = phase === "hunt" && visited.length === locations.length;
+    const returnToClue = () => setCluePage(Math.max(0, visibleHints - 1));
+    const closeHuntPanel = () => {
+        if (revealPage) returnToClue();
+        if (!isComplete) setRecentStop(null);
+        setPanelOpen(false);
+    };
+    // Leaflet markers handle their own taps. Leave zoom, drag and popup behavior alone.
+    const mapTapHandlers = phase === "hunt" && panelOpen && (!isComplete || recentStop?.skipped)
+        ? { click: closeHuntPanel } : undefined;
 
     // Keep only the last public names in memory to vary the next selection.
     const previousNames = useRef([]);
@@ -1297,7 +1342,8 @@ function App() {
         const nextScore = score + (skip ? 0 : 100);
         const finished = nextVisited.length === locations.length;
         setVisited(nextVisited);
-        setRecentStop(activeLocation);
+        setRecentStop({ location: activeLocation, skipped: skip });
+        setCluePage(0);
         setScore(nextScore);
         setSavedClueLevel(1);
         if (activeIndex < locations.length - 1) {
@@ -1630,15 +1676,24 @@ function App() {
                                         <small>{visited.length} stops {score === visited.length * 100 ? "found" : "resolved"}</small>
                                     </div>
                                     {activeLocation && <StopStory location={activeLocation} />}
+                                    {recentStop?.skipped && <RevealedClues location={recentStop.location} unit={unit} />}
                                     {locations.filter(location => location !== activeLocation).map(location =>
-                                        <StopStory key={location.id} location={location} compact />)}
+                                        <StopStory key={location.id} location={location} />)}
                                     <button className="primary-button" type="button" disabled={busy} onClick={resetHunt}>
                                         New Hunt <span aria-hidden="true">→</span>
                                     </button>
                                 </>
+                            ) : recentStop?.skipped ? (
+                                <>
+                                    <StopStory location={recentStop.location} onDismiss={() => setRecentStop(null)} />
+                                    <RevealedClues location={recentStop.location} unit={unit} />
+                                    <button className="primary-button" type="button" onClick={() => setRecentStop(null)}>
+                                        Continue to location {activeIndex + 1} <span aria-hidden="true">→</span>
+                                    </button>
+                                </>
                             ) : activeLocation && (
                                 <>
-                                    {recentStop && <StopStory location={recentStop} onDismiss={() => setRecentStop(null)} />}
+                                    {recentStop && <StopStory location={recentStop.location} found onDismiss={() => setRecentStop(null)} />}
                                     <p className="distance-readout live-proximity" aria-live="off" style={{color: !playerPosition ? "inherit" : activeDistance * 3.28084 <= 50 ? "#24834b" : activeDistance * 3.28084 <= 200 ? "#9b7500" : "#c43c35"}}>
                                         {playerPosition ? `Location ${activeIndex + 1} is ${formatDistance(activeDistance, unit)} ${activeDistance > 0 ? bearingLabel(playerPosition, activeLocation) + " " : ""}from you` : "Waiting for your location"}
                                     </p>
@@ -1656,6 +1711,7 @@ function App() {
                                         <div className="clue-dots" aria-hidden="true">{Array.from({length: totalHints + 1}, (_, i) => <span key={i} className={i === cluePage ? "active" : ""} />)}</div>
                                         {!totalHints && <p>No clues available for this stop.</p>}
                                         {revealPage ? <RevealCard finalStop={activeIndex === locations.length - 1}
+                                            onKeepLooking={returnToClue} onMapTap={closeHuntPanel}
                                             onConfirm={() => completeStop({ skip: true })} /> :
                                             <p>{cluePage < visibleHints ? localizeClue(activeLocation.clues.filter(Boolean)[cluePage], unit) : `Unlock within ${formatDistance([1200, 400, 120][cluePage] ?? 120, unit)}.`}</p>}
                                         {activeLocation.final_nudge && cluePage + 1 === totalHints && visibleHints >= totalHints && (
@@ -1678,6 +1734,7 @@ function App() {
 
                 <section className="map-panel" aria-label="Hunt map">
                     <MapContainer center={center ?? [0, 0]} zoom={center ? 14 : 1} scrollWheelZoom>
+                        {mapTapHandlers && <MapTap handlers={mapTapHandlers} />}
                         <TileLayer
                             attribution={'&copy; <a href="https://www.openstreetmap.org/copyright">OpenStreetMap</a>'
                                 + ' | <a href="https://docs.google.com/presentation/d/17tfWwRug8U32i0TLUFIHNbNAzagNj_vN9t6MdwvAA4s/edit?slide=id.p#slide=id.p" target="_blank" rel="noopener noreferrer">Origin Story</a>'
@@ -1704,12 +1761,12 @@ function App() {
                             />
                         )}
                         {destinationPosition && (
-                            <Marker position={destinationPosition} icon={stopIcon(locations.length > visited.length ? "Upcoming" : "Current")}>
+                            <Marker eventHandlers={mapTapHandlers} position={destinationPosition} icon={stopIcon(locations.length > visited.length ? "Upcoming" : "Current")}>
                                 <Tooltip>Destination</Tooltip>
                             </Marker>
                         )}
                         {playerPosition && (
-                            <Marker position={playerPosition} icon={playerIcon} zIndexOffset={1000}>
+                            <Marker eventHandlers={mapTapHandlers} position={playerPosition} icon={playerIcon} zIndexOffset={1000}>
                                 <Tooltip>You are here</Tooltip>
                             </Marker>
                         )}
@@ -1718,6 +1775,7 @@ function App() {
                             if (visited.includes(index)) {
                                 return (
                                     <Marker
+                                        eventHandlers={mapTapHandlers}
                                         key={location.id ?? `${location.latitude}-${location.longitude}`}
                                         position={[location.latitude, location.longitude]}
                                         icon={stopIcon("Found", index + 1)}
@@ -1730,6 +1788,7 @@ function App() {
                             const zoneCenter = offsetSearchZone(locations, index, routeCoordinates);
                             return (
                                 <Marker
+                                    eventHandlers={mapTapHandlers}
                                     key={`zone-${location.id ?? index}`}
                                     position={zoneCenter}
                                     icon={stopIcon(index === activeIndex ? "Current" : "Upcoming", index + 1)}

@@ -687,6 +687,19 @@ details[open] .card-kicker::after { transform: rotate(225deg); }
 .story-link { display: block; flex: none; border-radius: 8px; }
 .story-link img { display: block; }
 .story-link:hover, .story-link:focus-visible { background: var(--map-wash); }
+.stop-story .story-citation {
+    display: inline-block;
+    margin-top: 6px;
+    color: #075eac;
+    font-size: .9rem;
+    line-height: 1.45;
+    text-decoration: underline;
+    text-underline-offset: .15em;
+}
+.revealed-clues { margin-top: 12px; padding: 12px; font-size: .95rem; line-height: 1.45; }
+.revealed-clues strong, .revealed-clues li::marker { color: var(--signal-dark); font-weight: 700; }
+.revealed-clues ol { margin: 8px 0 0; padding-left: 1.5em; }
+.revealed-clues li + li { margin-top: 8px; }
 @media (max-width: 760px), (max-width: 960px) and (pointer: coarse) {
     .topbar-actions:has(.hunt-toolbar-end) { gap: 4px; }
     .topbar-actions:has(.hunt-toolbar-end) > button { flex: 0 1 auto; font-size: .8rem; padding: 4px; }
